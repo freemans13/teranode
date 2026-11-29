@@ -71,14 +71,21 @@ type Timings struct {
 //
 // Every position of a grant is taken before the grant two after it is asked for: the spare is asked
 // for only after the move to the current grant, and the move happens only once every position of the
-// grant before, returned ones included, is given out. Block assembly's restart relies on that.
+// grant before, returned ones included, is given out. Block assembly's restart relies on that, in the
+// lane-wide form CapGrant states: a lane's rows rise by first in time, and the positions of a row's
+// effective range, from its first to one below the next row's first, are given out under its own
+// lease before the row two after it is recorded.
+//
+// Close releases the lease with the highest position given out and Handover, so the lane's next
+// lease, usually this process's own after a restart, starts right after it, with no gap.
 //
 // It renews the lease every Renew. Once Stop has passed since the last renewal that succeeded was
 // sent, it gives out no position, because the service closes a silent lease after its close time
 // and may then give the lane to another holder. With no position to give, Next waits a bounded time
 // and then fails with service unavailable, and the create fails with it: no record goes out without
-// a position. A lease the service reports closed is dropped, and a new one opened, usually on
-// another lane.
+// a position. A lease the service reports closed is dropped, and a new one opened, usually on the
+// same lane again, which the service then starts above its newest grant: a closed lease hands
+// nothing over.
 //
 // A store hands back, with Return, a position it took and can prove no record carries. Next gives
 // a returned position out again before the grant's next new one, but only from the grant it came
@@ -126,6 +133,9 @@ type Allocator struct {
 	// at the last two renewals, for the rate.
 	taken   uint64
 	samples [2]rateSample
+	// rateFromTake is set at an open and cleared by the lease's first new take, which restarts the
+	// samples there.
+	rateFromTake bool
 
 	wake      chan struct{}
 	startOnce sync.Once
@@ -246,10 +256,13 @@ func (a *Allocator) canTakeLocked() bool {
 	return a.next != 0 && (a.next <= a.cur.Last || len(a.returned) > 0 || a.hasSpare)
 }
 
-// Close stops the allocator, tries to release its lease with the highest position it gave out, and
-// then closes src if src is an io.Closer. A release that fails, such as one sent to a blockchain service
-// that has already stopped, is logged and the lease lapses at the service's close time. Positions not handed out are lost, which is safe: the service never
-// hands them out again.
+// Close stops the allocator, releases its lease with the highest position it gave out and Handover,
+// and then closes src if src is an io.Closer. When the release succeeds, the lane's next lease starts
+// right after that position and gives out the rest of this lease's grants. A release that fails,
+// such as one sent to a blockchain service that has already stopped, is logged and the lease lapses
+// at the service's close time; the next lease then starts above the lane's newest grant, and this
+// lease's untaken positions stay unused. Returned positions not yet given out again stay unused
+// either way.
 func (a *Allocator) Close() error {
 	a.mu.Lock()
 	a.released = true
@@ -268,7 +281,7 @@ func (a *Allocator) Close() error {
 	}
 
 	a.mu.Lock()
-	leased, release := a.leased, Release{Lease: a.lease, Lane: a.lane, LastTaken: a.leaseTaken}
+	leased, release := a.leased, Release{Lease: a.lease, Lane: a.lane, LastTaken: a.leaseTaken, Handover: true}
 	a.mu.Unlock()
 
 	if leased {
@@ -388,6 +401,15 @@ func (a *Allocator) takeLocked() (v uint64, ok bool, changed chan struct{}, err 
 	}
 
 	v = Pack(a.cur.Lane, a.next)
+
+	if a.rateFromTake {
+		// The rate counts from the lease's first take, not from its open: a process opens its lease
+		// before its services start, and the wait in between would dilute the rate its first grant
+		// requests report, so their grants would come small and soon.
+		a.rateFromTake = false
+		now := a.now()
+		a.samples = [2]rateSample{{now, a.taken}, {now, a.taken}}
+	}
 
 	a.highest[a.cur.Lane] = a.next
 	a.leaseTaken = a.next
@@ -607,7 +629,7 @@ func (a *Allocator) open() error {
 	a.installLocked(g)
 	a.hasSpare, a.leaseTaken = false, 0
 	a.lastGood = sent
-	a.samples = [2]rateSample{{sent, a.taken}, {sent, a.taken}}
+	a.samples, a.rateFromTake = [2]rateSample{{sent, a.taken}, {sent, a.taken}}, true
 	a.broadcastLocked()
 
 	prometheusLaneCurrent.Set(float64(g.Lane))
@@ -620,7 +642,9 @@ func (a *Allocator) open() error {
 
 // releaseRefused closes a lease whose first grant this process refused, with no position taken.
 // Left open, it would hold its lane until it lapsed, and every retry of open would hold another
-// lane the same way. The release is best effort: if it fails, the lease lapses as before.
+// lane the same way. It does not hand over: the next open of this process, back on the same lane,
+// would then get the same refused start again. The release is best effort: if it fails, the lease
+// lapses as before.
 func (a *Allocator) releaseRefused(id LeaseID, l uint8) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
@@ -699,9 +723,9 @@ func (a *Allocator) renew(want bool) error {
 }
 
 // rateLocked is new positions given out per second, returned ones given out again left out, since
-// the request before last that succeeded, renewal or grant request alike: between 30 and 60 seconds
-// at a 30-second renewal with no grant request in between, and shorter when grant requests come
-// close together.
+// the request before last that succeeded, renewal or grant request alike, or since the lease's first
+// take when that is later: between 30 and 60 seconds at a 30-second renewal with no grant request in
+// between, and shorter when grant requests come close together.
 func (a *Allocator) rateLocked(at time.Time) uint64 {
 	base := a.samples[0]
 
