@@ -816,9 +816,9 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		})
 	}
 
-	// A late insert runs after the unlock, whether the unlock succeeds or fails, and after its
-	// caller gave up, on a context of its own with a deadline. One that fails is counted, and the
-	// commit still runs to its end.
+	// A late insert runs after the store, which follows the unlock, and after its caller gave up,
+	// on a context of its own with a deadline. One that fails is counted, and the commit still runs
+	// to its end. A failed unlock stops the commit before the store, so no insert runs.
 	for _, c := range []struct {
 		name                     string
 		insertFails, unlockFails bool
@@ -885,9 +885,14 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 			if c.unlockFails {
 				require.Error(t, err)
-				require.True(t, isBlockCommitted(err), "the block is stored")
+				require.False(t, isBlockCommitted(err), "the commit stopped before the store")
 				require.Equal(t, unlocked, histogramCount(t, prometheusBlockValidationQuickCommitUnlock), "a failed unlock is not timed")
-			} else {
+				require.Zero(t, late.calls, "no store, so no late insert")
+
+				return
+			}
+
+			{
 				require.NoError(t, err, "the block is stored either way")
 				require.Equal(t, unlocked+1, histogramCount(t, prometheusBlockValidationQuickCommitUnlock), "the unlock is timed")
 
@@ -898,7 +903,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 			require.Equal(t, 1, late.calls, "one insert")
 			require.Positive(t, late.unlocksBefore, "the unlock reached the store")
 			require.Equal(t, locks.unlocks.Load(), late.unlocksBefore, "every unlock attempt, retries included, ended before the insert began")
-			require.Equal(t, c.unlockFails, lockedAtInsert, "the output is unlocked in the store when the insert begins, unless the unlock failed")
+			require.False(t, lockedAtInsert, "the output is unlocked in the store when the insert begins")
 			require.True(t, late.live, "the insert runs although the caller gave up")
 			require.WithinDuration(t, start.Add(quickLaneLateInsertTimeout), late.deadline, 5*time.Second)
 

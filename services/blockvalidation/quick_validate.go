@@ -262,8 +262,9 @@ func blockIDToUint32(id uint64, blockHash string) (uint32, error) {
 // That id must be the one AssignBlockID returns, and a mismatch is refused here,
 // before any transaction is stamped. StoreBlock refuses most wrong ids too, but only
 // after the transactions are locked and tagged with them. An id the sequence issued
-// whose reservation was swept is refused here as well: AssignBlockID reserves a new id
-// for the hash, and the caller recovers by sending 0 or that new id.
+// whose reservation is gone (a rewind or an id-order drop) is refused here as well:
+// AssignBlockID reserves a new id for the hash, and the caller recovers by sending 0 or
+// that new id.
 // No internal route reaches quick validation holding an id: catch-up builds a fresh
 // block for each fetch, and ProcessBlock builds one per request. So the refusal can
 // only fire on a caller-supplied id, and adopting the reserved id instead would store
@@ -273,7 +274,8 @@ func blockIDToUint32(id uint64, blockHash string) (uint32, error) {
 // can belong to other blocks that hold it too, such as a stored fork, and StoreBlock
 // refuses an id another block holds, so taking one of them wedged the block.
 //
-// If sweepStaleReservations has deleted the reservation, a retry gets a new id.
+// If the reservation is gone (deleted by an older build's sweep, by a rewind, or by
+// StoreBlock's id-order refusal), a retry gets a new id.
 // The retry restamps every transaction that already exists with it (SetMinedMulti
 // in createAndSpendUTXOsForBatch), so the transactions carry the id the block is
 // stored under, plus the old id, which no block is stored under.
@@ -716,21 +718,26 @@ func (u *BlockValidation) checkQuickValidationCoinbase(block *model.Block, calle
 }
 
 // commitBlock performs the shared final commit for the quick-validation path:
-// add the block to the blockchain (subtrees + mined already set), unlock any
-// locked UTXOs, and mark the block present in cache. It sends no
+// unlock any locked UTXOs, add the block to the blockchain (subtrees + mined already set),
+// and mark the block present in cache. It sends no
 // BlockSubtreesSet notification, because the insert already wrote subtrees_set. Extracted verbatim from quickValidateBlock /
 // quickValidateBlockAsync so both share one commit tail.
 // caller labels logs to preserve each call site's existing text.
 //
-// The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. From the
-// moment AddBlock is sent the block is, or may be, stored, and until the unlock finishes its
-// outputs are locked. The existence probe and the unlock retries run on contexts detached from ctx,
-// so a shutdown does not cut them short by cancelling ctx; without the registration the process
-// could exit in the middle of them. Wait is bounded by the stop deadline Server.Stop gets
-// (service_manager_stopTimeout), less the reserve Stop keeps for Close (stopWaitContext), not by
-// postCommitTimeout: a store that hangs past that deadline
-// at shutdown still leaves the outputs locked (bsv-blockchain/teranode#2015). A commit that starts
-// after Wait has begun is not registered, and runs as before.
+// The unlock comes before the store. Stored first, a block whose process died before the unlock
+// kept its records locked for good: catch-up and legacy skip a stored block, and setMined skips one
+// with mined_set. Unlocked first, a death before the store leaves unlocked records under a block
+// that is not stored, and its reservation holds every other route off until quick validation's
+// retry stores it. The records are spendable a moment before their block is stored. That is safe
+// only because quick validation runs only for a block proven on the checkpointed chain, which is
+// always stored in the end; it is not safe above a checkpoint.
+//
+// The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. The
+// unlock retries and the existence probe run on contexts detached from ctx, so a shutdown does not
+// cut them short by cancelling ctx; without the registration the process could exit in the middle
+// of them. Wait is bounded by the stop deadline Server.Stop gets (service_manager_stopTimeout),
+// less the reserve Stop keeps for Close (stopWaitContext), not by postCommitTimeout. A commit that
+// starts after Wait has begun is not registered, and runs as before.
 func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, peerID, caller string) error {
 	if done, ok := u.trackBackgroundTask(); ok {
 		defer done()
@@ -739,6 +746,16 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	}
 
 	start := time.Now()
+
+	// Unlock all UTXOs (no-op when the lock was never taken; #1103), before the store: see above.
+	// The unlock is retried on a context detached from ctx. If it still fails, the block is not
+	// stored, so the error is an ordinary local fault, and the retry runs the unlock again.
+	if err := u.unlockSubtreeTransactionsWithRetry(ctx, block, caller); err != nil {
+		return errors.NewServiceError("[%s][%s] could not unlock the block's UTXOs before storing it", caller, block.Hash().String(), err)
+	}
+
+	prometheusBlockValidationQuickCommitUnlock.Observe(time.Since(start).Seconds())
+	start = time.Now()
 
 	addOpts := []options.StoreBlockOption{
 		options.WithSubtreesSet(true),
@@ -767,14 +784,13 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 		switch {
 		case probeErr != nil:
 			// Every probe attempt failed, so we cannot tell whether the block is stored. Keep the
-			// files and abort. If the block is stored, its outputs stay locked: the residual tracked
-			// in bsv-blockchain/teranode#2015, reached here only once the probe retries run out.
+			// files and abort.
 			return markBlockCommitted(errors.NewServiceError("[%s][%s] AddBlock failed and the block may be stored (probe failed: %v)", caller, block.Hash().String(), probeErr, err))
 		case stored:
 			// Usually this insert committed, with subtrees_set and mined_set. The block can also have
 			// been stored by another route first, so the insert failed as a duplicate: that route then
-			// owns the block's flags. Either way the block is stored, so a sweep is wrong and the
-			// unlock is safe. Finish the commit tail.
+			// owns the block's flags. Either way the block is stored, so a sweep is wrong. Finish the
+			// commit tail.
 			u.logger.Warnf("[%s][%s] AddBlock returned an error but the block is stored, continuing the commit: %v", caller, block.Hash().String(), err)
 
 			insertRowsLate = rows != nil
@@ -788,31 +804,10 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	}
 
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
-	start = time.Now()
 
-	// Unlock all UTXOs - final commit point (no-op when the lock was never taken; #1103).
-	//
-	// AddBlock has committed the block with subtrees_set and mined_set, so from here on a failure
-	// is post-commit (bitcoin-sv/teranode#4987). The unlock is retried rather than rolled back, on
-	// a context detached from ctx, so a cancelled catch-up run does not skip the retries. A failure
-	// that survives the retries is marked so no caller treats it as a local fault: that
-	// would delete the .subtree files of a block now recorded as having them, and fall through to
-	// normal validation, which finds the block stored and does nothing. ServiceError so the legacy
-	// park reads it as retry-later and keeps the block instead of rejecting a committed one.
-	unlockErr := u.unlockSubtreeTransactionsWithRetry(ctx, block, caller)
-	if unlockErr == nil {
-		prometheusBlockValidationQuickCommitUnlock.Observe(time.Since(start).Seconds())
-	}
-
-	// After the unlock attempt, so a successful unlock never waits on the insert. After a failed one
-	// the outputs stay locked while the insert runs, and it still runs, since no later attempt
-	// quick-validates a stored block.
+	// The outputs were unlocked before the store, so the insert never waits on the unlock.
 	if insertRowsLate {
 		u.insertLaneRowsOfStoredBlock(ctx, block, rows, caller)
-	}
-
-	if unlockErr != nil {
-		return markBlockCommitted(errors.NewServiceError("[%s][%s] block is committed but its UTXOs are still locked", caller, block.Hash().String(), unlockErr))
 	}
 
 	start = time.Now()
@@ -1989,7 +1984,7 @@ func (u *BlockValidation) unlockSubtreeTransactionsIfNeeded(ctx context.Context,
 }
 
 // postCommitUnlockRetries and postCommitUnlockRetryBackoff bound the retries of the unlock
-// commitBlock runs after AddBlock: one attempt plus postCommitUnlockRetries more, with
+// commitBlock runs before AddBlock: one attempt plus postCommitUnlockRetries more, with
 // retry.Retry's linear backoff of 1, 3 and 5 times postCommitUnlockRetryBackoff between them.
 // The existence probe after an AddBlock error uses the same backoff.
 //
@@ -2040,13 +2035,13 @@ func (u *BlockValidation) unlockSubtreeTransactionsWithRetry(ctx context.Context
 			lastErr = u.unlockSubtreeTransactionsIfNeeded(unlockCtx, block, callerTag)
 			return struct{}{}, lastErr
 		},
-		retry.WithMessage(fmt.Sprintf("[%s][%s] post-commit unlock failed", callerTag, block.Hash().String())),
+		retry.WithMessage(fmt.Sprintf("[%s][%s] unlock before the store failed", callerTag, block.Hash().String())),
 		retry.WithRetryCount(postCommitUnlockRetries),
 		retry.WithBackoffDurationType(postCommitUnlockRetryBackoff),
 	)
 
 	if err != nil && lastErr != nil && unlockCtx.Err() != nil {
-		return errors.NewProcessingError("[%s][%s] post-commit unlock stopped: %v", callerTag, block.Hash().String(), err, lastErr)
+		return errors.NewProcessingError("[%s][%s] unlock before the store stopped: %v", callerTag, block.Hash().String(), err, lastErr)
 	}
 
 	return err
