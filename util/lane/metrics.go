@@ -17,8 +17,6 @@ var (
 	prometheusLaneRefusedGrants prometheus.Counter
 	prometheusLaneReused        prometheus.Counter
 
-	prometheusLaneGiveBacksMissed prometheus.Counter
-
 	prometheusMetricsInitOnce sync.Once
 )
 
@@ -52,7 +50,7 @@ func initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "wait_seconds",
-			Help:      "How long each take counted in teranode_lane_waits_total waited, until it got a position or failed. reason is why none was in hand: aged_out, the grant outlived blockchain_laneGrantDuration with no next grant held; used_up, its last position was taken with no next grant held; no_lease, no lease is held or its last good renewal is older than blockchain_laneLeaseStopAfter",
+			Help:      "How long each take counted in teranode_lane_waits_total waited, until it got a position or failed. reason is why none was in hand: used_up, the grant's last position was taken with no next grant held; no_lease, no lease is held or its last good renewal is older than blockchain_laneLeaseStopAfter",
 			Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
 		}, []string{"reason"})
 		prometheusLaneTakeFailures = promauto.NewCounter(prometheus.CounterOpts{
@@ -72,12 +70,6 @@ func initPrometheusMetrics() {
 			Subsystem: "lane",
 			Name:      "positions_reused_total",
 			Help:      "Lane positions handed to a new record a second time, after a store returned them because no record carried them. Each is also counted in positions_total",
-		})
-		prometheusLaneGiveBacksMissed = promauto.NewCounter(prometheus.CounterOpts{
-			Namespace: "teranode",
-			Subsystem: "lane",
-			Name:      "give_backs_missed_total",
-			Help:      "Grant requests that gave a spare back and either failed, so the retry goes without the give-back, or got a grant that does not continue the aged grant; the positions between stay unused. A blockchain service older than the give-back field, or a database role without DELETE on lane_handout, gives this on every give-back",
 		})
 	})
 }
