@@ -778,6 +778,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 			attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 
 			if fullFirst {
+				f.dropReservation(t)
 				require.NoError(t, storeInFull())
 			}
 
@@ -837,6 +838,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 			ctx := context.Background()
 			full := &model.Block{Header: block.Header, CoinbaseTx: block.CoinbaseTx, Subtrees: block.Subtrees, TransactionCount: block.TransactionCount, Height: block.Height}
+			f.dropReservation(t)
 			require.NoError(t, client.AddBlock(ctx, full, "legacy"), "stored first, without rows")
 
 			attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
@@ -924,6 +926,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 		ctx := context.Background()
 		full := &model.Block{Header: block.Header, CoinbaseTx: block.CoinbaseTx, Subtrees: block.Subtrees, TransactionCount: block.TransactionCount, Height: block.Height}
+		f.dropReservation(t)
 		require.NoError(t, client.AddBlock(ctx, full, "legacy"), "stored first, without rows")
 
 		quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
@@ -1067,6 +1070,22 @@ func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture
 	f.block = quickLaneFirstBlock(t, f.bv, f.client, fixture)
 
 	return f
+}
+
+// dropReservation clears the block's id reservation, the durable row and this process's copy.
+// bsv-blockchain/teranode#2372 makes StoreBlock refuse a block with no id while its reservation is
+// held, so full validation stores the block first only once the reservation is gone.
+func (f quickLaneCommitFixture) dropReservation(t *testing.T) {
+	t.Helper()
+
+	clearer, ok := f.blockChainStore.(interface {
+		ClearBlockIDReservations(ctx context.Context) (int64, error)
+	})
+	require.True(t, ok, "the fixture's blockchain store clears reservations")
+
+	cleared, err := clearer.ClearBlockIDReservations(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), cleared, "the block's reservation was held")
 }
 
 // quickLaneFirstBlock is fixture as block 1 on genesis, with the ID quick validation reserves for it.
