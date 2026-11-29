@@ -1657,7 +1657,7 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 }
 
 // maxLaneHolderBytes is the longest holder name a hand-out accepts. Each hand-out keeps its holder
-// for ever in the insert-only lane_handout table, so the length has to be bounded.
+// for ever in lane_handout, so the length has to be bounded.
 const maxLaneHolderBytes = 256
 
 // OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.
@@ -1718,6 +1718,7 @@ func (b *Blockchain) ReleaseLaneLease(ctx context.Context, req *blockchain_api.R
 		Lease:     id,
 		Lane:      l,
 		LastTaken: req.GetLastTaken(),
+		Handover:  req.GetHandover(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1882,7 +1883,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 func releaseLaneLease(ctx context.Context, store blockchain_store.Store, r lane.Release) (bool, error) {
 	initPrometheusMetrics()
 
-	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken})
+	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Handover: r.Handover})
 	if err != nil {
 		return false, err
 	}
