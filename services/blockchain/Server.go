@@ -1766,7 +1766,8 @@ func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.
 }
 
 // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
-// lane's positions are older than a height (lane.CapGrant), for block assembly's restart dry run.
+// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
+// block assembly's restart dry run.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
 		tracing.WithParentStat(b.stats),

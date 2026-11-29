@@ -556,7 +556,7 @@ func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Has
 	return nil
 }
 
-// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height (lane.CapGrant).
+// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
 func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	resp, err := c.client.GetLaneCapGrants(ctx, &blockchain_api.GetLaneCapGrantsRequest{Height: height})
 	if err != nil {
@@ -566,7 +566,8 @@ func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGr
 	grants := make([]lane.CapGrant, 0, len(resp.GetGrants()))
 
 	for _, g := range resp.GetGrants() {
-		if g.GetLane() > lane.MaxLane || g.GetFirst() == 0 || g.GetFirst() > lane.MaxPosition {
+		// First 0 is a lane that caps nothing (lane.CapGrant).
+		if g.GetLane() > lane.MaxLane || g.GetFirst() > lane.MaxPosition {
 			return nil, errors.NewProcessingError("lane cap grant lane %d first %d is out of range", g.GetLane(), g.GetFirst())
 		}
 
