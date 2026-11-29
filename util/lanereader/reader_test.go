@@ -402,13 +402,19 @@ func TestReaderTakesRowsInsertedAfterItLoadedTheBlock(t *testing.T) {
 		clock := time.Now()
 		r.now = func() time.Time { return clock }
 
-		r.readLateRows(ctx) // before the first snapshot: nothing to re-read
+		r.readLateRows(ctx) // before the first snapshot: nothing to re-read, and no set published
+		require.Nil(t, r.awaiting.Load())
+
+		// noRowsKind on a nil reader returns no_rows.
 		require.Equal(t, KindNoRows, (*Reader)(nil).noRowsKind(late.id))
 
 		follow(t, r)
 
 		h := chainhash.Hash{1}
 		lateRows := testutil.ToFloat64(prometheusLaneReaderLateRows)
+
+		require.Equal(t, 9, lateRowsReads, "the window the PR and the metric help give: 1 s doubling to 256 s")
+		require.Equal(t, time.Second, lateRowsFirstWait)
 
 		// Seen without rows: answers count rows_pending, and no re-read is due yet.
 		r.readLateRows(ctx)
@@ -466,6 +472,15 @@ func TestReaderTakesRowsInsertedAfterItLoadedTheBlock(t *testing.T) {
 
 			r.readLateRows(ctx)
 			require.Equal(t, 2+k, source.of(never.id), "re-read %d when due", k+1)
+
+			want := KindRowsPending
+			if k == lateRowsReads-1 {
+				want = KindNoRows // its last re-read
+			}
+
+			requireCounted(t, ReaderValidator, want, lane.ViaNone, func() {
+				r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, never.height)
+			})
 
 			last = clock
 		}
@@ -530,8 +545,35 @@ func TestReaderTakesRowsInsertedAfterItLoadedTheBlock(t *testing.T) {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 500), true, more.height)
 		})
 
+		// Drain every earlier re-read that is due, so the next batch holds only the blocks below.
+		source.failIDs.Clear()
+
+		clock = clock.Add(time.Hour)
+		for range 4 {
+			r.readLateRows(ctx)
+		}
+
+		// The oldest due go first: two blocks seen first are read in a full batch with later ones.
+		older := c.line(more, 2)
+		follow(t, r)
+		r.readLateRows(ctx)
+
+		clock = clock.Add(lateRowsFirstWait / 2)
+		newer := c.line(older, lateRowsBatch)
+		follow(t, r)
+		r.readLateRows(ctx)
+
+		clock = clock.Add(lateRowsFirstWait)
+		r.readLateRows(ctx)
+		require.Equal(t, 2, source.of(older.id-1), "older due first")
+		require.Equal(t, 2, source.of(older.id), "older due first")
+		require.Equal(t, 1, source.of(newer.id), "the newest waits for the next pass")
+
+		r.readLateRows(ctx)
+		require.Equal(t, 2, source.of(newer.id), "and is read on it")
+
 		// The running follower, on the real clock, takes a new block's late rows on its own.
-		last2 := c.add(more)
+		last2 := c.add(newer)
 
 		followCtx, stop := context.WithCancel(ctx)
 		defer stop()
@@ -544,6 +586,22 @@ func TestReaderTakesRowsInsertedAfterItLoadedTheBlock(t *testing.T) {
 		require.NoError(t, store.InsertLaneMapRows(ctx, last2.id, takes(t, 3, 600)))
 		require.Eventually(t, func() bool { return r.MainView().Lookup(lane.Pack(3, 600)).Mined }, 15*time.Second, 50*time.Millisecond)
 	})
+}
+
+// Due blocks are read oldest due first, whatever their IDs, and by ID when due together.
+func TestReaderSortsDueRowsOldestFirst(t *testing.T) {
+	now := time.Now()
+	late := map[uint32]*lateRead{
+		1: {due: now.Add(2 * time.Second)},
+		2: {due: now.Add(time.Second)},
+		3: {due: now},
+		4: {due: now},
+	}
+
+	due := []uint32{1, 4, 2, 3}
+	sortDue(due, late)
+
+	require.Equal(t, []uint32{3, 4, 2, 1}, due)
 }
 
 // countingRows counts the rows reads of each block that succeed, and fails them while failing is set
