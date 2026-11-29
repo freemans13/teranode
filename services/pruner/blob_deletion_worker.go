@@ -501,10 +501,10 @@ func heldUntil(holds map[chainhash.Hash]uint32, deletion *blockchain_api.Schedul
 const keepHeldDeletionTimeout = 30 * time.Second
 
 // keepHeldDeletion moves a held deletion to until instead of deleting its file. Moving is an upsert,
-// so when the block persister cancelled the row after this pass acquired it, the upsert inserts a new
-// one, with another id. That row is cancelled at once, which leaves the file permanent as the
-// persister made it. It reports false when the row could not be moved or that cancel failed, and then
-// the file is not deleted either.
+// so when the row was cancelled after this pass acquired it, usually by the block persister, the
+// upsert inserts a new one with another id. That row is cancelled at once. When the persister made
+// the cancel, that leaves the file permanent as the persister made it. It reports false when the row
+// could not be moved or that cancel failed, and then the file is not deleted either.
 func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.ScheduledDeletion, until uint32, blockHashStr string, blockHeight uint32) bool {
 	storeType := storetypes.BlobStoreType(deletion.StoreType)
 
@@ -522,13 +522,13 @@ func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.
 
 	if id != deletion.Id {
 		if _, err = s.blockchainClient.CancelBlobDeletion(ctx, deletion.BlobKey, deletion.FileType, storeType); err != nil {
-			s.logger.Warnf("[pruner][%s:%d] blob deletion: subtree file %x (%s) was made permanent while held, and the deletion this pass put back could not be cancelled: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, err)
+			s.logger.Warnf("[pruner][%s:%d] blob deletion: keeping subtree file %x (%s) returned another deletion id, and cancelling the row this pass wrote failed: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, err)
 			blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
 
 			return false
 		}
 
-		s.logger.Debugf("[pruner][%s:%d] blob deletion: subtree file %x (%s) was made permanent while held, left permanent", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType)
+		s.logger.Debugf("[pruner][%s:%d] blob deletion: keeping subtree file %x (%s) returned another deletion id, cancelled the row this pass wrote", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType)
 
 		return true
 	}
