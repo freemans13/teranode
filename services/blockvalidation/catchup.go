@@ -2961,13 +2961,14 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 		// Since the quick validation failed for a LOCAL reason (not corrupt, not incomplete —
 		// e.g. a UTXO-store hiccup or block-ID assignment failure), the peer-supplied body
 		// itself is not implicated: only quick validation's own build output is stale.
-		// Deliberately do NOT merge in fetchFreshlyWritten here (bitcoin-sv/teranode#4692):
-		// normal validation, which this falls through to, is meant to REUSE the already-fetched
+		// Deliberately do NOT merge in fetchFreshlyWritten here (bitcoin-sv/teranode#4692): the
+		// retry, by quick validation for a block that holds its reserved id or sits on a netting
+		// store below the checkpoint and by normal validation otherwise, is meant to REUSE the already-fetched
 		// FileTypeSubtreeToCheck/FileTypeSubtreeData rather than re-fetch them from a peer —
 		// that reuse is the whole point of catch-up's prefetch phase. Deleting them on a purely
 		// local failure would force a needless re-fetch for a body nothing has accused of being
-		// bad. Clearing quick validation's own FileTypeSubtree is still correct: normal
-		// validation rebuilds it fresh via its own path regardless.
+		// bad. Clearing quick validation's own FileTypeSubtree is still correct: either retry
+		// rebuilds it.
 		select {
 		case <-waitDone:
 			if delErr := u.removeCatchupSubtreeFiles(ctx, catchupCtx, freshlyWritten); delErr != nil {
@@ -2975,7 +2976,6 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 			}
 		case <-ctx.Done():
 			// See the corrupt-branch comment above: skip cleanup rather than risk hanging.
-			// Normal validation re-creates whatever this attempt left behind.
 			u.logger.Warnf("[catchup:tryQuickValidation][%s] block %s: catch-up context cancelled while waiting for subtree writes to settle, skipping cleanup",
 				catchupCtx.blockUpTo.Hash().String(), block.Hash().String())
 		}
@@ -2983,6 +2983,13 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 			// Normal validation would read spend-journal rows the netting store did not
 			// write for the part of this block it applied. Retry quick validation instead.
 			return false, newNettedRouteRefusal("[tryQuickValidation][%s] quick validation of a block below the checkpoint on a netting UTXO store failed; it is retried, not validated another way", block.Hash().String(), err)
+		}
+
+		// The block holds the id quick validation reserved, so its records may be partly written,
+		// and normal validation would skip each one it finds and store the block under that id.
+		// Retry quick validation instead: it spends again and skips what exists.
+		if block.ID != 0 {
+			return false, errors.NewServiceError("[tryQuickValidation][%s] quick validation failed after it reserved the block's id and may have written part of its records; it is retried, not validated another way", block.Hash().String(), err)
 		}
 
 		// Quick validation failed, try normal validation
@@ -3072,8 +3079,9 @@ func mergeFreshlyWritten(sets ...map[chainhash.Hash]map[fileformat.FileType]stru
 
 // removeCatchupSubtreeFiles deletes exactly the peer-supplied subtree blobs THIS attempt itself
 // wrote, type by type, for the block (bitcoin-sv/teranode#4692). Used on BOTH the plain
-// quick-validation failure (before falling back to normal validation, which re-creates the files)
-// and the corrupt-body path (which aborts for a fresh re-download from another peer) — on both the
+// quick-validation failure (before the retry, by quick validation once the block holds its reserved
+// id or on a netting store below the checkpoint and by normal validation otherwise, which
+// re-creates the files) and the corrupt-body path (which aborts for a fresh re-download from another peer) — on both the
 // full-validation and quick-validation branches, not just a failed quick validation.
 //
 // freshlyWritten restricts deletion to the (hash, fileType) pairs this attempt is known to have

@@ -251,6 +251,10 @@ type BlockValidation struct {
 	// logger provides structured logging capabilities
 	logger ulogger.Logger
 
+	// quickValidationHealed holds the blocks whose missing records healIncompleteQuickValidation
+	// has written in this process, so it writes them at most once.
+	quickValidationHealed sync.Map
+
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
 
@@ -911,7 +915,12 @@ func (u *BlockValidation) start(ctx context.Context) error {
 					}
 				}()
 
-				if err = u.setTxMinedStatus(ctx, blockHash, blockHeaderMeta.Invalid); err != nil {
+				err = u.setTxMinedStatus(ctx, blockHash, blockHeaderMeta.Invalid)
+				if err != nil && !blockHeaderMeta.Invalid {
+					err = u.retrySetMinedAfterHeal(ctx, blockHash, err)
+				}
+
+				if err != nil {
 					// Check if context is done before logging
 					select {
 					case <-ctx.Done():
@@ -1927,7 +1936,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			return nil
 		}
 
-		return errors.NewProcessingError("[setTxMined][%s] error updating tx mined status", block.Hash().String(), err)
+		return markMinedStatusNotWritten(errors.NewProcessingError("[setTxMined][%s] error updating tx mined status", block.Hash().String(), err))
 	}
 
 	// Close mmap-backed subtrees and clear to free memory. Routed through
@@ -2131,9 +2140,9 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 // buildAddBlockOpts returns AddBlock options for a peer block, stored by full validation or by
 // optimistic mining.
 //
-// A block can reach full validation already holding an id: catch-up's quick validation
-// reserves one through AssignBlockID before it can fail locally and fall through here, and a
-// ProcessBlock caller can send one. The block is stored under that id, because its
+// A block can reach full validation already holding an id when a ProcessBlock caller sends one.
+// Catch-up's quick validation reserves one too, but a local failure after that is retried by quick
+// validation and does not fall through here. The block is stored under that id, because its
 // transactions may already carry it and the store refuses any other id for a reserved hash.
 //
 // mined_set is never set here. Full validation does not tag the block's transactions as
