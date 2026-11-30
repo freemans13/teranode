@@ -757,7 +757,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			if tc.freshCopy {
 				require.NoError(t, err)
-				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.client.addedBlocks(), "full validation's store, refused, then quick validation's")
+				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.addedBlocks(), "full validation's store, refused, then quick validation's")
 
 				stored, err := us.client.GetBlock(ctx, block.Hash())
 				require.NoError(t, err)
