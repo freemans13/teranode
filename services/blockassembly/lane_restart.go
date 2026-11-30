@@ -31,8 +31,8 @@ import (
 // created below the cap height, and is dropped as capped. After the tip falls, a record created at or
 // above the cap height can lie below the cap grant too: one from an older grant recorded at or above
 // it, or one taken while the tip stood above the cap and then fell back, which no row records. A lane
-// with fewer grants caps nothing, and every positioned record of a lane with no grant at all, or only a
-// seed's grant at height 0, is capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
+// with fewer grants caps nothing, and every positioned record of a lane with no grant at all is
+// capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
 // lowest CapGrant.Height (utxoset) over the lanes returned, but no earlier than the time the
 // blockchain database recorded the cap block, or the cap height. A grant is used until it is used
 // up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
@@ -68,7 +68,7 @@ var laneRestartViewWait = 10 * time.Minute
 const (
 	laneRunDone        = "done"
 	laneRunUnsupported = "unsupported"
-	// laneRunNoGrant: no lane has a grant other than a seed's, so there is no window to read.
+	// laneRunNoGrant: no lane has a grant, so there is no window to read.
 	laneRunNoGrant = "no_qualifying_grant"
 	// laneRunNotReady: the lane index did not reach the target in time, so nothing was read.
 	laneRunNotReady  = "not_ready"
@@ -590,7 +590,8 @@ type laneJudge struct {
 	t    *laneRestartToday
 	view *lane.ChainView
 	caps map[uint8]lane.CapGrant
-	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0.
+	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0. A
+	// transaction created within laneRestartMargin before it was inside the read, so it is not capped.
 	floor time.Time
 	// laneSample holds sampled transactions the window would keep that today's sample does not
 	// have, up to laneRestartLaneSampleMax.
@@ -677,7 +678,7 @@ func (j *laneJudge) todayKind(e *laneTodayEntry) string {
 		switch {
 		case !lane.Valid(e.pos):
 			return laneSampleTodayNoPosition
-		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.UnixMilli():
+		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.Add(-laneRestartMargin).UnixMilli():
 			return laneSampleTodayCapped
 		}
 
