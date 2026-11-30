@@ -778,6 +778,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 			attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 
 			if fullFirst {
+				f.dropReservation(t)
 				require.NoError(t, storeInFull())
 			}
 
@@ -815,9 +816,9 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		})
 	}
 
-	// A late insert runs after the unlock, whether the unlock succeeds or fails, and after its
-	// caller gave up, on a context of its own with a deadline. One that fails is counted, and the
-	// commit still runs to its end.
+	// A late insert runs after the store, which follows the unlock, and after its caller gave up,
+	// on a context of its own with a deadline. One that fails is counted, and the commit still runs
+	// to its end. A failed unlock stops the commit before the store, so no insert runs.
 	for _, c := range []struct {
 		name                     string
 		insertFails, unlockFails bool
@@ -837,6 +838,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 			ctx := context.Background()
 			full := &model.Block{Header: block.Header, CoinbaseTx: block.CoinbaseTx, Subtrees: block.Subtrees, TransactionCount: block.TransactionCount, Height: block.Height}
+			f.dropReservation(t)
 			require.NoError(t, client.AddBlock(ctx, full, "legacy"), "stored first, without rows")
 
 			attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
@@ -883,9 +885,14 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 			if c.unlockFails {
 				require.Error(t, err)
-				require.True(t, isBlockCommitted(err), "the block is stored")
+				require.False(t, isBlockCommitted(err), "the commit stopped before the store")
 				require.Equal(t, unlocked, histogramCount(t, prometheusBlockValidationQuickCommitUnlock), "a failed unlock is not timed")
-			} else {
+				require.Zero(t, late.calls, "no store, so no late insert")
+
+				return
+			}
+
+			{
 				require.NoError(t, err, "the block is stored either way")
 				require.Equal(t, unlocked+1, histogramCount(t, prometheusBlockValidationQuickCommitUnlock), "the unlock is timed")
 
@@ -896,7 +903,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 			require.Equal(t, 1, late.calls, "one insert")
 			require.Positive(t, late.unlocksBefore, "the unlock reached the store")
 			require.Equal(t, locks.unlocks.Load(), late.unlocksBefore, "every unlock attempt, retries included, ended before the insert began")
-			require.Equal(t, c.unlockFails, lockedAtInsert, "the output is unlocked in the store when the insert begins, unless the unlock failed")
+			require.False(t, lockedAtInsert, "the output is unlocked in the store when the insert begins")
 			require.True(t, late.live, "the insert runs although the caller gave up")
 			require.WithinDuration(t, start.Add(quickLaneLateInsertTimeout), late.deadline, 5*time.Second)
 
@@ -924,6 +931,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 		ctx := context.Background()
 		full := &model.Block{Header: block.Header, CoinbaseTx: block.CoinbaseTx, Subtrees: block.Subtrees, TransactionCount: block.TransactionCount, Height: block.Height}
+		f.dropReservation(t)
 		require.NoError(t, client.AddBlock(ctx, full, "legacy"), "stored first, without rows")
 
 		quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
@@ -1067,6 +1075,22 @@ func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture
 	f.block = quickLaneFirstBlock(t, f.bv, f.client, fixture)
 
 	return f
+}
+
+// dropReservation clears the block's id reservation, the durable row and this process's copy.
+// bsv-blockchain/teranode#2372 makes StoreBlock refuse a block with no id while its reservation is
+// held, so full validation stores the block first only once the reservation is gone.
+func (f quickLaneCommitFixture) dropReservation(t *testing.T) {
+	t.Helper()
+
+	clearer, ok := f.blockChainStore.(interface {
+		ClearBlockIDReservations(ctx context.Context) (int64, error)
+	})
+	require.True(t, ok, "the fixture's blockchain store clears reservations")
+
+	cleared, err := clearer.ClearBlockIDReservations(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), cleared, "the block's reservation was held")
 }
 
 // quickLaneFirstBlock is fixture as block 1 on genesis, with the ID quick validation reserves for it.

@@ -91,8 +91,10 @@ func TestSetTxMinedStatus_SkippedUnspendableRecords(t *testing.T) {
 		},
 		{
 			// Quick validation tags its creates with the id it reserved, which legacy's store does
-			// not take, so the records carry an id with no blocks row. That must not invalidate.
-			name: "records carrying a reserved id with no block are marked, not invalidated",
+			// not take, so the records carry an id with no blocks row. setMined re-runs quick
+			// validation first; this fixture stores no parents, so that fails and the block waits.
+			name:    "records carrying a reserved id with no block wait for quick validation to rerun",
+			wantErr: true,
 			setup: func(t *testing.T, f *setMinedFixture) {
 				hashes := make([]*chainhash.Hash, 0, len(f.spendable))
 				for _, tx := range f.spendable {

@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -179,7 +180,7 @@ func TestStoreBlock_CallerSuppliedIDMustMatchReservation(t *testing.T) {
 		reserved, err := s.AssignBlockID(ctx, block1.Hash())
 		require.NoError(t, err)
 
-		// sweepStaleReservations deletes rows older than an hour. A retry after a
+		// An older build's sweep deleted rows older than an hour. A retry after a
 		// long outage reads the id back from the UTXO store and arrives here with
 		// no reservation row. Refusing it would wedge that block for good.
 		_, err = s.db.ExecContext(ctx, `DELETE FROM block_id_reservations`)
@@ -234,6 +235,25 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
 			requireNoBlockRow(t, s, "refused store after restart")
 		}},
+		{"a reservation older than the sweep age survives the sweep and still refuses the store", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			age := `UPDATE block_id_reservations SET reserved_at = datetime('now', '-2 hours') WHERE hash = $1`
+			if s.engine == util.Postgres {
+				age = `UPDATE block_id_reservations SET reserved_at = NOW() - interval '2 hours' WHERE hash = $1`
+			}
+
+			_, err = s.db.ExecContext(ctx, age, block1.Hash()[:])
+			require.NoError(t, err)
+
+			s.SweepStaleReservations(ctx)
+			s.blockIDReservations.DeleteAll()
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "the sweep must not free a block quick validation has not finished")
+			requireNoBlockRow(t, s, "store after the sweep")
+		}},
 		{"a stored block still answers that it exists, whatever reservation is left beside it", func(t *testing.T, ctx context.Context, s *SQL) {
 			_, _, err := s.StoreBlock(ctx, block1, "")
 			require.NoError(t, err)
@@ -245,12 +265,13 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.ErrorIs(t, err, errors.ErrBlockExists)
 			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
 		}},
-		{"an invalid block stores without an id while reserved", func(t *testing.T, ctx context.Context, s *SQL) {
+		{"an invalid block is refused without an id while reserved", func(t *testing.T, ctx context.Context, s *SQL) {
 			_, err := s.AssignBlockID(ctx, block1.Hash())
 			require.NoError(t, err)
 
 			_, _, err = s.StoreBlock(ctx, block1, "", options.WithInvalid(true))
-			require.NoError(t, err, "an invalid record trusts no UTXO state, so the reservation does not hold it back")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a verdict on a block quick validation started may come from what it left")
+			requireNoBlockRow(t, s, "refused invalid store")
 		}},
 	}
 

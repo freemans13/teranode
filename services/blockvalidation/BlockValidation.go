@@ -187,6 +187,11 @@ type revalidateBlockData struct {
 	// baseURL is the source URL from which the block was originally retrieved
 	baseURL string
 
+	// queuedUnstored marks a block queued before any route stored it. If another route has
+	// stored it by the time the worker runs, the worker leaves it: writing its records again
+	// would bring back any the pruner has deleted (blockWriteGate).
+	queuedUnstored bool
+
 	// retries tracks the number of revalidation attempts
 	retries int
 
@@ -334,6 +339,9 @@ type BlockValidation struct {
 
 	// blocksCurrentlyValidating tracks blocks being validated to prevent concurrent validation
 	blocksCurrentlyValidating *txmap.SyncedMap[chainhash.Hash, *validationResult]
+
+	// writeGate lets one validation at a time, quick or full, write a block's UTXO records.
+	writeGate blockWriteGate
 
 	// validationDoneHooks, when set, run once a block's validation result is published. They
 	// classify the children held behind a block validated outside the queue and wake the priority
@@ -1912,6 +1920,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		return errors.NewServiceError("[setTxMined][%s] failed to get block header ids", blockHash.String())
 	}
 
+	// Records quick validation wrote carry the id it reserved; queried keeps the ids the slow path
+	// asks about, so a stored block whose records name an id no block holds is found below.
+	queried := &ancestorQueryRecorder{client: u.blockchainClient}
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		ctx,
@@ -1922,7 +1934,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		ids[0],
 		ids[0:], // recent ancestor block IDs - older blocks checked via blockchain client
 		onLongestChain,
-		u.blockchainClient, // blockchain client for slow-path checks of older block IDs
+		queried, // blockchain client for slow-path checks of older block IDs
 		unsetMined...,
 	)); err != nil {
 		// check whether we got already mined errors and mark the block as invalid
@@ -1949,6 +1961,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// a possible improvement, not a requirement, and is left out of this change.
 	if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
 		u.logger.Warnf("[setTxMined][%s] failed closing subtrees after setting mined: %v", block.Hash().String(), releaseErr)
+	}
+
+	if len(unsetMined) == 0 || !unsetMined[0] {
+		if err = u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids()); err != nil {
+			return err
+		}
 	}
 
 	// update block mined_set to true, but only if the block's mined_set generation is still
@@ -2219,6 +2237,18 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		// Use context-aware logger for trace correlation
 		ctxLogger := u.logger.WithTraceContext(ctx)
 
+		// Wait for a quick validation of this block to finish before checking whether it is
+		// stored, so this validation never writes records beside one (blockWriteGate).
+		acquired, gateErr := u.writeGate.acquire(ctx, *blockHash)
+		if gateErr != nil {
+			return errors.NewServiceError("[ValidateBlock][%s] stopped waiting for another validation of this block", blockHash.String(), gateErr)
+		}
+
+		// Released early before a revalidation is queued: the queue can block, and the queued
+		// attempt takes the gate itself.
+		release := sync.OnceFunc(acquired)
+		defer release()
+
 		// Check if block already exists to prevent duplicate validation (unless revalidating)
 		if !opts.IsRevalidation {
 			blockExists, err := u.GetBlockExists(ctx, block.Header.Hash())
@@ -2452,7 +2482,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			blockHeaders, parentBlockHeadersMeta, err = u.parentHeaderRun(ctx, block, previousBlockHeaderCount)
 			if err != nil {
 				ctxLogger.Errorf("[ValidateBlock][%s] failed to get block headers: %s", block.String(), err)
-				u.ReValidateBlock(block, baseURL)
+				release()
+				u.reValidateUnstoredBlock(block, baseURL)
 
 				return errors.NewServiceError("[ValidateBlock][%s] failed to get block headers", block.String(), err)
 			}
@@ -2556,7 +2587,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// CoinbaseTx is non-nil here: the coinbaseNotDelivered precheck at the top of this
 				// function rejects a block without one.
 				if len(block.Subtrees) == 0 && block.CheckCoinbaseOnlyBodyBound() == nil {
-					u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason)
+					if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
+						return refused
+					}
 				} else {
 					// Not rejectFinalHeaderVerdict: that one states the verdict is final, and this
 					// one is not — it is lifted if the parent is reconsidered.
@@ -3009,7 +3042,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			blockHeaders, blockHeadersMeta, err := u.parentHeaderRun(ctx, block, u.settings.BlockValidation.PreviousBlockHeaderCount)
 			if err != nil {
 				u.logger.Errorf("[ValidateBlock][%s] failed to get block headers: %s", block.String(), err)
-				u.ReValidateBlock(block, baseURL)
+				release()
+				u.reValidateUnstoredBlock(block, baseURL)
 
 				return errors.NewServiceError("[ValidateBlock][%s] failed to get block headers", block.String(), err)
 			}
@@ -3100,7 +3134,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) {
 						if !opts.IsRevalidation {
-							u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, "floater: parent not in block and not on chain: "+err.Error())
+							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, "floater: parent not in block and not on chain: "+err.Error()); refused != nil {
+								return refused
+							}
 						}
 
 						return errors.NewBlockInvalidError("[ValidateBlock][%s] block contains a floater (unconfirmed parent not in block): %s", block.Hash().String(), err)
@@ -3119,10 +3155,13 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// condemn a hash on evidence about the delivery rather than about the block. A bound
 				// body IS the miner's committed body, so the record is correct and keeps its full
 				// body for RevalidateBlock to reconsider. The returned error class is unchanged
-				// either way.
+				// either way, except that a store refused because quick validation has not
+				// finished the block returns that refusal instead.
 				if !opts.IsRevalidation {
 					if bodyBoundToHeader {
-						u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason)
+						if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
+							return refused
+						}
 					} else {
 						u.logger.Warnf("[ValidateBlock][%s] not persisting invalid verdict: this validation did not bind the body to the header: %s", block.Hash().String(), reason)
 					}
@@ -3137,7 +3176,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 				if errors.Is(iterationError, errors.ErrBlockInvalid) && !opts.IsRevalidation {
 					reason := iterationError.Error()
-					u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason)
+					if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
+						return refused
+					}
 				}
 
 				return iterationError
@@ -3408,20 +3449,29 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 // NOTE: This must NOT be called during block revalidation, as the block already
 // exists in the database. Calling AddBlock (INSERT) for an existing block will
 // fail with a duplicate key constraint violation.
-func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) {
+//
+// The store refuses the record when the block carries no id and quick validation still holds its
+// id reservation, since the verdict may come from what a cut quick validation left; a block that
+// carries the id is stored under it. The refusal is returned and no invalid notification is sent,
+// so the caller returns it in place of its verdict and the block is retried.
+func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
 	u.logger.Warnf("[ValidateBlock][%s] storing block as invalid: %s", block.Hash().String(), reason)
 
 	// Store the block marked as invalid so we have a record of it. A block that
 	// already had an id reserved (quick validation, or legacy sync handing one
 	// over) may have transactions stamped with that id in the UTXO store, so the
-	// row must be written under it. Without WithID the store would allocate a
-	// fresh id and those transactions would point at an id with no blocks row.
+	// row must be written under it. Without WithID, a hash that still holds its
+	// reservation is refused; one with none gets a fresh id.
 	storeOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithInvalid(true)}
 	if block.ID != 0 {
 		storeOpts = append(storeOpts, blockchainoptions.WithID(uint64(block.ID)))
 	}
 
-	if storeErr := u.blockchainClient.AddBlock(ctx, block, peerID, storeOpts...); storeErr != nil {
+	if storeErr := u.blockchainClient.AddBlock(ctx, block, peerID, storeOpts...); errors.Is(storeErr, errors.ErrBlockQuickValidationUnfinished) {
+		u.logger.Warnf("[ValidateBlock][%s] not storing the invalid verdict: quick validation of this block has not finished: %v", block.Hash().String(), storeErr)
+
+		return storeErr
+	} else if storeErr != nil {
 		u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
 	} else {
 		// Update cache to reflect that block exists
@@ -3431,6 +3481,8 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	}
 
 	u.kafkaNotifyBlockInvalid(block, reason, peerID, peerURL)
+
+	return nil
 }
 
 // rejectForkBelowCheckpoint applies bitcoin-sv's bad-fork-prior-to-checkpoint rule
@@ -4018,6 +4070,11 @@ func (u *BlockValidation) ReValidateBlock(block *model.Block, baseURL string) {
 	u.enqueueRevalidation(revalidateBlockData{block: block, baseURL: baseURL})
 }
 
+// reValidateUnstoredBlock is ReValidateBlock for a block no route had stored when it was queued.
+func (u *BlockValidation) reValidateUnstoredBlock(block *model.Block, baseURL string) {
+	u.enqueueRevalidation(revalidateBlockData{block: block, baseURL: baseURL, queuedUnstored: true})
+}
+
 // reValidateOptimisticallyAddedBlock re-queues a block that was already optimistically
 // AddBlock'd (so it is on-chain) but has NOT successfully completed block.Valid, for
 // revalidation. Unlike ReValidateBlock it carries optimisticallyAdded=true, so a corrupt
@@ -4263,6 +4320,28 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		return errors.NewBlockParentNotMinedError("[reValidateBlock][%s] parent block %s not mined yet", blockData.block.Hash().String(), blockData.block.Header.HashPrevBlock.String())
 	}
 
+	// The subtree pass writes the block's records, so it takes the block's write gate like quick
+	// and full validation do (blockWriteGate).
+	release, err := u.writeGate.acquire(ctx, *blockData.block.Hash())
+	if err != nil {
+		return errors.NewServiceError("[reValidateBlock][%s] stopped waiting for another validation of this block", blockData.block.Hash().String(), err)
+	}
+
+	defer release()
+
+	if blockData.queuedUnstored {
+		stored, existsErr := u.blockchainClient.GetBlockExists(ctx, blockData.block.Hash())
+		if existsErr != nil {
+			return errors.NewServiceError("[reValidateBlock][%s] failed to check whether the block is stored", blockData.block.Hash().String(), existsErr)
+		}
+
+		if stored {
+			u.logger.Infof("[reValidateBlock][%s] another route stored the block after it was queued, not writing its records again", blockData.block.Hash().String())
+
+			return nil
+		}
+	}
+
 	// validate all the subtrees in the block
 	u.logger.Infof("[ReValidateBlock][%s] validating %d subtrees", blockData.block.Hash().String(), len(blockData.block.Subtrees))
 
@@ -4343,7 +4422,7 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 }
 
 // quickValidateSkipsUtxoLock reports whether quick validation should create UTXOs
-// unlocked and skip the post-AddBlock unlock pass for this block. Gated by the
+// unlocked and skip the unlock pass before AddBlock for this block. Gated by the
 // BlockValidation.QuickValidateSkipUtxoLock setting (default off) AND restricted to
 // blocks at or below the highest checkpoint. Uses the standard chain-config checkpoints
 // (not the catchup override) so it fails safe — keeping the lock for any block above the
