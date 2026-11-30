@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -180,36 +181,24 @@ func TestLaneCapGrants(t *testing.T) {
 		}
 	})
 
-	// A seed's grant is recorded at height 0 and its records written after it, so it dates no window:
-	// a lane holding only that row is left out, and a later grant in the lane alone dates it. A live
-	// lease's grant at height 0 dates the window as any other.
-	runLaneHandoutTests(t, "a seed's row", func(t *testing.T, s *SQL) {
-		recordTestGrant(t, s, 3, 1, 1_000, 0)
-		recordTestGrant(t, s, 4, 1, 1_000, 0)
-		recordTestGrant(t, s, 4, 1_001, 2_000, 150)
-
-		open := leaseOpen("live")
+	// A chain started at genesis gives its first lease a grant at height 0. Once that lease closes, the
+	// lane is still returned and caps nothing, so its records are read rather than capped.
+	runLaneHandoutTests(t, "a closed lease's grant at height 0", func(t *testing.T, s *SQL) {
+		open := leaseOpen("validator")
 		open.Height = 0
 
-		_, live, _, err := s.OpenLaneLease(context.Background(), open)
+		id, g, _, err := s.OpenLaneLease(context.Background(), open)
+		require.NoError(t, err)
+
+		_, err = s.ReleaseLaneLease(context.Background(), options.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First + 10})
 		require.NoError(t, err)
 
 		got, err := s.LaneCapGrants(context.Background(), 100)
 		require.NoError(t, err)
-
-		byLane := map[uint8]lane.CapGrant{}
-		for _, g := range got {
-			byLane[g.Lane] = g
-		}
-
-		require.NotContains(t, byLane, uint8(3), "lane 3 holds only the seed's row")
-		require.Equal(t, uint32(150), byLane[4].Height, "the seed's row dates nothing")
-		require.Contains(t, byLane, live.Lane, "a live lease's grant at height 0 dates the window")
-		require.Zero(t, byLane[live.Lane].Height)
-
-		got, err = s.LaneCapGrants(context.Background(), 0)
-		require.NoError(t, err)
-		require.Len(t, got, 3, "at cap height 0 the seed's row is within the cap")
+		require.Len(t, got, 1)
+		require.Equal(t, g.Lane, got[0].Lane)
+		require.Equal(t, lane.FirstPosition, got[0].First, "one grant caps nothing")
+		require.Zero(t, got[0].Height)
 	})
 
 	// A hand-out row whose values do not fit is refused, not passed on.
