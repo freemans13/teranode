@@ -434,8 +434,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 }
 
 // The mined step marks a block that can have no rows mined without them, and one whose files hold a
-// position fewer than its transactions mined with its rows, the mismatch counted. A block with
-// transactions and no subtree list is marked mined without rows, as today's step marks it.
+// position fewer mined with its rows, the mismatch counted; a refused insert leaves the block not
+// yet mined. A block with transactions and no subtree list is marked mined, as today's step marks it.
 func TestMinedStepRowsRule(t *testing.T) {
 	cases := []struct {
 		name string
@@ -466,7 +466,6 @@ func TestMinedStepRowsRule(t *testing.T) {
 				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true),
 					blockchainoptions.WithLaneMapRows(rowsOf(t, []uint64{lane.Pack(9, 1)}))))
 			},
-			mined:    true,
 			rows:     true,
 			failures: 1,
 		},
@@ -522,6 +521,51 @@ func TestMinedStepRowsRule(t *testing.T) {
 			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
 			require.Equal(t, absent+c.absentInc, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
+		})
+	}
+}
+
+// The mined step's lane part writes no rows for a run that unmarks the block, a block stored as
+// invalid, a block of only its coinbase or lanes off, even with the block's lane bitmaps files in
+// place; the first row is the control that does get rows.
+func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
+	cases := []struct {
+		name  string
+		unset bool
+		alter func(f quickLaneCommitFixture, block *model.Block, meta *model.BlockHeaderMeta)
+		rows  bool
+	}{
+		{name: "a block that takes rows", rows: true},
+		{name: "a run that unmarks the block", unset: true},
+		{name: "a block stored as invalid", alter: func(_ quickLaneCommitFixture, _ *model.Block, meta *model.BlockHeaderMeta) { meta.Invalid = true }},
+		{name: "a block of only its coinbase", alter: func(_ quickLaneCommitFixture, block *model.Block, _ *model.BlockHeaderMeta) {
+			block.TransactionCount = 1
+		}},
+		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
+			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+		}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newQuickLaneCommitFixture(t, "MINED_SKIP_"+c.name)
+			withSubtreeFiles(t, f)
+
+			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+			storeByFullValidation(t, f)
+
+			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+			require.NoError(t, err)
+
+			block := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
+			if c.alter != nil {
+				c.alter(f, block, meta)
+			}
+
+			require.NoError(t, f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0))
+			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
 		})
 	}
 }

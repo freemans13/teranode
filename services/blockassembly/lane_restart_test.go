@@ -11,8 +11,10 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
@@ -167,10 +169,9 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 		store func(t *testing.T) laneTestStore
 		// readsOldParent: the store reads P, whose last-update time the spend moved.
 		readsOldParent bool
-		marginKnown    bool
 	}{
-		{"utxoset", newLaneUtxosetStore, false, true},
-		{"aerospike", newLaneAerospikeStore, true, false},
+		{"utxoset", newLaneUtxosetStore, false},
+		{"aerospike", newLaneAerospikeStore, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -184,13 +185,13 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				return createLaneTestTx(t, store, tx, height, pos, true)
 			}
 
-			// Before the window: on Aerospike, more than the margin before the first grant's time;
-			// on utxoset, below its height less the margin. P is an old parent block 1003 took; B is
+			// Before the window: on Aerospike, before the first grant's time; on utxoset, below its
+			// height. P is an old parent block 1003 took; B is
 			// read by neither store.
 			p := create(1, nil, 900, lane.Pack(1, 20))
 			create(2, nil, 990, lane.Pack(1, 16))
 
-			handedAt := time.Now().Add(laneRestartMargin + time.Second)
+			handedAt := time.Now().Add(time.Second)
 
 			time.Sleep(2 * time.Second)
 
@@ -203,7 +204,6 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			create(9, nil, 1000, lane.Pack(9, 5))        // a lane with no grant inside the cap: capped
 			c := create(10, nil, 1000, lane.Pack(1, 40)) // a double-spend's loser: conflicting
 			z := create(11, nil, 1000, lane.None)        // no_position, and in today's pool
-			create(12, nil, 995, lane.Pack(1, 17))       // in the margin: keep, counted in utxoset's margin
 
 			// The child spends P inside the window, which moves P's last-update time: Aerospike
 			// reads P and drops it as mined, utxoset does not read it. The child is kept.
@@ -263,7 +263,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			require.Equal(t, laneRunDone, res.outcome)
 
 			minedRow := uint64(1)
-			read := uint64(12)
+			read := uint64(11)
 
 			if tc.readsOldParent {
 				minedRow++
@@ -271,7 +271,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			}
 
 			require.Equal(t, map[string]uint64{
-				laneRecKeep:        5,
+				laneRecKeep:        4,
 				laneRecMinedRow:    minedRow,
 				laneRecMinedFloor:  1,
 				laneRecCapped:      2,
@@ -280,15 +280,10 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				laneRecAfterReload: 1,
 			}, res.records)
 			require.Equal(t, read, res.stats.Records)
-			require.Equal(t, tc.marginKnown, res.stats.MarginKnown)
-
-			if tc.marginKnown {
-				require.Equal(t, uint64(1), res.stats.MarginRecords, "E, written one block below the first grant")
-			}
 
 			require.Equal(t, map[string]uint64{
 				laneSampleBoth:            2,
-				laneSampleLanesOnly:       3,
+				laneSampleLanesOnly:       2,
 				laneSampleTodayMined:      1,
 				laneSampleTodayCapped:     1,
 				laneSampleTodayNoPosition: 1,
@@ -311,22 +306,14 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				laneLastReadRecords:          float64(read),
 				laneLastTodayReadRecords:     9,
 				laneLastTodayKept:            6,
-				laneLastWouldKeep:            5,
+				laneLastWouldKeep:            4,
 				laneLastReadRatio:            float64(read) / 9,
 				laneLastCapBlocks:            11,
 				laneLastCapBlocksWithoutRows: 9,
 				laneLastSampleRate:           1,
 			}
 
-			if tc.marginKnown {
-				last[laneLastMarginRecords] = 1
-			}
-
 			requireLaneRestartPublished(t, res, last)
-
-			if !tc.marginKnown {
-				require.False(t, prometheusLaneRestartLast.DeleteLabelValues(laneLastMarginRecords), "no margin count where the store cannot tell")
-			}
 		})
 	}
 }
@@ -616,7 +603,8 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 }
 
 // The window starts at the earliest time and lowest height over the lanes' cap grants, but no
-// earlier than the cap block; today's transactions it did not read count as capped if created before.
+// earlier than the cap block. Unread transactions in a lane that caps nothing count as capped only
+// if created before it.
 func TestLaneRestartWindowStart(t *testing.T) {
 	idx := laneTestIndex(t)
 	now := time.Now()
@@ -628,6 +616,7 @@ func TestLaneRestartWindowStart(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		target     uint32 // 1010 when 0
 		grants     []lane.CapGrant
 		read       []utxo.LaneWindowRecord
 		pool       []*utxo.UnminedTransaction
@@ -657,13 +646,26 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
-				tx(10, lane.Pack(1, 34), capAt.Add(-time.Minute)), // inside the margin: missed, not capped
+				tx(10, lane.Pack(1, 34), capAt.Add(-time.Second)), // a second before the cap block: capped
+				tx(16, lane.Pack(1, 36), capAt),                   // at the cap block: missed, not capped
+				tx(12, lane.None, capAt.Add(-time.Hour)),          // no position, however old
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
 			from:       capAt,
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 3},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
+		},
+		{
+			// A target within the retention has cap height 0: no floor, so age caps nothing.
+			name:       "no time rule at cap height 0",
+			target:     100,
+			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 50, HandedAt: now.Add(-2 * time.Hour)}},
+			pool:       []*utxo.UnminedTransaction{tx(14, lane.Pack(1, 35), now.Add(-3*time.Hour))},
+			from:       now.Add(-2 * time.Hour),
+			fromHeight: 50,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{laneSampleTodayNotRead: 1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -683,7 +685,12 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				},
 			}
 
-			today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: now}
+			target := tc.target
+			if target == 0 {
+				target = 1010
+			}
+
+			today := &laneRestartToday{target: laneTestHash(target), targetHeight: target, ids: laneTestIDs(900, 1010), started: now}
 			today.expect(len(tc.pool))
 			today.keep(tc.pool)
 
@@ -807,7 +814,7 @@ func TestLaneRestartReadsAClosedGenesisGrant(t *testing.T) {
 }
 
 // timedLaneWindow is a window reader that keeps, as Aerospike does, every record last updated at or
-// after the window's start less its margin.
+// after the window's start.
 type timedLaneWindow struct {
 	records []utxo.LaneWindowRecord
 	updated []time.Time
@@ -821,7 +828,7 @@ func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow,
 	var read []utxo.LaneWindowRecord
 
 	for i, rec := range w.records {
-		if !w.updated[i].Before(win.From.Add(-win.Margin)) {
+		if !w.updated[i].Before(win.From) {
 			read = append(read, rec)
 		}
 	}
@@ -948,7 +955,7 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	coinbaseTx, err := bt.NewTxFromString("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff03510101ffffffff0100f2052a01000000232103656065e6886ca1e947de3471c9e723673ab6ba34724476417fa9fcef8bafa604ac00000000")
 	require.NoError(t, err)
 
-	for _, h := range []*model.BlockHeader{blockHeader1, blockHeader2} {
+	for _, h := range []*model.BlockHeader{blockHeader1, blockHeader2, blockHeader3} {
 		require.NoError(t, ba.blockchainClient.AddBlock(context.Background(), &model.Block{Header: h, CoinbaseTx: coinbaseTx, TransactionCount: 1, Subtrees: []*chainhash.Hash{}}, ""))
 	}
 
@@ -962,9 +969,32 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	_, err = deps.capTime(context.Background(), blockHeader2.Hash(), 3, 3)
 	require.Error(t, err, "no block at that height on the target's chain")
 
+	limited := &headerLimitClient{ClientI: ba.blockchainClient, limit: 2}
+	ba.blockchainClient, ba.settings.BlockChain.MaxBlockHeadersPerRequest = limited, 2
+	at, err = deps.capTime(context.Background(), blockHeader3.Hash(), 3, 1)
+	require.NoError(t, err, "a server limit below the blocks to read")
+	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at, "the next request starts below the oldest header of the one before")
+	require.Equal(t, []uint64{2, 1}, limited.counts, "each request within the limit")
+
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
 	require.Nil(t, deps.window, "the SQL store cannot read the window")
 	require.Equal(t, ba.settings.UtxoStore.UnminedTxRetention, deps.retention)
+}
+
+// headerLimitClient refuses a header read above limit, as the blockchain service does, and records each count.
+type headerLimitClient struct {
+	blockchain.ClientI
+	limit  uint64
+	counts []uint64
+}
+
+func (c *headerLimitClient) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	c.counts = append(c.counts, count)
+	if count > c.limit {
+		return nil, nil, errors.NewInvalidArgumentError("%d headers requested, maximum is %d", count, c.limit)
+	}
+
+	return c.ClientI.GetBlockHeaders(ctx, hash, count)
 }
 
 // blockingWindowStore is a UTXO store whose window read blocks until its run is cancelled, and says

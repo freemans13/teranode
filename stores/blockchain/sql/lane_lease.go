@@ -166,8 +166,9 @@ func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lan
 // RenewLaneLease records a renewal at the database's now. With WantGrant it also records the next
 // grant, targeting Rate × GrantDuration and at least GrantMin, capped by settings.MaxLaneGrant and
 // the positions remaining in the lane, or returns the one a lost reply never delivered
-// (repeatedGrant), with recorded false. A lease that is closed, or is not the lane's current one,
-// gets closed = true and nothing is written.
+// (repeatedGrant). recorded is true when this call wrote the grant, even if a retry of its
+// transaction only found that row again, and false when an earlier call wrote it. A lease that is
+// closed, or is not the lane's current one, gets closed = true and nothing is written.
 func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, recorded, closed bool, err error) {
 	if req.WantGrant && req.GrantMin == 0 {
 		return lane.Grant{}, false, false, false, errors.NewInvalidArgumentError("lane grant size must be at least 1")
@@ -184,7 +185,8 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 		if n, err := res.RowsAffected(); err != nil {
 			return errors.NewStorageError("could not renew the lane lease", err)
 		} else if n == 0 {
-			closed = true
+			// An earlier attempt of this call that rolled back wrote nothing, so keep nothing it set.
+			grant, granted, recorded, closed = lane.Grant{}, false, false, true
 			return nil
 		}
 
@@ -192,12 +194,15 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 			return nil
 		}
 
-		grant, recorded, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
+		var wrote bool
+
+		grant, wrote, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
 		if err != nil {
 			return err
 		}
 
-		granted = true
+		// A retry after a commit whose reply was lost repeats the row this call already wrote.
+		granted, recorded = true, recorded || wrote
 
 		if renewLeaseAttemptHook != nil {
 			return renewLeaseAttemptHook(tx)
