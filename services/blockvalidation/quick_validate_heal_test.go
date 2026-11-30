@@ -890,6 +890,7 @@ func (h *preBindHarness) restart(utxoStore utxo.Store, subtreeStore blob.Store) 
 		utxoStore:                     utxoStore,
 		subtreeStore:                  subtreeStore,
 		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
@@ -1684,15 +1685,15 @@ func spendFromEveryRecord(h *preBindHarness, wide *bt.Tx, height uint32) error {
 	return err
 }
 
-// At utxostore_laneMigration shadow, a block another route stored first, without lane rows, gets the
-// rows quick validation builds through its late insert. Kill quick validation at every write, then
-// start the next process as block validation starts: the block's rows must equal a clean run's.
-func TestQuickValidate_KillAtEveryWrite_LaneRowsOfABlockStoredFirst(t *testing.T) {
+// At utxostore_laneMigration shadow quick validation writes each subtree's lane bitmaps file before
+// it stores the block with mined_set false, then inserts the block's rows and sets mined_set. Kill it
+// at every write and recover as catch-up does: the block's rows must hold its records' positions.
+func TestQuickValidate_KillAtEveryWrite_LaneRowsHoldTheRecordsPositions(t *testing.T) {
 	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
 		want, names, failure := laneRowsCrashRun(t, mode, 0, false)
 		require.Empty(t, failure, "the clean run must complete the block")
 		require.NotEmpty(t, want, "the clean run stores rows")
-		require.Contains(t, names, "chain.InsertLaneMapRows", "the clean run reaches the late insert: %v", names)
+		require.Contains(t, names, "chain.InsertLaneMapRows", "the clean run inserts the rows: %v", names)
 
 		t.Logf("a clean run makes %d writes: %v", len(names), names)
 
@@ -1701,16 +1702,17 @@ func TestQuickValidate_KillAtEveryWrite_LaneRowsOfABlockStoredFirst(t *testing.T
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
 					got, _, failure := laneRowsCrashRun(t, mode, at, lostReply)
 					require.Empty(t, failure)
-					require.Equal(t, want, got, "the block's lane rows must equal a clean run's")
+					require.Len(t, got, len(want), "as many rows as a clean run stores")
+					require.Equal(t, want[0].Lane, got[0].Lane, "in the clean run's lane")
 				})
 			}
 		}
 	})
 }
 
-// laneRowsCrashRun is crashRun at shadow for a block legacy's full validation stores first, with its
-// records but no id and no rows. The next process recovers as catch-up does, the setMined worker's
-// step included, which inserts the rows. It returns the block's lane rows.
+// laneRowsCrashRun is crashRun at shadow: quick validation killed at the write numbered at, then the
+// next process recovering as catch-up does, the setMined worker's step included. It returns the
+// block's lane rows, or a failure when they do not hold exactly its records' positions.
 func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (rows []lane.MapRow, names []string, failure string) {
 	h := newCrashHarness(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
@@ -1722,43 +1724,19 @@ func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (row
 	taker.SetLanePositionSource(&quickLaneSource{lane: 7})
 
 	f := h.interruptedBlock()
-	chain := h.chain
+	absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-	utxoStore := h.utxoStore
+	names, failure = h.crashAndRecover(f, &killSwitch{at: at, lostReply: lostReply}, func(h *preBindHarness, f interruptedBlock) error {
+		err := h.recoverByCatchup(f.block)
 
-	byID := map[chainhash.Hash]*bt.Tx{}
-	for _, tx := range append(append([]*bt.Tx{}, f.parents...), f.txs...) {
-		byID[*tx.TxIDChainHash()] = tx
-	}
+		// A failed rows insert leaves mined_set false, and the worker runs the block again.
+		for retry := 0; err != nil && retry < 3; retry++ {
+			t.Logf("the setMined worker runs the block again after: %v", err)
 
-	// Legacy's full validation writes the block's records and spends as the validator does, and
-	// stores the block, after catch-up chose to quick-validate it and before the reservation, which
-	// then hands quick validation the stored block's id.
-	fullValidation := func() {
-		for _, tx := range f.txs {
-			extended := tx.Clone()
-			for _, in := range extended.Inputs {
-				out := byID[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
-				in.PreviousTxSatoshis, in.PreviousTxScript = out.Satoshis, out.LockingScript
-			}
-
-			_, _, err := utxoStore.SpendAndCreate(h.ctx, extended, f.block.Height)
-			require.NoError(t, err)
+			err = h.setMinedAsTheWorkerDoes(f.block)
 		}
 
-		require.NoError(t, chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"))
-	}
-
-	var stored sync.Once
-
-	k := &killSwitch{at: at, lostReply: lostReply, before: func(name string) {
-		if name == "chain.AssignBlockID" {
-			stored.Do(fullValidation)
-		}
-	}}
-
-	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
-		if err := h.recoverByCatchup(f.block); err != nil {
+		if err != nil {
 			return err
 		}
 
@@ -1772,7 +1750,19 @@ func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (row
 		return err
 	})
 
-	return rows, names, failure
+	if failure != "" {
+		return rows, names, failure
+	}
+
+	if at == 0 && laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent) != absent {
+		return rows, names, "the clean run left a subtree without its lane bitmaps file"
+	}
+
+	if want := rowsOf(t, storedLanePositions(t, h.utxoStore, f.txs)); !slices.EqualFunc(want, rows, func(a, b lane.MapRow) bool { return reflect.DeepEqual(a, b) }) {
+		return rows, names, fmt.Sprintf("the rows %+v are not the rows of the records' positions %+v", rows, want)
+	}
+
+	return rows, names, ""
 }
 
 // At utxostore_laneMigration shadow the heal writes each subtree's lane bitmaps file from its creates,
