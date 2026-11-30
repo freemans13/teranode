@@ -109,8 +109,19 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		return false, err
 	}
 
+	// At shadow the pass collects the lane positions its creates return, and found records' positions,
+	// and the heal writes each subtree's lane bitmaps file from them. The setMined that follows reads
+	// those files and inserts the block's rows before it sets mined_set (storeMinedLaneRows).
+	ctx = u.withQuickLanePositions(ctx)
+
 	if _, err = u.processBlockSubtrees(ctx, block, u.quickValidateOutpointOnly(block), nil); err != nil {
 		return false, err
+	}
+
+	if q := quickLanePositionsFrom(ctx); q != nil {
+		if err = u.storeQuickLaneBitmaps(ctx, block, q.subtreeBitmaps(len(block.Subtrees))); err != nil {
+			return false, err
+		}
 	}
 
 	// No unlock pass: the setMined that follows clears the lock flag on every record it marks.

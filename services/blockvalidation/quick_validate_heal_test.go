@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1069,9 +1070,18 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 
 // crashHealRun kills the setMined worker's step at the write numbered at, for a block an older build
 // stored without the records its cut quick validation never wrote, then runs the step again in the
-// next process.
-func crashHealRun(t *testing.T, mode crashMode, at int, lostReply bool) (names []string, failure string) {
+// next process. With lanes, the node runs at utxostore_laneMigration shadow, and the block's lane map
+// rows are returned.
+func crashHealRun(t *testing.T, mode crashMode, at int, lostReply, lanes bool) (names []string, rows []lane.MapRow, failure string) {
 	h := newCrashHarness(t, mode)
+
+	if lanes {
+		h.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		taker, ok := utxo.As[utxo.LanePositionTaker](h.utxoStore)
+		require.True(t, ok)
+		taker.SetLanePositionSource(&quickLaneSource{lane: 7})
+	}
 
 	f := h.interruptedBlock()
 	h.storedWithoutItsRecords(f, interruptionCuts[1])
@@ -1087,6 +1097,8 @@ func crashHealRun(t *testing.T, mode crashMode, at int, lostReply bool) (names [
 	h.bv.subtreeStore = &killBlobStore{Store: subtreeStore, k: k}
 	h.bv.blockchainClient = &killChain{ClientI: chain, k: k}
 
+	absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
+
 	if err := h.bv.setTxMinedStatus(ctx, f.block.Hash()); err != nil {
 		_ = h.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), err)
 	}
@@ -1095,20 +1107,42 @@ func crashHealRun(t *testing.T, mode crashMode, at int, lostReply bool) (names [
 	names = append([]string(nil), k.names...)
 	k.mu.Unlock()
 
+	// A heal that runs to its end writes every subtree's lane bitmaps file itself, so the mined step
+	// finds none missing.
+	if lanes && at == 0 && laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent) != absent {
+		return names, nil, "the clean heal left a subtree without its lane bitmaps file"
+	}
+
 	h.restart(utxoStore, subtreeStore)
 
 	if err := h.setMinedAsTheWorkerDoes(f.block); err != nil {
-		return names, "recovery failed: " + err.Error()
+		return names, nil, "recovery failed: " + err.Error()
 	}
 
-	return names, h.blockCompleteFailure(f, child)
+	if failure = h.blockCompleteFailure(f, child); failure != "" || !lanes {
+		return names, nil, failure
+	}
+
+	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	rows, err = h.chain.LaneMapRows(h.ctx, blockMeta.ID)
+	require.NoError(t, err)
+
+	// The rows must hold exactly the positions the block's records carry. Which positions a run's
+	// creates take and lose depends on their order, so two clean runs can store different holes.
+	if want := rowsOf(t, storedLanePositions(t, h.utxoStore, f.txs)); !slices.EqualFunc(want, rows, func(a, b lane.MapRow) bool { return reflect.DeepEqual(a, b) }) {
+		return names, rows, fmt.Sprintf("the rows %+v are not the rows of the records' positions %+v", rows, want)
+	}
+
+	return names, rows, ""
 }
 
 // Kill the setMined worker's heal of a block stored without its records at every write, then run the
 // worker again in the next process. Every kill must end with the block complete and its child valid.
 func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		names, failure := crashHealRun(t, mode, 0, false)
+		names, _, failure := crashHealRun(t, mode, 0, false, false)
 		require.Empty(t, failure, "the clean run must complete the block")
 
 		t.Logf("a clean heal makes %d writes: %v", len(names), names)
@@ -1116,7 +1150,7 @@ func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
-					_, failure := crashHealRun(t, mode, at, lostReply)
+					_, _, failure := crashHealRun(t, mode, at, lostReply, false)
 					require.Empty(t, failure)
 				})
 			}
@@ -1739,4 +1773,28 @@ func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (row
 	})
 
 	return rows, names, failure
+}
+
+// At utxostore_laneMigration shadow the heal writes each subtree's lane bitmaps file from its creates,
+// and the setMined that follows inserts the block's rows before it sets mined_set. Kill the heal's
+// setMined step at every write: after the next run, the block's rows hold its records' positions.
+func TestSetMined_KillAtEveryWriteOfTheHeal_LaneRowsHoldTheRecordsPositions(t *testing.T) {
+	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
+		names, want, failure := crashHealRun(t, mode, 0, false, true)
+		require.Empty(t, failure, "the clean heal must complete the block")
+		require.NotEmpty(t, want, "the clean heal stores rows")
+
+		t.Logf("a clean heal makes %d writes: %v", len(names), names)
+
+		for at := 1; at <= len(names); at++ {
+			for _, lostReply := range []bool{false, true} {
+				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					_, got, failure := crashHealRun(t, mode, at, lostReply, true)
+					require.Empty(t, failure)
+					require.Len(t, got, len(want), "as many rows as a clean heal stores")
+					require.Equal(t, want[0].Lane, got[0].Lane, "in the clean heal's lane")
+				})
+			}
+		}
+	})
 }
