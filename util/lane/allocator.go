@@ -42,8 +42,7 @@ const (
 	firstUnleasedLane = 254
 )
 
-// Why a take found no position in hand, the reason label of teranode_lane_wait_seconds. A grant no
-// longer ages, so the aged_out reason is gone.
+// Why a take found no position in hand, the reason label of teranode_lane_wait_seconds.
 const (
 	waitUsedUp  = "used_up"
 	waitNoLease = "no_lease"
@@ -447,8 +446,8 @@ func (a *Allocator) leaveCurrentLocked() {
 	a.signal()
 }
 
-// waitReasonLocked is why a take that must wait found no position in hand: no lease, or a grant
-// used up before the next one arrived.
+// waitReasonLocked is why a take that must wait found no position in hand. With a live lease, the
+// only way to have none is a grant used up with no spare to move to (leaveCurrentLocked).
 func (a *Allocator) waitReasonLocked() string {
 	if !a.leased || !a.withinStopLocked() {
 		return waitNoLease

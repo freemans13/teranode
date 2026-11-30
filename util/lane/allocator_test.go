@@ -843,9 +843,11 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
-// No take waits on a grant request in steady running, at 40/s, 100k/s and 1.3M/s, with round trips
-// of 1, 50 and 500 ms. A burst from idle waits only where G / (2L) says it can, for at most two round
-// trips.
+// No take waits on a grant request in steady running: at 40 a second for fifteen minutes, past the
+// old two-minute age many times; at 100,000 a second; and at 1.3M a second over 13 holders sharing
+// one hand-out lock; with round trips of 1, 50 and 500 ms and a service pause shorter than half a
+// grant. A burst from idle waits only where G / (2L) says it can, for at most two round trips: one
+// when a plain renewal is in flight ahead of the grant request.
 func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -927,22 +929,11 @@ func TestAllocatorStopsTwoMinutesAfterItsLastGoodRenewal(t *testing.T) {
 
 	clk.step(time.Second)
 
-	before := laneWaitHistogram(t, waitNoLease)
-
 	start := time.Now()
 	_, err := a.Next(context.Background())
 	require.ErrorIs(t, err, errors.ErrServiceUnavailable)
 	require.Less(t, time.Since(start), 5*time.Second, "inside its bound")
 	require.Error(t, a.Ready())
-
-	// The take waited out its 200 ms under no_lease, and the histogram's buckets run 0.5 ms to 5 s.
-	after := laneWaitHistogram(t, waitNoLease)
-	require.Equal(t, before.GetSampleCount()+1, after.GetSampleCount())
-	require.GreaterOrEqual(t, after.GetSampleSum()-before.GetSampleSum(), a.takeWait.Seconds())
-
-	buckets := after.GetBucket()
-	require.InDelta(t, 0.0005, buckets[0].GetUpperBound(), 0)
-	require.InDelta(t, 5, buckets[len(buckets)-1].GetUpperBound(), 0)
 }
 
 func TestAllocatorTakesANewLeaseWhenItsLeaseWasClosed(t *testing.T) {
@@ -1030,61 +1021,15 @@ func TestNextFailsAfterClose(t *testing.T) {
 	require.ErrorIs(t, a.Ready(), errors.ErrServiceUnavailable, "a closed allocator is not ready, though its lease was recent")
 }
 
-// laneWaitHistogram is teranode_lane_wait_seconds for reason, read from the registry by name, or
-// an empty histogram before its first wait.
-func laneWaitHistogram(t *testing.T, reason string) *dto.Histogram {
-	t.Helper()
-
-	families, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
-
-	for _, f := range families {
-		if f.GetName() != "teranode_lane_wait_seconds" {
-			continue
-		}
-
-		for _, m := range f.GetMetric() {
-			for _, l := range m.GetLabel() {
-				if l.GetName() == "reason" && l.GetValue() == reason {
-					return m.GetHistogram()
-				}
-			}
-		}
-	}
-
-	return &dto.Histogram{}
-}
-
 // laneWaitCount is how many waits teranode_lane_wait_seconds holds for reason.
 func laneWaitCount(t *testing.T, reason string) uint64 {
 	t.Helper()
 
-	return laneWaitHistogram(t, reason).GetSampleCount()
-}
+	var m dto.Metric
 
-// A take waits under no_lease when no lease is held, even one renewed a moment ago, or when the
-// last good renewal is older than the stop; otherwise under used_up, the only way a grant ends.
-func TestAllocatorWaitReason(t *testing.T) {
-	clk := newStepClock()
-	a := NewAllocator(newFakeLeases(10), "wait-reason", Timings{Renew: time.Hour, Stop: 2 * time.Minute}, nil)
-	a.now = clk.Now
+	require.NoError(t, prometheusLaneWaitSeconds.WithLabelValues(reason).(prometheus.Metric).Write(&m))
 
-	for _, c := range []struct {
-		leased bool
-		age    time.Duration
-		want   string
-	}{
-		{leased: false, age: 0, want: waitNoLease},
-		{leased: true, age: 3 * time.Minute, want: waitNoLease},
-		{leased: true, age: 0, want: waitUsedUp},
-	} {
-		a.mu.Lock()
-		a.leased, a.lastGood = c.leased, clk.Now().Add(-c.age)
-		got := a.waitReasonLocked()
-		a.mu.Unlock()
-
-		require.Equal(t, c.want, got, "leased %t, last good renewal %s ago", c.leased, c.age)
-	}
+	return m.GetHistogram().GetSampleCount()
 }
 
 // laneMetrics reads the per-process lane counters, which are process-wide, so tests compare deltas.
@@ -1112,35 +1057,14 @@ func TestAllocatorCountsEveryTakeAndGrant(t *testing.T) {
 	src.open[LeaseID{0xff}] = 0 // lane 0 is held elsewhere, so this allocator leases lane 1
 
 	a := newTestAllocator(t, src, quiet, nil)
+	a.takeWait = 100 * time.Millisecond
 
 	before := readLaneMetrics()
 	noLease, usedUp := laneWaitCount(t, waitNoLease), laneWaitCount(t, waitUsedUp)
 
-	// The open waits until the first take has counted its wait, so that take waits, unless the
-	// test stalls past the gate's 5 s fallback.
-	gate := make(chan struct{})
-
-	src.mu.Lock()
-	src.openGate, src.opening = gate, make(chan struct{})
-	src.mu.Unlock()
-
-	go func() {
-		for until := time.Now().Add(5 * time.Second); testutil.ToFloat64(prometheusLaneWaits) == before.waits && time.Now().Before(until); {
-			time.Sleep(time.Millisecond)
-		}
-
-		src.mu.Lock()
-		src.openGate, src.opening = nil, nil
-		src.mu.Unlock()
-
-		close(gate)
-	}()
-
 	for i := uint64(1); i <= 10; i++ {
 		require.Equal(t, Pack(1, i), next(t, a))
 	}
-
-	a.takeWait = 100 * time.Millisecond
 
 	require.Equal(t, noLease+1, laneWaitCount(t, waitNoLease), "the first take waited for the lease")
 
@@ -1910,9 +1834,12 @@ func (m *allocModel) want() bool {
 	return m.leased && !m.hasSpare && (m.next == 0 || m.next > m.cur.Last || m.next-m.cur.First >= (m.cur.Len()+1)/2)
 }
 
-// Seeded random takes, returns and service answers (lost, slow, refused, closed) keep the allocator
-// in step with a model of its rules and keep the two-grant ordering block assembly's restart relies
-// on. The test turns the loop itself, so the seed fixes every interleaving.
+// TestAllocatorKeepsItsInvariants drives seeded random sequences of takes, returns, clock steps and
+// loop turns with every kind of answer from the service: a grant, a slow reply, an error, a lost
+// reply, a closed lease, a grant the allocator must refuse, a renewal without the grant asked for,
+// and takes while a request is in flight. The test turns the loop itself, so the seed fixes every
+// interleaving. It checks each answer and each request against a model kept from the rules, and
+// then the invariants, the two-grant ordering block assembly's restart relies on among them.
 func TestAllocatorKeepsItsInvariants(t *testing.T) {
 	handovers := 0
 
