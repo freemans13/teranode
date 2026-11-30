@@ -627,7 +627,7 @@ func TestSetMined_StoredWithoutItsRecords_WorkerHeals(t *testing.T) {
 type killSwitch struct {
 	mu        sync.Mutex
 	at        int
-	target    string // when set, the write named target dies instead of the one numbered at
+	target    string            // when set, the write named target dies instead of the one numbered at
 	before    func(name string) // when set, runs before each write is counted, as another process would
 	lostReply bool
 	calls     int
@@ -1675,8 +1675,8 @@ func TestQuickValidate_KillAtEveryWrite_LaneRowsOfABlockStoredFirst(t *testing.T
 }
 
 // laneRowsCrashRun is crashRun at shadow for a block legacy's full validation stores first, with its
-// records but no id and no rows. The next process runs block validation's start-up pass, then recovers as catch-up
-// does. It returns the block's lane rows.
+// records but no id and no rows. The next process recovers as catch-up does, the setMined worker's
+// step included, which inserts the rows. It returns the block's lane rows.
 func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (rows []lane.MapRow, names []string, failure string) {
 	h := newCrashHarness(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
@@ -1724,11 +1724,6 @@ func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (row
 	}}
 
 	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
-		// What block validation runs when it starts.
-		if outcomes := h.bv.recoverLaneRows(h.ctx); outcomes[laneRecoverFailed] > 0 {
-			t.Logf("the start-up pass failed for the block: %v", outcomes)
-		}
-
 		if err := h.recoverByCatchup(f.block); err != nil {
 			return err
 		}
