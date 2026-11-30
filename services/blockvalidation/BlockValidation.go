@@ -84,9 +84,10 @@ type ValidateBlockOptions struct {
 	IsRevalidation bool
 
 	// IsRequeuedRetry marks an attempt that the revalidation worker started for a block that
-	// failed BEFORE it was stored. It exists solely to stop that retry from enqueuing itself
-	// again — it must NOT be confused with IsRevalidation, which asserts the block is already
-	// on the chain and marked invalid, a precondition this path does not meet.
+	// failed BEFORE it was stored. It stops that retry from enqueuing itself again, and it makes
+	// the retry return at once, without waiting, when another validation still owns the
+	// block's validation slot or holds its write gate. It must NOT be confused with IsRevalidation, which asserts
+	// the block is already on the chain and marked invalid, a precondition this path does not meet.
 	IsRequeuedRetry bool
 
 	// PeerID is the P2P peer identifier used for reputation tracking.
@@ -720,8 +721,9 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 							//   ValidateBlock() → updateSubtreesDAH() → SetBlockSubtreesSet() → notification
 							//
 							// Quick Validation (Catchup) sends no BlockSubtreesSet: its commitBlock inserts
-							// the block with subtrees_set and mined_set already true, so this worker would
-							// skip the block on its MinedSet guard anyway.
+							// the block with subtrees_set true, and with mined_set true when lanes are off, so
+							// this worker would skip the block on its MinedSet guard anyway. At shadow its
+							// commit runs the mined step itself, or queues the block here when that fails.
 							//
 							// TIMING GUARANTEES:
 							// BlockSubtreesSet is sent AFTER:
@@ -1091,6 +1093,24 @@ func (u *BlockValidation) processRevalidation(ctx context.Context, blockData rev
 	default:
 	}
 
+	// This attempt wrote nothing because the block's validation slot is taken or its write gate is
+	// held. Wait off the worker until that attempt has finished and the gate is free, then queue the
+	// block again without spending a retry. A not-yet-added
+	// retry also waits out the grace window, as below, so it does not read its own busy result.
+	var gateBusy *blockWriteGateBusyError
+	if errors.As(err, &gateBusy) {
+		u.logger.Infof("[BlockValidation:start][%s] another validation of this block still owns its validation slot or holds its write gate, revalidating once that attempt has finished and the gate is free", blockData.block.String())
+
+		var delay time.Duration
+		if blockData.useFullValidation {
+			delay = revalidateFromScratchDelay
+		}
+
+		go u.requeueRevalidationWhenGateFree(ctx, blockData, delay)
+
+		return
+	}
+
 	// reValidateBlock found the parent not mined yet, so it read nothing and has no verdict. Check
 	// again after a delay, from a goroutine, so the worker goes straight back to the channel. This
 	// does not spend the ordinary retry budget below, which re-queues at once.
@@ -1146,6 +1166,30 @@ func (u *BlockValidation) requeueRevalidationAfter(ctx context.Context, blockDat
 	case u.revalidateBlockChan <- blockData:
 	case <-ctx.Done():
 	}
+}
+
+// requeueRevalidationWhenGateFree puts blockData back on revalidateBlockChan once no other
+// attempt is validating the block and no validation holds its write gate, and delay has passed
+// after that. It runs in its own goroutine, never on the worker, and stops at shutdown.
+func (u *BlockValidation) requeueRevalidationWhenGateFree(ctx context.Context, blockData revalidateBlockData, delay time.Duration) {
+	if inFlight, ok := u.blocksCurrentlyValidating.Get(*blockData.block.Hash()); ok {
+		finished := inFlight.settled
+		if finished == nil {
+			finished = inFlight.done
+		}
+
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	if err := u.writeGate.waitFree(ctx, *blockData.block.Hash()); err != nil {
+		return
+	}
+
+	u.requeueRevalidationAfter(ctx, blockData, delay)
 }
 
 // processBlockMinedNotSet enqueues every block the blockchain reports as still needing
@@ -1975,6 +2019,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// mined_set here would make the worker's MinedSet guard and the mined-not-set sweep both
 	// skip the block for good, leaving its transactions tagged for a chain state that no
 	// longer holds.
+	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
+	// it, so records an earlier step finished are in them.
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0); err != nil {
+		return err
+	}
+
 	if err = u.blockchainClient.SetBlockMinedSet(ctx, blockHash, minedSetGeneration); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			// Not a failure of this run: the block must be processed again under its new
@@ -2078,6 +2128,13 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 
 	existingResult, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(*blockHash, result)
 
+	// The revalidation worker's retry does not wait for another attempt, which can itself wait
+	// minutes on the block's write gate. processRevalidation queues it again once that attempt is
+	// done and the gate is free.
+	if !wasFirst && opts != nil && opts.IsRequeuedRetry {
+		return newBlockWriteGateBusyError("ValidateBlock", blockHash)
+	}
+
 	if !wasFirst {
 		// Another thread is validating, wait for result
 		u.logger.Debugf("[ValidateBlock][%s] waiting for concurrent validation", blockHash.String())
@@ -2174,19 +2231,13 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 // aerospike_enable_setmined_filter_expressions on: that path filters out a record already
 // holding the id and only unlocks it.
 //
-// A block with no id (block.ID == 0) gets no WithID, so the store assigns one. The result is nil
-// only when there is no option at all: at shadow it can hold just WithLaneMapRows.
+// A block with no id (block.ID == 0) gets no WithID, so the store assigns one, and no options at
+// all. The block's lane map rows go in at the mined step, not with the store (storeMinedLaneRows).
 func (u *BlockValidation) buildAddBlockOpts(ctx context.Context, block *model.Block) []blockchainoptions.StoreBlockOption {
 	var opts []blockchainoptions.StoreBlockOption
 
 	if block.ID != 0 {
 		opts = append(opts, blockchainoptions.WithID(uint64(block.ID)))
-	}
-
-	// At utxostore_laneMigration shadow the block's lane map rows, stored in the block's own
-	// transaction; see laneRows.
-	if rows := u.laneRows(ctx, block); rows != nil {
-		opts = append(opts, blockchainoptions.WithLaneMapRows(rows))
 	}
 
 	return opts
@@ -2238,10 +2289,21 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		ctxLogger := u.logger.WithTraceContext(ctx)
 
 		// Wait for a quick validation of this block to finish before checking whether it is
-		// stored, so this validation never writes records beside one (blockWriteGate).
-		acquired, gateErr := u.writeGate.acquire(ctx, *blockHash)
-		if gateErr != nil {
-			return errors.NewServiceError("[ValidateBlock][%s] stopped waiting for another validation of this block", blockHash.String(), gateErr)
+		// stored, so this validation never writes records beside one (blockWriteGate). The
+		// revalidation worker's retry takes the gate only if it is free: another validation can
+		// hold it for minutes, and the worker is its queue's only consumer.
+		var acquired func()
+
+		if opts.IsRequeuedRetry {
+			var free bool
+			if acquired, free = u.writeGate.tryAcquire(*blockHash); !free {
+				return newBlockWriteGateBusyError("ValidateBlock", blockHash)
+			}
+		} else {
+			var gateErr error
+			if acquired, gateErr = u.writeGate.acquire(ctx, *blockHash); gateErr != nil {
+				return errors.NewServiceError("[ValidateBlock][%s] stopped waiting for another validation of this block", blockHash.String(), gateErr)
+			}
 		}
 
 		// Released early before a revalidation is queued: the queue can block, and the queued
@@ -2253,8 +2315,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		if !opts.IsRevalidation {
 			blockExists, err := u.GetBlockExists(ctx, block.Header.Hash())
 			if err != nil {
-				// If there's an error checking existence, proceed with validation
-				ctxLogger.Warnf("[ValidateBlock][%s] error checking block existence: %v, proceeding with validation", block.Header.Hash().String(), err)
+				return errors.NewServiceError("[ValidateBlock][%s] failed to check whether the block is stored", block.Header.Hash().String(), err)
 			} else if blockExists {
 				// Block exists - check if it's invalid
 				_, blockMeta, err := u.blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
@@ -3219,10 +3280,6 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				}
 			} else {
 				// Normal case - add new block
-				// The options are built first, on the caller's context: at utxostore_laneMigration
-				// shadow they read the subtrees' lane bitmaps, for up to laneBitmapReadTimeout, and
-				// that time must not come out of the store's own budget below. A cancelled caller
-				// only leaves the block without lane rows.
 				addBlockOpts := u.buildAddBlockOpts(ctx, block)
 
 				// Use background context for critical database operation
@@ -4323,10 +4380,12 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 	}
 
 	// The subtree pass writes the block's records, so it takes the block's write gate like quick
-	// and full validation do (blockWriteGate).
-	release, err := u.writeGate.acquire(ctx, *blockData.block.Hash())
-	if err != nil {
-		return errors.NewServiceError("[reValidateBlock][%s] stopped waiting for another validation of this block", blockData.block.Hash().String(), err)
+	// and full validation do (blockWriteGate). It does not wait for it: another validation can hold
+	// it for minutes, and this is the single revalidation worker. processRevalidation queues the
+	// block again once the gate is free.
+	release, acquired := u.writeGate.tryAcquire(*blockData.block.Hash())
+	if !acquired {
+		return newBlockWriteGateBusyError("reValidateBlock", blockData.block.Hash())
 	}
 
 	defer release()
