@@ -3,9 +3,10 @@ package lane
 import "time"
 
 // CapGrant is where one lane's positions older than a height end, while the chain tip does not fall:
-// block assembly's restart window starts at it (the lanes design, "Job two: block assembly's
-// restart"). It is the grant two before the lane's first grant handed out at or above the height, or
-// the lane's second-newest grant when every grant is below the height.
+// block assembly's restart window starts from it, but no earlier than the cap block (the lanes
+// design, "Job two: block assembly's restart"). It is the grant two before the lane's first grant
+// handed out at or above the height, or the lane's second-newest grant when every grant is below
+// the height.
 //
 // The rule it rests on is stated on a row's effective range, its first position to one below the
 // next row's first. A lane's rows rise by first in the order they were recorded, and every position
