@@ -565,11 +565,11 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// the row is redundant and the age-based sweep will reclaim it — so log and do
 	// not fail the (already-committed) StoreBlock.
 	//
-	// A valid block stored without an id has no reservation to drop: storeBlock refused it if
-	// one existed (refuseUnfinishedQuickValidation), so that read takes this statement's place
+	// A block stored without an id has no reservation to drop: storeBlock refused it if one
+	// existed (refuseUnfinishedQuickValidation), so that read takes this statement's place
 	// and the path makes as many statements as before. A reservation taken between that read
 	// and the commit lapses with the age-based sweep.
-	if storeBlockOptions.ID != 0 || storedInvalid || height == 0 {
+	if storeBlockOptions.ID != 0 || height == 0 {
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, block.Hash()[:]); err != nil {
 			s.logger.Warnf("[StoreBlock][%s] failed to delete durable block-id reservation (harmless, sweep will reclaim): %v", block.Hash().String(), err)
 		}
@@ -975,8 +975,8 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	}
 
 	// A block stored without an id while quick validation holds a reservation for its hash is
-	// refused. See refuseUnfinishedQuickValidation.
-	if !useCustomID && !genesis && !storeAsInvalid {
+	// refused, valid or invalid. See refuseUnfinishedQuickValidation.
+	if !useCustomID && !genesis {
 		if err := s.refuseUnfinishedQuickValidation(ctx, block.Hash()); err != nil {
 			return 0, 0, nil, false, 0, err
 		}
@@ -1238,17 +1238,7 @@ RETURNING id
 	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
 }
 
-// checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
-//
-// Ids come from one sequence that only grows, and a child's id is reserved only
-// after its parent is stored, so a child always sits above its parent. The ancestry
-// queries depend on that: CheckBlockIsAncestorOfBlock and CheckBlockIsInCurrentChain
-// bound their parent_id walk by the gap between two ids, so a child stored below its
-// parent would make them answer "not an ancestor" for a true ancestor. The one known
-// way to break the rule is a reservation that outlives a rewind: the parent is
-// deleted and stored again under a new, higher id, while the child keeps the lower
-// id it reserved before. Genesis has no parent and is never checked.
-// refuseUnfinishedQuickValidation refuses a valid block stored without an id while quick
+// refuseUnfinishedQuickValidation refuses a block stored without an id while quick
 // validation holds an id reservation for its hash. Only quick validation takes a reservation, and
 // it writes every record of the block, tagged with the reserved id, before it stores the block
 // under that id, which drops the reservation. So a reservation means a quick validation of this
@@ -1258,7 +1248,9 @@ RETURNING id
 // .subtree file the run wrote before its creates finished. Storing the block that way left
 // mainnet records that were never created and inputs that were never spent. Quick validation
 // spends again and skips what exists, so it alone can finish the block, and this refusal leaves
-// the block to it.
+// the block to it. An invalid verdict is refused too: quick validation reserves an id only for a
+// block on the checkpointed chain, so full validation's verdict against it comes from what the
+// cut run left, such as a .subtree file whose fees it wrote as 0.
 //
 // Free in normal running: the in-memory reservation is checked first, then the durable one, and
 // that statement replaces the reservation delete this path used to make after the insert.
@@ -1298,6 +1290,16 @@ func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *ch
 	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] quick validation holds an id reservation for this block and has not finished it", blockHash.String())
 }
 
+// checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
+//
+// Ids come from one sequence that only grows, and a child's id is reserved only
+// after its parent is stored, so a child always sits above its parent. The ancestry
+// queries depend on that: CheckBlockIsAncestorOfBlock and CheckBlockIsInCurrentChain
+// bound their parent_id walk by the gap between two ids, so a child stored below its
+// parent would make them answer "not an ancestor" for a true ancestor. The one known
+// way to break the rule is a reservation that outlives a rewind: the parent is
+// deleted and stored again under a new, higher id, while the child keeps the lower
+// id it reserved before. Genesis has no parent and is never checked.
 func checkBlockIDAboveParent(block *model.Block, id, parentID uint64) error {
 	if id > parentID {
 		return nil
