@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -34,6 +35,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -626,6 +628,7 @@ type killSwitch struct {
 	mu        sync.Mutex
 	at        int
 	target    string // when set, the write named target dies instead of the one numbered at
+	before    func(name string) // when set, runs before each write is counted, as another process would
 	lostReply bool
 	calls     int
 	dead      bool
@@ -636,6 +639,10 @@ type killSwitch struct {
 // gate reports whether the write may run, and the error it returns after running, or instead. A
 // write whose reply is lost runs on the live context; the node dies when its wrapper returns.
 func (k *killSwitch) gate(name string) (run bool, err error) {
+	if k.before != nil {
+		k.before(name)
+	}
+
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -813,6 +820,22 @@ func (c *killChain) AddBlock(ctx context.Context, block *model.Block, peerID str
 	}
 
 	callErr := c.ClientI.AddBlock(ctx, block, peerID, opts...)
+	if err == nil {
+		return callErr
+	}
+
+	c.k.die()
+
+	return err
+}
+
+func (c *killChain) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	run, err := c.k.gate("chain.InsertLaneMapRows")
+	if !run {
+		return err
+	}
+
+	callErr := c.ClientI.InsertLaneMapRows(ctx, blockHash, rows)
 	if err == nil {
 		return callErr
 	}
@@ -1625,4 +1648,100 @@ func spendFromEveryRecord(h *preBindHarness, wide *bt.Tx, height uint32) error {
 	_, err := h.utxoStore.Spend(h.ctx, spender, height)
 
 	return err
+}
+
+// At utxostore_laneMigration shadow, a block another route stored first, without lane rows, gets the
+// rows quick validation builds through its late insert. Kill quick validation at every write, then
+// start the next process as block validation starts: the block's rows must equal a clean run's.
+func TestQuickValidate_KillAtEveryWrite_LaneRowsOfABlockStoredFirst(t *testing.T) {
+	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
+		want, names, failure := laneRowsCrashRun(t, mode, 0, false)
+		require.Empty(t, failure, "the clean run must complete the block")
+		require.NotEmpty(t, want, "the clean run stores rows")
+		require.Contains(t, names, "chain.InsertLaneMapRows", "the clean run reaches the late insert: %v", names)
+
+		t.Logf("a clean run makes %d writes: %v", len(names), names)
+
+		for at := 1; at <= len(names); at++ {
+			for _, lostReply := range []bool{false, true} {
+				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					got, _, failure := laneRowsCrashRun(t, mode, at, lostReply)
+					require.Empty(t, failure)
+					require.Equal(t, want, got, "the block's lane rows must equal a clean run's")
+				})
+			}
+		}
+	})
+}
+
+// laneRowsCrashRun is crashRun at shadow for a block legacy's full validation stores first, with its
+// records but no id and no rows. The next process runs block validation's start-up pass, then recovers as catch-up
+// does. It returns the block's lane rows.
+func laneRowsCrashRun(t *testing.T, mode crashMode, at int, lostReply bool) (rows []lane.MapRow, names []string, failure string) {
+	h := newCrashHarness(t, mode)
+	h.bv.settings.DataFolder = t.TempDir()
+	h.openFileChain()
+	h.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	taker, ok := utxo.As[utxo.LanePositionTaker](h.utxoStore)
+	require.True(t, ok)
+	taker.SetLanePositionSource(&quickLaneSource{lane: 7})
+
+	f := h.interruptedBlock()
+	chain := h.chain
+
+	utxoStore := h.utxoStore
+
+	byID := map[chainhash.Hash]*bt.Tx{}
+	for _, tx := range append(append([]*bt.Tx{}, f.parents...), f.txs...) {
+		byID[*tx.TxIDChainHash()] = tx
+	}
+
+	// Legacy's full validation writes the block's records and spends as the validator does, and
+	// stores the block, after catch-up chose to quick-validate it and before the reservation, which
+	// then hands quick validation the stored block's id.
+	fullValidation := func() {
+		for _, tx := range f.txs {
+			extended := tx.Clone()
+			for _, in := range extended.Inputs {
+				out := byID[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
+				in.PreviousTxSatoshis, in.PreviousTxScript = out.Satoshis, out.LockingScript
+			}
+
+			_, _, err := utxoStore.SpendAndCreate(h.ctx, extended, f.block.Height)
+			require.NoError(t, err)
+		}
+
+		require.NoError(t, chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"))
+	}
+
+	var stored sync.Once
+
+	k := &killSwitch{at: at, lostReply: lostReply, before: func(name string) {
+		if name == "chain.AssignBlockID" {
+			stored.Do(fullValidation)
+		}
+	}}
+
+	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
+		// What block validation runs when it starts.
+		if outcomes := h.bv.recoverLaneRows(h.ctx); outcomes[laneRecoverFailed] > 0 {
+			t.Logf("the start-up pass failed for the block: %v", outcomes)
+		}
+
+		if err := h.recoverByCatchup(f.block); err != nil {
+			return err
+		}
+
+		_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+		if err != nil {
+			return err
+		}
+
+		rows, err = h.chain.LaneMapRows(h.ctx, blockMeta.ID)
+
+		return err
+	})
+
+	return rows, names, failure
 }
