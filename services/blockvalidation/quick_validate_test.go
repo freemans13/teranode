@@ -40,7 +40,8 @@ func TestQuickValidateBlock(t *testing.T) {
 		defer suite.Cleanup()
 
 		// Mock blockchain AddBlock and check how it was called
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Once()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -88,7 +89,8 @@ func TestQuickValidateBlock(t *testing.T) {
 		defer suite.Cleanup()
 
 		// Mock blockchain AddBlock and check how it was called
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()

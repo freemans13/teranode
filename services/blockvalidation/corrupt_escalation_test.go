@@ -1026,12 +1026,15 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 		name                string
 		queuedUnstored      bool
 		stored              bool
+		storedCheckFails    bool
 		optimisticallyAdded bool
 		wantSubtreeCheck    bool
+		wantErr             bool
 	}{
 		{name: "queued unstored and now stored is left alone", queuedUnstored: true, stored: true, wantSubtreeCheck: false},
 		{name: "queued unstored and still unstored is revalidated", queuedUnstored: true, stored: false, wantSubtreeCheck: true},
 		{name: "optimistic requeue of a stored block is revalidated", queuedUnstored: false, stored: true, optimisticallyAdded: true, wantSubtreeCheck: true},
+		{name: "queued unstored and the stored check fails stops without a subtree check", queuedUnstored: true, storedCheckFails: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -1044,12 +1047,22 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 			bv, block, _ := newCorruptRevalidationHarness(ctx, t, tt.stored)
 			defer bv.StopCaches()
 
+			if tt.storedCheckFails {
+				chain, isMock := bv.blockchainClient.(*blockchain.Mock)
+				require.True(t, isMock)
+
+				chain.ExpectedCalls = filterMockCalls(chain.ExpectedCalls, "GetBlockExists")
+				chain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, errors.NewServiceError("injected stored check failure"))
+			}
+
 			err := bv.reValidateBlock(ctx, revalidateBlockData{
 				block:               block,
 				baseURL:             "test",
 				queuedUnstored:      tt.queuedUnstored,
 				optimisticallyAdded: tt.optimisticallyAdded,
 			})
+
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once reValidateBlock returns")
 
 			subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
 			require.True(t, ok)
@@ -1060,41 +1073,114 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, err)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
 			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 		})
 	}
 }
 
-// TestReValidateBlock_WaitsForTheBlockWriteGate: while another validation holds the block's write
-// gate, the revalidation does not start its subtree check.
-func TestReValidateBlock_WaitsForTheBlockWriteGate(t *testing.T) {
+// TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker: while another validation holds the
+// block's write gate or owns its validation, the worker writes nothing and returns at once, and the
+// block is queued again with its flags and no retry spent, only once that validation is done.
+func TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker(t *testing.T) {
 	initPrometheusMetrics()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	queuedBlock := func(block *model.Block) revalidateBlockData {
+		return revalidateBlockData{block: block, baseURL: "test", optimisticallyAdded: true, queuedUnstored: true}
+	}
+	retryBlock := func(block *model.Block) revalidateBlockData {
+		return revalidateBlockData{block: block, baseURL: "test", useFullValidation: true}
+	}
 
-	bv, block, _ := newCorruptRevalidationHarness(ctx, t, false)
-	defer bv.StopCaches()
+	tests := []struct {
+		name     string
+		item     func(block *model.Block) revalidateBlockData
+		inFlight bool
+	}{
+		{name: "revalidation of a queued block", item: queuedBlock},
+		{name: "full validation retry of a block never stored", item: retryBlock},
+		{name: "full validation retry while another attempt validates the block", item: retryBlock, inFlight: true},
+	}
 
-	waiting := make(chan struct{}, 1)
-	bv.writeGate.onWait = func(chainhash.Hash) { waiting <- struct{}{} }
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	holder, err := bv.writeGate.acquire(ctx, *block.Hash())
-	require.NoError(t, err)
+			bv, block, _ := newCorruptRevalidationHarness(ctx, t, false)
+			defer bv.StopCaches()
 
-	done := make(chan error, 1)
+			waiting := make(chan struct{}, 1)
+			bv.writeGate.onWait = func(chainhash.Hash) { waiting <- struct{}{} }
 
-	go func() { done <- bv.reValidateBlock(ctx, revalidateBlockData{block: block, baseURL: "test"}) }()
+			var finish func()
 
-	gateAwait(t, waiting, "the revalidation to find the gate held")
+			if tt.inFlight {
+				attempt := &validationResult{done: make(chan struct{})}
+				bv.blocksCurrentlyValidating.Set(*block.Hash(), attempt)
+				finish = func() {
+					close(attempt.done)
+					bv.blocksCurrentlyValidating.Delete(*block.Hash())
+				}
+			} else {
+				holder, err := bv.writeGate.acquire(ctx, *block.Hash())
+				require.NoError(t, err)
 
-	subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
-	require.True(t, ok)
-	subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				finish = holder
+			}
 
-	holder()
+			item := tt.item(block)
+			bv.processRevalidation(ctx, item)
 
-	_ = awaitResult(t, done, "the revalidation after the gate was released")
-	subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
+			require.True(t, ok)
+			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+			if !tt.inFlight {
+				gateAwait(t, waiting, "the re-queue to wait for the gate off the worker")
+			}
+
+			require.Empty(t, bv.revalidateBlockChan, "the block was queued again before the other validation was done")
+
+			if tt.inFlight {
+				// The gate is free, so only the in-flight attempt holds the re-queue back.
+				select {
+				case early := <-bv.revalidateBlockChan:
+					t.Fatalf("the block was queued again while another attempt still validated it (retries=%d)", early.retries)
+				case <-time.After(2 * revalidateFromScratchDelay):
+				}
+			}
+
+			finish()
+
+			var requeued revalidateBlockData
+			select {
+			case requeued = <-bv.revalidateBlockChan:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the block was never queued again after the other validation was done")
+			}
+
+			require.Zero(t, requeued.retries, "a busy block must not spend the retry budget")
+			require.Equal(t, item, requeued, "the re-queue must keep the block's flags")
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once the re-queue has run")
+
+			if item.useFullValidation {
+				// The re-queued retry validates for real: its own busy result has expired.
+				err := bv.ValidateBlockWithOptions(ctx, requeued.block, requeued.baseURL, requeued.retryOptions())
+				var gateBusy *blockWriteGateBusyError
+				require.False(t, errors.As(err, &gateBusy), "the re-queued retry read a busy result: %v", err)
+
+				return
+			}
+
+			_ = bv.reValidateBlock(ctx, requeued)
+			subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once reValidateBlock returns")
+		})
+	}
 }
