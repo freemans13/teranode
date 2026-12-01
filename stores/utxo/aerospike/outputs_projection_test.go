@@ -1,6 +1,7 @@
 package aerospike_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -16,7 +17,8 @@ import (
 // validator uses to re-extend transactions (GHSA-v76m-6vc7-g7c7).
 //
 // For an inline parent, fields.Outputs skips the inputs bin. Externally stored
-// parents have no outputs bin, so this projection still fetches the full body.
+// parents have no outputs bin, so this projection rebuilds their outputs from the
+// blob and drops the inputs.
 //
 // Fails before the fix: the Get switch had no fields.Outputs case, so the bin
 // was fetched as a dependency of fields.Tx but never decoded on its own, and
@@ -46,16 +48,15 @@ func TestGetOutputsProjection(t *testing.T) {
 		require.Equal(t, []byte(*want.LockingScript), []byte(*resp.Tx.Outputs[i].LockingScript), "output %d script", i)
 	}
 
-	// The point of the projection, and true only for an inline parent: the
-	// inputs bin is not fetched. An externally-stored parent has no outputs bin
-	// at all, so it takes the full-body branch instead — see the external case
-	// below, which does carry inputs.
+	// The point of the projection: the inputs bin is not fetched. An externally
+	// stored parent has no outputs bin at all, so it rebuilds the outputs from the
+	// blob instead and drops the inputs; see the external case below.
 	require.Empty(t, resp.Tx.Inputs, "fields.Outputs must not pull the inputs bin for an inline parent")
 }
 
 // TestGetOutputsProjection_ExternalParent: an external parent's fields.Outputs read keeps every
 // spendable output but drops the inputs and an OP_FALSE OP_RETURN payload, which the level prefetch
-// would otherwise hold whole (mainnet block 706,729: 54 GB); fields.Tx still returns the full body.
+// would otherwise hold whole (mainnet block 706,729: 54 GB); fields.Tx takes the full-transaction read.
 func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 	t.Parallel()
 
@@ -105,13 +106,95 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		requireSpendableOutputsOnly(t, items[0].Data.Tx)
 	})
 
-	t.Run("fields.Tx keeps the full body", func(t *testing.T) {
-		resp, err := store.Get(ctx, bigTx.TxIDChainHash(), fields.Tx)
-		require.NoError(t, err)
-		require.NotNil(t, resp.Tx.Outputs[0])
-		require.Equal(t, []byte(dataCarrier), []byte(*resp.Tx.Outputs[0].LockingScript))
-		require.Len(t, resp.Tx.Inputs, len(bigTx.Inputs))
-	})
+	// A read naming fields.Tx, or fields.Inputs with fields.Outputs, takes the full
+	// transaction read. fields.Inputs alone does not fetch the external bin.
+	for _, requested := range [][]fields.FieldName{{fields.Tx}, {fields.Inputs, fields.Outputs}} {
+		t.Run(fmt.Sprintf("%v keeps the full body", requested), func(t *testing.T) {
+			items := []*utxo.UnresolvedMetaData{{Hash: *bigTx.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, items, requested...))
+			require.NoError(t, items[0].Err)
+
+			got := items[0].Data.Tx
+			require.NotNil(t, got)
+			require.Len(t, got.Inputs, len(bigTx.Inputs))
+			require.Equal(t, bigTx.Inputs[0].PreviousTxIDChainHash(), got.Inputs[0].PreviousTxIDChainHash())
+			require.Equal(t, bigTx.Inputs[0].PreviousTxSatoshis, got.Inputs[0].PreviousTxSatoshis)
+			require.Equal(t, []byte(*bigTx.Inputs[0].PreviousTxScript), []byte(*got.Inputs[0].PreviousTxScript))
+			require.NotNil(t, got.Outputs[0])
+			require.Equal(t, []byte(dataCarrier), []byte(*got.Outputs[0].LockingScript))
+		})
+	}
+
+	// The era comes from the parent's mined height: a bare OP_RETURN is unspendable
+	// before Genesis and spendable after it.
+	genesis := tSettings.ChainCfgParams.GenesisActivationHeight
+	for _, era := range []struct {
+		name        string
+		minedHeight uint32
+		keepBare    bool
+	}{
+		{"mined before Genesis drops a bare OP_RETURN", genesis - 1, false},
+		{"mined after Genesis keeps a bare OP_RETURN", genesis + 1, true},
+	} {
+		t.Run(era.name, func(t *testing.T) {
+			parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+			bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte(era.name)...))
+			parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
+
+			_, err := store.Create(ctx, parent, era.minedHeight, utxo.WithMinedBlockInfo(
+				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: era.minedHeight, SubtreeIdx: 0, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			items := []*utxo.UnresolvedMetaData{{Hash: *parent.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs))
+			require.NoError(t, items[0].Err)
+			require.Len(t, items[0].Data.Tx.Outputs, len(parent.Outputs))
+
+			if era.keepBare {
+				require.NotNil(t, items[0].Data.Tx.Outputs[0])
+				require.Equal(t, []byte(bare), []byte(*items[0].Data.Tx.Outputs[0].LockingScript))
+			} else {
+				require.Nil(t, items[0].Data.Tx.Outputs[0])
+			}
+		})
+	}
+
+	// The outpoint cache holds one copy per era, whichever era is read first, and a read
+	// that asks for no heights takes the post-Genesis copy.
+	for _, tc := range []struct {
+		name  string
+		reads []uint32 // creation heights, in read order; 0 reads through Get without heights
+		kept  []bool   // whether the bare OP_RETURN survives each read
+	}{
+		{"pre-Genesis read first, then post-Genesis", []uint32{genesis - 1, genesis + 1}, []bool{false, true}},
+		{"post-Genesis read first, then pre-Genesis", []uint32{genesis + 1, genesis - 1}, []bool{true, false}},
+		{"a read without heights keeps the bare OP_RETURN", []uint32{0}, []bool{true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+			bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte(tc.name)...))
+			parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
+
+			_, err := store.Create(ctx, parent, genesis-1, utxo.WithMinedBlockInfo(
+				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: genesis - 1, SubtreeIdx: 0, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			for i, height := range tc.reads {
+				var got *bt.Tx
+
+				if height == 0 {
+					resp, err := store.Get(ctx, parent.TxIDChainHash(), fields.Outputs)
+					require.NoError(t, err)
+					got = resp.Tx
+				} else {
+					got, err = store.GetOutpointsFromExternalStore(ctx, *parent.TxIDChainHash(), height)
+					require.NoError(t, err)
+				}
+
+				require.Equal(t, tc.kept[i], got.Outputs[0] != nil, "read %d at height %d", i, height)
+			}
+		})
+	}
 }
 
 // Both requested field orders must retain both projections of an inline parent.
