@@ -63,6 +63,7 @@ const (
 	BlockchainAPI_RenewLaneLease_FullMethodName                      = "/blockchain_api.BlockchainAPI/RenewLaneLease"
 	BlockchainAPI_ReleaseLaneLease_FullMethodName                    = "/blockchain_api.BlockchainAPI/ReleaseLaneLease"
 	BlockchainAPI_GetLaneMapRows_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetLaneMapRows"
+	BlockchainAPI_InsertLaneMapRows_FullMethodName                   = "/blockchain_api.BlockchainAPI/InsertLaneMapRows"
 	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
 	BlockchainAPI_GetBestBlockHeader_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
 	BlockchainAPI_CheckBlockIsInCurrentChain_FullMethodName          = "/blockchain_api.BlockchainAPI/CheckBlockIsInCurrentChain"
@@ -97,6 +98,7 @@ const (
 	BlockchainAPI_GetBestHeightAndTime_FullMethodName                = "/blockchain_api.BlockchainAPI/GetBestHeightAndTime"
 	BlockchainAPI_ScheduleBlobDeletion_FullMethodName                = "/blockchain_api.BlockchainAPI/ScheduleBlobDeletion"
 	BlockchainAPI_CancelBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/CancelBlobDeletion"
+	BlockchainAPI_ExtendBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/ExtendBlobDeletion"
 	BlockchainAPI_ListScheduledDeletions_FullMethodName              = "/blockchain_api.BlockchainAPI/ListScheduledDeletions"
 	BlockchainAPI_GetPendingBlobDeletions_FullMethodName             = "/blockchain_api.BlockchainAPI/GetPendingBlobDeletions"
 	BlockchainAPI_RemoveBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/RemoveBlobDeletion"
@@ -188,6 +190,8 @@ type BlockchainAPIClient interface {
 	ReleaseLaneLease(ctx context.Context, in *ReleaseLaneLeaseRequest, opts ...grpc.CallOption) (*ReleaseLaneLeaseResponse, error)
 	// GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
 	GetLaneMapRows(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (*GetLaneMapRowsResponse, error)
+	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
+	InsertLaneMapRows(ctx context.Context, in *InsertLaneMapRowsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
@@ -257,6 +261,8 @@ type BlockchainAPIClient interface {
 	ScheduleBlobDeletion(ctx context.Context, in *ScheduleBlobDeletionRequest, opts ...grpc.CallOption) (*ScheduleBlobDeletionResponse, error)
 	// CancelBlobDeletion cancels a previously scheduled blob deletion.
 	CancelBlobDeletion(ctx context.Context, in *CancelBlobDeletionRequest, opts ...grpc.CallOption) (*CancelBlobDeletionResponse, error)
+	// ExtendBlobDeletion moves a blob's scheduled deletion later, keeping a later one already set. It never schedules one.
+	ExtendBlobDeletion(ctx context.Context, in *ExtendBlobDeletionRequest, opts ...grpc.CallOption) (*ExtendBlobDeletionResponse, error)
 	// ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
 	ListScheduledDeletions(ctx context.Context, in *ListScheduledDeletionsRequest, opts ...grpc.CallOption) (*ListScheduledDeletionsResponse, error)
 	// GetPendingBlobDeletions retrieves blob deletions ready for processing at a specific height.
@@ -614,6 +620,16 @@ func (c *blockchainAPIClient) GetLaneMapRows(ctx context.Context, in *GetLaneMap
 	return out, nil
 }
 
+func (c *blockchainAPIClient) InsertLaneMapRows(ctx context.Context, in *InsertLaneMapRowsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, BlockchainAPI_InsertLaneMapRows_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetLaneCapGrantsResponse)
@@ -963,6 +979,16 @@ func (c *blockchainAPIClient) CancelBlobDeletion(ctx context.Context, in *Cancel
 	return out, nil
 }
 
+func (c *blockchainAPIClient) ExtendBlobDeletion(ctx context.Context, in *ExtendBlobDeletionRequest, opts ...grpc.CallOption) (*ExtendBlobDeletionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExtendBlobDeletionResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_ExtendBlobDeletion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) ListScheduledDeletions(ctx context.Context, in *ListScheduledDeletionsRequest, opts ...grpc.CallOption) (*ListScheduledDeletionsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListScheduledDeletionsResponse)
@@ -1115,6 +1141,8 @@ type BlockchainAPIServer interface {
 	ReleaseLaneLease(context.Context, *ReleaseLaneLeaseRequest) (*ReleaseLaneLeaseResponse, error)
 	// GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
 	GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error)
+	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
+	InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error)
 	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
@@ -1184,6 +1212,8 @@ type BlockchainAPIServer interface {
 	ScheduleBlobDeletion(context.Context, *ScheduleBlobDeletionRequest) (*ScheduleBlobDeletionResponse, error)
 	// CancelBlobDeletion cancels a previously scheduled blob deletion.
 	CancelBlobDeletion(context.Context, *CancelBlobDeletionRequest) (*CancelBlobDeletionResponse, error)
+	// ExtendBlobDeletion moves a blob's scheduled deletion later, keeping a later one already set. It never schedules one.
+	ExtendBlobDeletion(context.Context, *ExtendBlobDeletionRequest) (*ExtendBlobDeletionResponse, error)
 	// ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
 	ListScheduledDeletions(context.Context, *ListScheduledDeletionsRequest) (*ListScheduledDeletionsResponse, error)
 	// GetPendingBlobDeletions retrieves blob deletions ready for processing at a specific height.
@@ -1310,6 +1340,9 @@ func (UnimplementedBlockchainAPIServer) ReleaseLaneLease(context.Context, *Relea
 func (UnimplementedBlockchainAPIServer) GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLaneMapRows not implemented")
 }
+func (UnimplementedBlockchainAPIServer) InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method InsertLaneMapRows not implemented")
+}
 func (UnimplementedBlockchainAPIServer) GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLaneCapGrants not implemented")
 }
@@ -1411,6 +1444,9 @@ func (UnimplementedBlockchainAPIServer) ScheduleBlobDeletion(context.Context, *S
 }
 func (UnimplementedBlockchainAPIServer) CancelBlobDeletion(context.Context, *CancelBlobDeletionRequest) (*CancelBlobDeletionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CancelBlobDeletion not implemented")
+}
+func (UnimplementedBlockchainAPIServer) ExtendBlobDeletion(context.Context, *ExtendBlobDeletionRequest) (*ExtendBlobDeletionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExtendBlobDeletion not implemented")
 }
 func (UnimplementedBlockchainAPIServer) ListScheduledDeletions(context.Context, *ListScheduledDeletionsRequest) (*ListScheduledDeletionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListScheduledDeletions not implemented")
@@ -2048,6 +2084,24 @@ func _BlockchainAPI_GetLaneMapRows_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockchainAPI_InsertLaneMapRows_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InsertLaneMapRowsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).InsertLaneMapRows(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_InsertLaneMapRows_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).InsertLaneMapRows(ctx, req.(*InsertLaneMapRowsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockchainAPI_GetLaneCapGrants_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetLaneCapGrantsRequest)
 	if err := dec(in); err != nil {
@@ -2653,6 +2707,24 @@ func _BlockchainAPI_CancelBlobDeletion_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockchainAPI_ExtendBlobDeletion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExtendBlobDeletionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).ExtendBlobDeletion(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_ExtendBlobDeletion_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).ExtendBlobDeletion(ctx, req.(*ExtendBlobDeletionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockchainAPI_ListScheduledDeletions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListScheduledDeletionsRequest)
 	if err := dec(in); err != nil {
@@ -2919,6 +2991,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _BlockchainAPI_GetLaneMapRows_Handler,
 		},
 		{
+			MethodName: "InsertLaneMapRows",
+			Handler:    _BlockchainAPI_InsertLaneMapRows_Handler,
+		},
+		{
 			MethodName: "GetLaneCapGrants",
 			Handler:    _BlockchainAPI_GetLaneCapGrants_Handler,
 		},
@@ -3049,6 +3125,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CancelBlobDeletion",
 			Handler:    _BlockchainAPI_CancelBlobDeletion_Handler,
+		},
+		{
+			MethodName: "ExtendBlobDeletion",
+			Handler:    _BlockchainAPI_ExtendBlobDeletion_Handler,
 		},
 		{
 			MethodName: "ListScheduledDeletions",

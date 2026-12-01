@@ -1343,24 +1343,11 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
 
-	// The block's lane map rows, at utxostore_laneMigration shadow. They are measured, never
-	// acted on, so rows that do not even parse are dropped and the block is stored without them.
-	if len(request.LaneMapRows) > 0 {
-		laneBlock := lane.BlockPeer
-		if request.LaneMapRowsOwnBlock {
-			laneBlock = lane.BlockOwn
-		}
-
-		switch laneRows, laneErr := laneMapRowsFromProto(request.LaneMapRows); {
-		case laneErr != nil:
-			lane.CountRowInsertFailure(laneBlock)
-			b.logger.Warnf("[Blockchain][AddBlock][%s] dropping its lane map rows: %v", header.Hash().String(), laneErr)
-		case request.LaneMapRowsOwnBlock:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
-		default:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithLaneMapRows(laneRows))
-		}
-	}
+	// Lane map rows a request carries, which an older block assembly or block validation sends, are
+	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
+	// and other rows stored first would make that insert-only write fail on every retry. That holds
+	// only when block validation runs this build: a block an older block validation stores gets no
+	// rows, since its mined step writes none.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {
@@ -1740,6 +1727,30 @@ func (b *Blockchain) GetLaneMapRows(ctx context.Context, req *blockchain_api.Get
 	}
 
 	return &blockchain_api.GetLaneMapRowsResponse{Rows: laneMapRowsToProto(rows)}, nil
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only.
+func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "InsertLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, err := chainhash.NewHash(req.GetBlockHash())
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane map rows block hash", err))
+	}
+
+	rows, err := laneMapRowsFromProto(req.GetRows())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &emptypb.Empty{}, nil
 }
 
 // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
@@ -4281,6 +4292,16 @@ func (b *Blockchain) ScheduleBlobDeletion(ctx context.Context, req *blockchain_a
 		FileType:       req.FileType,
 		StoreType:      int32(req.StoreType),
 		DeleteAtHeight: req.DeleteAtHeight,
+		KeepLater:      req.KeepLater,
+	}
+
+	// The keep-later mode is bounded as ExtendBlobDeletion is, so a caller with no deadline cannot
+	// wait on a row lock for ever.
+	if req.KeepLater {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, extendBlobDeletionTimeout)
+		defer cancel()
 	}
 
 	id, err := storeWithBlobDeletion.ScheduleBlobDeletion(ctx, schedReq)
@@ -4327,6 +4348,30 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 		Cancelled: true,
 		Message:   "Deletion cancelled",
 	}, nil
+}
+
+// extendBlobDeletionTimeout bounds one ExtendBlobDeletion in the store.
+const extendBlobDeletionTimeout = 30 * time.Second
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest) (*blockchain_api.ExtendBlobDeletionResponse, error) {
+	storeWithBlobDeletion, ok := b.store.(interface {
+		ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error)
+	})
+	if !ok {
+		return nil, errors.NewStorageError(errStoreNoBlobDeletion)
+	}
+
+	// Bounded here too, so a caller with no deadline cannot wait on a row lock for ever.
+	ctx, cancel := context.WithTimeout(ctx, extendBlobDeletionTimeout)
+	defer cancel()
+
+	extended, err := storeWithBlobDeletion.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
+	if err != nil {
+		return nil, err
+	}
+
+	return &blockchain_api.ExtendBlobDeletionResponse{Extended: extended}, nil
 }
 
 // ListScheduledDeletions lists all scheduled blob deletions with optional filtering.

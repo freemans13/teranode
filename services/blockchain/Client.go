@@ -359,9 +359,6 @@ func (c *Client) AddBlock(ctx context.Context, block *model.Block, peerID string
 		OptionInvalid:     storeBlockOptions.Invalid,
 		OptionID:          storeBlockOptions.ID,
 		CoinbaseBump:      block.CoinbaseBUMP,
-		LaneMapRows:       laneMapRowsToProto(storeBlockOptions.LaneMapRows),
-		// Sent only with rows, so a block stored without lanes is the same on the wire.
-		LaneMapRowsOwnBlock: storeBlockOptions.LaneMapRowsOwnBlock && len(storeBlockOptions.LaneMapRows) > 0,
 	}
 
 	for _, subtreeHash := range block.Subtrees {
@@ -546,6 +543,15 @@ func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow
 	}
 
 	return laneMapRowsFromProto(resp.GetRows())
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored.
+func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: laneMapRowsToProto(rows)}); err != nil {
+		return errors.UnwrapGRPC(err)
+	}
+
+	return nil
 }
 
 // LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
@@ -2550,11 +2556,23 @@ func (c *Client) GetBlocksNotPersisted(ctx context.Context, limit int) ([]*model
 
 // ScheduleBlobDeletion schedules a blob for deletion at a specific block height.
 func (c *Client) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, false)
+}
+
+// ScheduleBlobDeletionKeepingLater schedules a blob's deletion at deleteAtHeight, or keeps an
+// existing one that is due later, in one store statement. A blockchain service that predates it
+// replaces the height, as ScheduleBlobDeletion does.
+func (c *Client) ScheduleBlobDeletionKeepingLater(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, true)
+}
+
+func (c *Client) scheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32, keepLater bool) (int64, bool, error) {
 	resp, err := c.client.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{
 		BlobKey:        blobKey,
 		FileType:       fileType,
 		StoreType:      int32(storeType),
 		DeleteAtHeight: deleteAtHeight,
+		KeepLater:      keepLater,
 	})
 	if err != nil {
 		return 0, false, errors.UnwrapGRPC(err)
@@ -2575,6 +2593,21 @@ func (c *Client) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 	}
 
 	return resp.Cancelled, nil
+}
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (c *Client) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	resp, err := c.client.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{
+		BlobKey:        blobKey,
+		FileType:       fileType,
+		StoreType:      int32(storeType),
+		DeleteAtHeight: deleteAtHeight,
+	})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.Extended, nil
 }
 
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.

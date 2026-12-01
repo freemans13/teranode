@@ -116,6 +116,11 @@ type ClientI interface {
 	// shadow load them into their index.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 
+	// InsertLaneMapRows stores the lane map rows of a block already stored, under the ID the store
+	// gave it. It refuses a block it does not find stored, or finds stored as invalid. The insert
+	// is insert-only: rows that say what is stored write nothing, and rows that differ fail.
+	InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error
+
 	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
 	// at utxostore_laneMigration shadow starts its window there.
@@ -1024,6 +1029,15 @@ type ClientI interface {
 	// - cancelled: True if the deletion was found and cancelled
 	// - Error if cancellation fails
 	CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error)
+
+	// ExtendBlobDeletion moves the blob's scheduled deletion to deleteAtHeight, unless it is already due
+	// later, when it keeps that height. Unlike ScheduleBlobDeletion it never schedules one, so a blob
+	// made permanent with CancelBlobDeletion stays permanent.
+	//
+	// Returns:
+	// - extended: True if the blob has a scheduled deletion, moved or kept; false if it has none
+	// - Error if the update fails
+	ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error)
 
 	// ListScheduledDeletions lists scheduled blob deletions with optional filtering.
 	//
