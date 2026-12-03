@@ -1,0 +1,139 @@
+name: Bench experiment
+
+on:
+  push:
+    branches: ['stu/bench-sample-count-exp*']
+
+env:
+  GO_VERSION: "1.27.0"
+
+jobs:
+  bench:
+    name: ${{ matrix.part }} ${{ matrix.bt }} r${{ matrix.rep }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [model-1, model-2, model-3, model-rest, blockassembly-1, blockassembly-rest, mining, blockvalidation, subtreevalidation-buffer-1, subtreevalidation-buffer-rest, subtreevalidation-cache-1, subtreevalidation-cache-rest, blockchain, blockchain-sql, utxo]
+        bt: [1s, 500ms, 300ms]
+        rep: [1, 2, 3, 4]
+        include:
+          - part: model-1
+            packages: ./model
+            bench_filter: &model_1 "^(BenchmarkBlock_ValidOrderAndBlessed_DiskVsMemory|BenchmarkMiningSolution_Stringify)$"
+          - part: model-2
+            packages: ./model
+            bench_filter: &model_2 "^(BenchmarkBlockTxMap|BenchmarkTxMapPut_MemoryVsDisk)$"
+          - part: model-3
+            packages: ./model
+            bench_filter: &model_3 "^(BenchmarkTxMapGetFrozen_MemoryVsDisk|BenchmarkDecodeSubtreeMeta)$"
+          - part: model-rest
+            packages: ./model
+            bench_skip: [*model_1, *model_2, *model_3]
+          - part: blockassembly-1
+            packages: ./services/blockassembly
+            bench_filter: &blockassembly_1 "^(BenchmarkUnminedReloadSort|BenchmarkBuildSubtreeMeta)$"
+          - part: blockassembly-rest
+            packages: ./services/blockassembly
+            bench_skip: [*blockassembly_1]
+          - part: mining
+            packages: ./services/blockassembly/mining
+          - part: blockvalidation
+            packages: ./services/blockvalidation
+          - part: subtreevalidation-buffer-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_buffer_1 "^(Benchmark_BufferPoolAllocation|Benchmark_SubtreeDataDeserializationWithBufferSizes|Benchmark_PooledVsNonPooled)$"
+          - part: subtreevalidation-buffer-rest
+            packages: ./services/subtreevalidation
+            bench_filter: "Benchmark_Buffer|Benchmark_Subtree|Benchmark_Pool|Benchmark_Memory"
+            bench_skip: [*subtreevalidation_buffer_1]
+          - part: subtreevalidation-cache-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_cache_1 "^(BenchmarkProcessTxMetaUsingCache_VariableConcurrency|BenchmarkProcessTxMetaUsingCache_AllMisses|Benchmark_prepareTxsPerLevelOrdered)$"
+          - part: subtreevalidation-cache-rest
+            packages: ./services/subtreevalidation
+            bench_filter: "BenchmarkProcessTxMeta|Benchmark_prepareTxs"
+            bench_skip: [*subtreevalidation_cache_1]
+          - part: blockchain
+            packages: ./services/blockchain/work
+          - part: blockchain-sql
+            packages: ./stores/blockchain/sql
+            bench_filter: "BenchmarkStoreBlock"
+          - part: utxo
+            packages: >-
+              ./stores/utxo
+              ./stores/utxo/meta
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find base
+        id: base
+        run: |
+          base=$(cat .bench-exp-base)
+          if [ "$base" = self ]; then base=$GITHUB_SHA; fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
+        with:
+          build_cache: 'false'
+          bench_build_cache: 'true'
+
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: main
+
+      - name: Build benchmark binaries
+        run: |
+          i=0
+          for pkg in ${{ matrix.packages }}; do
+            go test -c -tags testtxmetacache -ldflags=-funcalign=64 -o "$RUNNER_TEMP/bench/pr/$i.test" "$pkg"
+            (cd main && go test -c -tags testtxmetacache -ldflags=-funcalign=64 -o "$RUNNER_TEMP/bench/main/$i.test" "$pkg")
+            i=$((i + 1))
+          done
+
+      - name: Run benchmarks, alternating
+        env:
+          BENCH_FILTER: ${{ matrix.bench_filter || '.' }}
+          BENCH_SKIP: ${{ matrix.bench_skip && join(matrix.bench_skip, '|') || '' }}
+        run: |
+          mkdir -p out
+          run_side() {
+            i=0
+            for pkg in ${{ matrix.packages }}; do
+              bin="$RUNNER_TEMP/bench/$1/$i.test"
+              i=$((i + 1))
+              [ -x "$bin" ] || continue
+              (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.skip="$BENCH_SKIP" -test.benchmem \
+                -test.benchtime=${{ matrix.bt }} -test.short -test.timeout=25m \
+                -test.count=1 -test.run='^$') | tee -a "$3"
+            done
+          }
+          start=$(date +%s.%N)
+          for round in $(seq 6); do
+            echo "::group::round $round"
+            echo "round $round start $(date +%s.%N)" >> out/times.txt
+            run_side pr . "out/pr-r$round.txt"
+            echo "round $round mid $(date +%s.%N)" >> out/times.txt
+            run_side main main "out/main-r$round.txt"
+            echo "round $round end $(date +%s.%N)" >> out/times.txt
+            echo "::endgroup::"
+          done
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exp-${{ matrix.part }}-${{ matrix.bt }}-${{ matrix.rep }}
+          path: out/
+          retention-days: 7
