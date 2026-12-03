@@ -747,7 +747,7 @@ func Benchmark_prepareTxsPerLevelOrdered(b *testing.B) {
 
 	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for i := 0; i < b.N+b.N/5; i++ {
 		_, _, _ = s.prepareTxsPerLevelOrdered(context.Background(), transactions)
 	}
 }

@@ -331,7 +331,7 @@ func BenchmarkCalcBlockWork(b *testing.B) {
 	bits := uint32(0x1d00ffff)
 	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for i := 0; i < b.N+b.N/5; i++ {
 		CalcBlockWork(bits)
 	}
 }

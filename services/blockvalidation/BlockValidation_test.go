@@ -2907,7 +2907,7 @@ func BenchmarkCheckOldBlockIDs(b *testing.B) {
 
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; i < b.N+b.N/5; i++ {
 				if err := bv.checkOldBlockIDs(context.Background(), oldBlockIDsMap, testBlock()); err != nil {
 					b.Fatal(err)
 				}

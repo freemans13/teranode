@@ -3026,7 +3026,7 @@ func BenchmarkRetainedSubtrees(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 
-				for range b.N {
+				for range b.N + b.N/5 {
 					if len(ba.retainedSubtrees()) == 0 {
 						b.Fatal("no subtrees retained")
 					}

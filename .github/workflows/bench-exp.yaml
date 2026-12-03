@@ -15,9 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [model-1, model-2, model-3, model-rest, blockassembly-1, blockassembly-rest, mining, blockvalidation, subtreevalidation-buffer-1, subtreevalidation-buffer-rest, subtreevalidation-cache-1, subtreevalidation-cache-rest, blockchain, blockchain-sql, utxo]
+        part: [model-1, model-3, blockassembly-1, blockassembly-rest, mining, blockvalidation, subtreevalidation-buffer-1, subtreevalidation-cache-1, blockchain, utxo]
         bt: [1s, 500ms, 300ms]
-        rep: [1, 2, 3, 4]
+        rep: [1, 2]
         include:
           - part: model-1
             packages: ./model

@@ -313,7 +313,7 @@ func BenchmarkMine_WithAddress(b *testing.B) {
 	address := "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
 
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; i < b.N+b.N/5; i++ {
 		candidate.Time = uint32(time.Now().Unix()) + uint32(i)
 		solution, err := Mine(ctx, tSettings, candidate, &address)
 		if err != nil {

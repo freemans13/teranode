@@ -232,7 +232,7 @@ func BenchmarkTxMapGetFrozen_MemoryVsDisk(b *testing.B) {
 
 					b.ResetTimer()
 
-					for i := 0; i < b.N; i++ {
+					for i := 0; i < b.N+b.N/5; i++ {
 						err := runShares(n, func(lo, hi int) error {
 							for j := lo; j < hi; j++ {
 								if _, ok := m.Get(lookup.keys[j]); ok != lookup.found {

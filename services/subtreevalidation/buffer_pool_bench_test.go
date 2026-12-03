@@ -193,7 +193,7 @@ func Benchmark_PooledVsNonPooled(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 
-		for i := 0; i < b.N; i++ {
+		for i := 0; i < b.N+b.N/5; i++ {
 			r := bufio.NewReaderSize(bytes.NewReader(data), size)
 			_, _ = r.ReadByte()
 		}

@@ -243,6 +243,9 @@ func BenchmarkBuildSubtreeMeta(b *testing.B) {
 			if _, err := buildSubtreeMetaBytes(subtree, m, nil); err != nil {
 				b.Fatal(err)
 			}
+			if i%5 == 0 {
+				_, _ = buildSubtreeMetaBytes(subtree, m, nil)
+			}
 		}
 
 		b.ReportMetric(float64(b.N*leaves)/b.Elapsed().Seconds()/1e6, "Mtx/s")

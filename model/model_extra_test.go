@@ -511,6 +511,9 @@ func BenchmarkMiningSolution_Stringify(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = ms.Stringify(true)
+		if i%5 == 0 {
+			_ = ms.Stringify(true)
+		}
 	}
 }
 

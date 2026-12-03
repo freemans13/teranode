@@ -276,7 +276,7 @@ func Benchmark_MetaBytes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for i := 0; i < b.N+b.N/5; i++ {
 		_, _ = data.MetaBytes()
 	}
 }
