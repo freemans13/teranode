@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -456,88 +457,165 @@ func TestBlobDeletionSafetyWindowBoundary(t *testing.T) {
 	t.Log("Correctly deleted blob after safety window satisfied")
 }
 
-// TestBlobDeletionIdempotency verifies that deleting an already-deleted blob doesn't error.
-func TestBlobDeletionIdempotency(t *testing.T) {
-	initPrometheusMetrics()
+// A deletion whose file is not on disk yet stays queued: a plain write schedules its deletion before
+// it writes the body, so a pass can run in between. A later pass deletes the file once it appears;
+// after maxRetries blocks past its delete height the deletion is dropped.
+func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
+	const deleteAt, maxRetries = 10, 3
 
-	ctx := context.Background()
-	logger := ulogger.New("test")
-
-	mockBlockchain := newMockBlockchainClient()
-
-	// Create test store
-	testDir := t.TempDir()
-	storeURL := &url.URL{
-		Scheme: "file",
-		Path:   filepath.Join(testDir, "blobs"),
+	tests := []struct {
+		name          string
+		appearsBefore uint32 // the height of the pass before which the file is written; 0 means never
+	}{
+		{"file published after the first pass is deleted by the next", deleteAt + 1},
+		{"file that never appears is dropped maxRetries blocks after it was due", 0},
 	}
 
-	testStore, err := blob.NewStore(logger, storeURL)
-	require.NoError(t, err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
 
-	blobStores := map[storetypes.BlobStoreType]blob.Store{
-		storetypes.TXSTORE: testStore,
+			fileStore, err := blob.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "file", Path: filepath.Join(t.TempDir(), "blobs")})
+			require.NoError(t, err)
+
+			server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
+				storetypes.SUBTREESTORE: fileStore,
+			})
+			server.settings.Pruner.BlobDeletionMaxRetries = maxRetries
+
+			key := make([]byte, 32)
+			_, err = rand.Read(key)
+			require.NoError(t, err)
+
+			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+				BlobKey:        key,
+				FileType:       string(fileformat.FileTypeTesting),
+				StoreType:      int32(storetypes.SUBTREESTORE),
+				DeleteAtHeight: deleteAt,
+			})
+			require.NoError(t, err)
+
+			for height := uint32(deleteAt); height <= deleteAt+maxRetries; height++ {
+				if height == tc.appearsBefore {
+					require.NoError(t, fileStore.Set(ctx, key, fileformat.FileTypeTesting, []byte("published late"), bloboptions.WithDeleteAt(0)))
+				}
+
+				server.processBlobDeletionsAtHeight(height, chainhash.Hash{})
+
+				event, err := observer.waitFor(5 * time.Second)
+				require.NoError(t, err)
+
+				pending, err := sqlStore.GetPendingBlobDeletions(ctx, 1000, 10)
+				require.NoError(t, err)
+
+				if height == tc.appearsBefore {
+					require.Equal(t, int64(1), event.successCount, "the pass at %d deletes the file that appeared", height)
+					require.Empty(t, pending)
+
+					exists, err := fileStore.Exists(ctx, key, fileformat.FileTypeTesting)
+					require.NoError(t, err)
+					require.False(t, exists)
+
+					return
+				}
+
+				require.Zero(t, event.successCount, "the pass at %d: a missing file is not a success", height)
+
+				if height < deleteAt+maxRetries {
+					require.Len(t, pending, 1, "the pass at %d keeps the deletion", height)
+					require.Zero(t, pending[0].RetryCount, "a missing file is not a failed attempt")
+				} else {
+					require.Empty(t, pending, "the pass maxRetries blocks after the delete height drops it")
+				}
+			}
+
+			require.Zero(t, tc.appearsBefore, "the file appeared but was never deleted")
+		})
+	}
+}
+
+// A missing file's deletion is dropped once the pruner is maxRetries blocks or more past its delete
+// height, for any setting an int holds, and at once with 0.
+func TestMissingForTooLong(t *testing.T) {
+	tests := []struct {
+		name       string
+		safeHeight uint32
+		maxRetries int
+		drop       bool
+	}{
+		{"due now", 100, 3, false},
+		{"two blocks late", 102, 3, false},
+		{"three blocks late", 103, 3, true},
+		{"not due yet", 99, 3, false},
+		{"zero drops at once", 100, 0, true},
+		{"a setting past uint32 is not cut short", 103, math.MaxUint32 + 1, false},
 	}
 
-	observer := &testBlobDeletionObserver{
-		t:        t,
-		complete: make(chan blobDeletionEvent, 10),
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.drop, missingForTooLong(tc.safeHeight, 100, tc.maxRetries))
+		})
+	}
+}
+
+// Deletions whose files are missing must not stop the pass before the deletions queued behind
+// them, but once more than a batch of them are held the rest wait for the next pass, so no
+// acquisition asks for more than two batches.
+func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
+	tests := []struct {
+		name         string
+		missing      byte
+		laterDeleted bool
+		limits       []int // one batch, then one batch plus the rows already tried
+	}{
+		{"a batch of missing files is passed over", 2, true, []int{2, 4, 4}},
+		{"more than a batch of missing files ends the pass", 5, false, []int{2, 4}},
 	}
 
-	server := &Server{
-		ctx:                  ctx,
-		logger:               logger,
-		blobStores:           blobStores,
-		blockchainClient:     mockBlockchain,
-		blobDeletionObserver: observer,
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			fileStore, err := blob.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "file", Path: filepath.Join(t.TempDir(), "blobs")})
+			require.NoError(t, err)
+
+			server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
+				storetypes.SUBTREESTORE: fileStore,
+			})
+			server.settings.Pruner.BlobDeletionBatchSize = 2
+			server.settings.Pruner.BlobDeletionMaxRetries = 3
+
+			for i := byte(0); i < tc.missing; i++ {
+				_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+					BlobKey: []byte{'m', i}, FileType: string(fileformat.FileTypeTesting), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: 9,
+				})
+				require.NoError(t, err)
+			}
+
+			present := []byte("present")
+			require.NoError(t, fileStore.Set(ctx, present, fileformat.FileTypeTesting, []byte("body")))
+
+			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+				BlobKey: present, FileType: string(fileformat.FileTypeTesting), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: 10,
+			})
+			require.NoError(t, err)
+
+			server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
+
+			_, err = observer.waitFor(5 * time.Second)
+			require.NoError(t, err)
+
+			exists, err := fileStore.Exists(ctx, present, fileformat.FileTypeTesting)
+			require.NoError(t, err)
+			require.Equal(t, !tc.laterDeleted, exists)
+
+			pending, err := sqlStore.GetPendingBlobDeletions(ctx, 10, 10)
+			require.NoError(t, err)
+			require.Len(t, pending, int(tc.missing)+map[bool]int{true: 0, false: 1}[tc.laterDeleted], "the missing files' deletions stay queued")
+
+			require.Equal(t, tc.limits, server.blockchainClient.(*blobDeletionServiceClient).limits, "no acquisition asks for more than two batches")
+		})
 	}
-
-	server.settings = &settings.Settings{
-		Pruner: settings.PrunerSettings{
-			SkipBlobDeletion:         false,
-			BlobDeletionSafetyWindow: 0,
-			BlobDeletionBatchSize:    100,
-			BlobDeletionMaxRetries:   3,
-		},
-	}
-
-	// Create and then manually delete blob
-	testKey := make([]byte, 32)
-	_, err = rand.Read(testKey)
-	require.NoError(t, err)
-
-	testData := []byte("test blob for idempotency")
-	err = testStore.Set(ctx, testKey, fileformat.FileTypeTesting, testData)
-	require.NoError(t, err)
-
-	// Manually delete the blob
-	err = testStore.Del(ctx, testKey, fileformat.FileTypeTesting)
-	require.NoError(t, err)
-
-	// Verify blob is gone
-	exists, err := testStore.Exists(ctx, testKey, fileformat.FileTypeTesting)
-	require.NoError(t, err)
-	require.False(t, exists, "Blob should be deleted")
-
-	// Schedule deletion (blob already gone)
-	id, scheduled, err := mockBlockchain.ScheduleBlobDeletion(ctx, testKey, string(fileformat.FileTypeTesting), storetypes.TXSTORE, 10)
-	require.NoError(t, err)
-	require.True(t, scheduled)
-	t.Logf("Scheduled deletion of already-deleted blob, id=%d", id)
-
-	// Process deletions (should handle gracefully)
-	server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
-
-	// Wait for completion (blob already deleted, so it should succeed idempotently)
-	event, err := observer.waitFor(5 * time.Second)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), event.successCount, "Should count 1 idempotent deletion as success")
-
-	// Verify queue is cleaned up (no errors)
-	deletions, err := mockBlockchain.GetPendingBlobDeletions(ctx, 100, 100)
-	require.NoError(t, err)
-	require.Equal(t, 0, len(deletions), "Queue should be empty after processing")
-	t.Log("✓ Pruner handled already-deleted blob gracefully")
 }
 
 // blobDeletionServiceClient hands the pruner's two batch calls to a real blockchain service
@@ -546,9 +624,13 @@ func TestBlobDeletionIdempotency(t *testing.T) {
 type blobDeletionServiceClient struct {
 	*blockchain.Mock
 	service *blockchain.Blockchain
+	// limits are the batch sizes the pruner asked for, in order.
+	limits []int
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
+	c.limits = append(c.limits, limit)
+
 	excluded := make([]int32, len(excludeStoreTypes))
 	for i, storeType := range excludeStoreTypes {
 		excluded[i] = int32(storeType)

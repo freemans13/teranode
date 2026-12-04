@@ -95,15 +95,30 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	// acquisition in this pass, so they cannot fill the batches that deletions for other stores need.
 	misconfigured := make(map[storetypes.BlobStoreType]struct{})
 
+	// Deletions this pass tried that are still queued: files not on disk yet, within maxRetries blocks of
+	// their delete height, and failures waiting for their next attempt. The query hands out the oldest due rows first, so they come straight back in
+	// the next acquisition. Each is tried once per pass, and each acquisition asks for that many more
+	// rows, so the pass still reaches the deletions behind them.
+	triedThisPass := make(map[int64]struct{})
+
 	// Loop through batches until no more deletions available
 	for {
+		// Each acquisition hands back the rows this pass already tried before any new ones. Once more
+		// than a batch of them are held, the rest wait for the next pass, so no acquisition asks for
+		// more than two batches. A held missing file's row leaves the queue once a pass finds it
+		// maxRetries blocks or more past its delete height; a failed row after maxRetries failures.
+		if len(triedThisPass) > int(batchSize) {
+			s.logger.Infof("[pruner][%s:%d] blob deletion: %d deletions this pass could not complete are still queued, leaving the rest for the next pass", blockHashStr, blockHeight, len(triedThisPass))
+			break
+		}
+
 		batchNum++
 
 		// Snapshot of the store types held so far, as sent with this acquisition
 		excluded := heldStoreTypes(misconfigured)
 
 		// Acquire batch with locking from blockchain service (uses SELECT...FOR UPDATE SKIP LOCKED)
-		batchToken, deletions, err := s.blockchainClient.AcquireBlobDeletionBatch(ctx, safeHeight, int(batchSize), lockTimeout, excluded)
+		batchToken, deletions, err := s.blockchainClient.AcquireBlobDeletionBatch(ctx, safeHeight, int(batchSize)+len(triedThisPass), lockTimeout, excluded)
 		if err != nil {
 			s.logger.Errorf("[pruner][%s:%d] blob deletion: failed to acquire batch %d: %v", blockHashStr, blockHeight, batchNum, err)
 			blobDeletionErrorsTotal.WithLabelValues("acquisition").Inc()
@@ -114,6 +129,17 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			if batchNum == 1 {
 				s.logger.Debugf("[pruner][%s:%d] blob deletion: no blob deletions available", blockHashStr, blockHeight)
 			}
+			break
+		}
+
+		var untried int
+		for _, d := range deletions {
+			if _, tried := triedThisPass[d.Id]; !tried {
+				untried++
+			}
+		}
+
+		if untried == 0 {
 			break
 		}
 
@@ -144,6 +170,10 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 				continue
 			}
 
+			if _, tried := triedThisPass[deletion.Id]; tried {
+				continue
+			}
+
 			s.logger.Debugf("[pruner][%s:%d] blob deletion: processing deletion %s/%s (id=%d, key=%x)",
 				blockHashStr, blockHeight, util.FormatComma(int64(i+1)), util.FormatComma(int64(len(deletions))), deletion.Id, deletion.BlobKey)
 
@@ -164,6 +194,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 					int(deletion.RetryCount)+1, maxRetries, err)
 
 				failedIDs = append(failedIDs, deletion.Id)
+				triedThisPass[deletion.Id] = struct{}{}
 
 				// Check if this will be removed due to max retries
 				if int(deletion.RetryCount)+1 >= maxRetries {
@@ -172,17 +203,28 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 					blobDeletionErrorsTotal.WithLabelValues(storeType.String()).Inc()
 					failCount++
 				}
+			} else if result == deletionNotFound {
+				// The file may not be published yet: a plain write schedules its deletion before it
+				// writes the body, and a body due at once can be found missing in between. The
+				// deletion stays queued, so a later pass deletes the file once it has appeared, until
+				// a pass finds it still missing maxRetries blocks or more past its delete height.
+				// Then the file is taken as never coming, and the deletion is dropped.
+				notFoundCount++
+				blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
+
+				if missingForTooLong(safeHeight, deletion.DeleteAtHeight, maxRetries) {
+					completedIDs = append(completedIDs, deletion.Id)
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk, dropping its deletion",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
+				} else {
+					triedThisPass[deletion.Id] = struct{}{}
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is not on disk yet, leaving its deletion for the next pass",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
+				}
 			} else {
 				completedIDs = append(completedIDs, deletion.Id)
-				storeID := storetypes.BlobStoreType(deletion.StoreType).String()
-				switch result {
-				case deletionDeleted:
-					deletedCount++
-					blobDeletionProcessedTotal.Inc()
-				case deletionNotFound:
-					notFoundCount++
-					blobDeletionNotFoundTotal.WithLabelValues(storeID).Inc()
-				}
+				deletedCount++
+				blobDeletionProcessedTotal.Inc()
 			}
 		}
 
@@ -245,7 +287,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 	// Notify observer if registered (for testing)
 	if s.blobDeletionObserver != nil {
-		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted+totalNotFound, totalFail)
+		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted, totalFail)
 	}
 }
 
@@ -383,4 +425,15 @@ func (s *Server) updateBlobDeletionMetrics() {
 			}
 		}
 	}
+}
+
+// missingForTooLong reports whether a deletion whose file is missing is maxRetries blocks or more
+// past its delete height at safeHeight. It counts blocks, not passes: passes usually run once a
+// block, but need not. With maxRetries 0 it is dropped the first time its file is found missing.
+func missingForTooLong(safeHeight, deleteAtHeight uint32, maxRetries int) bool {
+	if maxRetries <= 0 {
+		return true
+	}
+
+	return safeHeight >= deleteAtHeight && uint64(safeHeight-deleteAtHeight) >= uint64(maxRetries)
 }
