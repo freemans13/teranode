@@ -280,6 +280,20 @@ func TestScheduler_APeerThatHasNotClaimedTheHeightIsNotAsked(t *testing.T) {
 	require.Equal(t, moreHashes, shortRec.all())
 }
 
+// offPathManager is a manager with legacy_multiPeerBlockDownload off and one elected sync peer
+// claiming claimedHeight.
+func offPathManager(t *testing.T, idx uint8, claimedHeight int32) (*SyncManager, *peerpkg.Peer, *getDataRecorder) {
+	t.Helper()
+
+	sm := schedulerManager(t)
+	sm.settings.Legacy.MultiPeerBlockDownload = false
+
+	syncPeer, syncRec := schedulerPeer(t, sm, idx, claimedHeight)
+	sm.storeSyncPeer(syncPeer, &syncPeerState{})
+
+	return sm, syncPeer, syncRec
+}
+
 // TestScheduler_OffPathSendsOneGetDataToTheSyncPeer is the rollback lever. With
 // the master switch off the node has to behave exactly as it did before the
 // scheduler existed: one getdata, to the sync peer, holding the first
@@ -292,11 +306,7 @@ func TestScheduler_OffPathSendsOneGetDataToTheSyncPeer(t *testing.T) {
 	anchor := chainhash.Hash{0xd5}
 	msg, hashes := linkedHeaders(anchor, 30, &nonce)
 
-	sm := schedulerManager(t)
-	sm.settings.Legacy.MultiPeerBlockDownload = false
-
-	syncPeer, syncRec := schedulerPeer(t, sm, 91, 1000)
-	sm.storeSyncPeer(syncPeer, &syncPeerState{})
+	sm, syncPeer, syncRec := offPathManager(t, 91, 1000)
 
 	_, secondRec := schedulerPeer(t, sm, 92, 1000)
 	_, thirdRec := schedulerPeer(t, sm, 93, 1000)
@@ -317,6 +327,35 @@ func TestScheduler_OffPathSendsOneGetDataToTheSyncPeer(t *testing.T) {
 	candidate, ok := nextCandidateHash(t, sm)
 	require.True(t, ok)
 	require.Equal(t, hashes[ladder], candidate, "the next header not yet considered is still a candidate")
+}
+
+// With the scheduler off the sync peer's pass is braked by legacy_parkBackstopBytes too: nothing
+// above the highest held block is asked for once the bytes held ahead reach it.
+func TestScheduler_OffPathHonoursTheBackstop(t *testing.T) {
+	sm, _, _ := offPathManager(t, 98, 5000)
+	sm.settings.Legacy.ParkBackstopBytes = 40 << 30
+	sm.blockSizeTracker.addBlockSize(500 * mb)
+
+	for _, tc := range []struct {
+		name string
+		held int64
+		want int
+	}{
+		{"under the backstop", 0, 3},
+		{"at the backstop", 40 << 30, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sm.newDownloadAssigner()
+			require.NotNil(t, a)
+			require.Equal(t, int64(40)<<30, a.backstop)
+			require.Equal(t, int64(500*mb), a.mean)
+
+			a.held = tc.held
+			sm.requestBlocks(a, []wantedBlock{wantedAt(1011), wantedAt(1012), wantedAt(1013)}, 0)
+
+			require.Len(t, placed(a.peers[0]), tc.want)
+		})
+	}
 }
 
 // TestScheduler_OffPathWithNoSyncPeerRequestsNothing keeps the other half of the
