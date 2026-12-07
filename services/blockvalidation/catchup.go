@@ -2422,6 +2422,10 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 	if ctx.Err() != nil {
 		return // Normal shutdown has no promotion to attempt.
 	}
+
+	if u.catchupFailedBehindTarget(ctx, catchupCtx) {
+		return
+	}
 	var err error
 	attempts := 0
 	for attempts < catchupPromotionAttempts {
@@ -2460,6 +2464,49 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 		return
 	}
 	u.logger.Warnf("[catchup][%s] RUNNING not durably confirmed after %d attempts; inspect FSM state, mining readiness and store health before retrying RUN: %v", catchupCtx.blockUpTo.Hash().String(), attempts, err)
+}
+
+// catchupBehindAfterFailureBlocks is how far below a failed run's last header the tip may be and
+// still ask for RUN. It is legacy sync's threshold for moving to CATCHINGBLOCKS (startSync).
+const catchupBehindAfterFailureBlocks = 10
+
+// catchupTipReadTimeout bounds the tip read after a failed run, which happens while the run still
+// holds the catchup slot. When it expires the run asks for RUN, as it did before the read existed.
+const catchupTipReadTimeout = 10 * time.Second
+
+// catchupFailedBehindTarget reports whether a failed run left the tip more than
+// catchupBehindAfterFailureBlocks below the last header it fetched. Such a node is still catching
+// up: in RUNNING, subtree validation would send its next blocks through the per-transaction level
+// path, handing every transaction to block assembly, instead of the batch path. A successful run,
+// or a failed one whose last header is within catchupBehindAfterFailureBlocks of the tip, still asks
+// for RUN. A failed fetch of a fork that reaches further than that leaves the node in
+// CATCHINGBLOCKS until a later run succeeds or legacy sync promotes it. A tip that cannot be read in
+// catchupTipReadTimeout keeps the request, as before.
+func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *CatchupContext) bool {
+	if catchupCtx.catchupError == nil || len(catchupCtx.blockHeaders) == 0 ||
+		(catchupCtx.firstBlockHeight == 0 && catchupCtx.commonAncestorMeta == nil) {
+		return false
+	}
+
+	lastHeaderHeight := catchupFirstBlockHeight(catchupCtx) + uint32(len(catchupCtx.blockHeaders)) - 1 //nolint:gosec // a header run is far shorter than 2^32
+
+	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
+	defer cancel()
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(readCtx)
+	if err != nil || tipMeta == nil {
+		u.logger.Warnf("[catchup][%s] could not read the tip after a failed catchup, asking for RUN as before: %v", catchupCtx.blockUpTo.Hash().String(), err)
+		return false
+	}
+
+	if uint64(tipMeta.Height)+catchupBehindAfterFailureBlocks >= uint64(lastHeaderHeight) {
+		return false
+	}
+
+	u.logger.Infof("[catchup][%s] catchup failed with the tip at %d, %d blocks below its last header at %d, so the node stays in CATCHINGBLOCKS: %v",
+		catchupCtx.blockUpTo.Hash().String(), tipMeta.Height, lastHeaderHeight-tipMeta.Height, lastHeaderHeight, catchupCtx.catchupError)
+
+	return true
 }
 
 func retryableFSMPromotionError(err error) bool {
