@@ -500,6 +500,49 @@ func TestExpiringMap_WithMaxWeight(t *testing.T) {
 		require.False(t, ok)
 		require.Equal(t, int64(0), m.Weight())
 		require.False(t, m.SetIfAbsent("b", 11))
+
+		m.Set("c", 3)
+		m.Set("d", 11)
+		_, ok = m.Get("c")
+		require.True(t, ok, "an oversized value evicts nothing else")
+	})
+
+	t.Run("a key set again counts as new for the oldest-first order", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("a", 4)
+		m.Set("c", 4)
+
+		_, ok := m.Get("b")
+		require.False(t, ok, "b is now the oldest")
+		_, ok = m.Get("a")
+		require.True(t, ok)
+	})
+
+	t.Run("an eviction veto leaves entries above a bound set later", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithEvictionFunction(func(string, int) bool { return false })
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 8)
+		m.Set("b", 8)
+		m.WithMaxWeight(10, weigh)
+
+		require.Equal(t, int64(16), m.Weight())
+		m.Set("c", 1)
+		_, ok := m.Get("c")
+		require.False(t, ok, "a vetoed eviction drops the new entry")
+	})
+
+	t.Run("the insertion order stays within about twice the map", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithMaxWeight(1<<40, weigh)
+		t.Cleanup(m.Stop)
+
+		for i := 0; i < 10000; i++ {
+			m.Set("same", 1)
+		}
+
+		require.LessOrEqual(t, len(m.order), 2*m.Len()+65)
 	})
 
 	t.Run("replacing a key counts its weight once", func(t *testing.T) {
@@ -510,6 +553,36 @@ func TestExpiringMap_WithMaxWeight(t *testing.T) {
 
 		require.Equal(t, int64(10), m.Weight())
 		require.Equal(t, 2, m.Len())
+	})
+
+	t.Run("one heavy entry evicts as many of the oldest as it needs", func(t *testing.T) {
+		m := newMap()
+		for _, key := range []string{"a", "b", "c", "d", "e"} {
+			m.Set(key, 2)
+			time.Sleep(time.Millisecond) // distinct insertion times
+		}
+
+		m.Set("f", 7)
+
+		require.Equal(t, int64(9), m.Weight())
+		_, ok := m.Get("e")
+		require.True(t, ok, "the newest light entry stays")
+		_, ok = m.Get("d")
+		require.False(t, ok)
+	})
+
+	t.Run("entries set before the bound are weighed and bounded by it", func(t *testing.T) {
+		m := New[string, int](time.Hour)
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 8)
+		time.Sleep(time.Millisecond)
+		m.Set("b", 8)
+		m.WithMaxWeight(10, weigh)
+
+		require.Equal(t, int64(8), m.Weight())
+		_, ok := m.Get("b")
+		require.True(t, ok)
 	})
 
 	t.Run("delete, take, expiry and clear give the weight back", func(t *testing.T) {
