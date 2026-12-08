@@ -111,9 +111,11 @@ func unfinishedFilter() *aerospike.Expression {
 // WriteClaims implements utxo.UnfinishedListWriter. One write per parent sets each claimed output
 // spent as the Lua spend writes it (the utxos entry with the spending data appended, spentUtxos, the
 // spend height and the spender's lane position), on condition that the record is still unfinished and
-// every claimed output still holds its bare unspent entry. A frozen output, or a claim a retry of this
-// write already landed, fails that condition, so nothing is written twice or over a freeze; the parent
-// answers ErrTxExists, and its children spend those outputs as ordinary spends.
+// every claimed output still holds its bare unspent entry, and the parent is not conflicting. A
+// finished or conflicting parent, a frozen output or a claim a retry already landed fails that
+// condition, so nothing is written twice or over a freeze, and the parent answers ErrTxExists. Its
+// children then spend those outputs as ordinary spends, which a still-unfinished parent refuses as
+// creating.
 func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxo.PrefilledSpend, blockHeight uint32) []error {
 	errs := make([]error, len(parents))
 	if len(claims) != len(parents) {
@@ -140,7 +142,13 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 			}
 
 			recordPolicy := *policy
-			recordPolicy.FilterExpression = aerospike.ExpAnd(append([]*aerospike.Expression{unfinishedFilter()}, unspent...)...)
+			recordPolicy.FilterExpression = aerospike.ExpAnd(append([]*aerospike.Expression{
+				unfinishedFilter(),
+				aerospike.ExpOr(
+					aerospike.ExpNot(aerospike.ExpBinExists(fields.Conflicting.String())),
+					aerospike.ExpNot(aerospike.ExpEq(aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpBoolVal(true))),
+				),
+			}, unspent...)...)
 
 			records = append(records, aerospike.NewBatchWrite(&recordPolicy, key, ops...))
 		}
@@ -156,7 +164,7 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 			switch recErr := record.BatchRec().Err; {
 			case recErr == nil && batchErr == nil:
 			case recErr != nil && recErr.Matches(types.FILTERED_OUT):
-				errs[k] = errors.NewTxExistsError("[WriteClaims] %s is finished, or a claimed output is no longer unspent", parents[k].TxIDChainHash())
+				errs[k] = errors.NewTxExistsError("[WriteClaims] %s is finished, conflicting, or a claimed output is no longer unspent", parents[k].TxIDChainHash())
 			case recErr != nil:
 				errs[k] = errors.NewStorageError("[WriteClaims] writing the claims on %s failed", parents[k].TxIDChainHash(), recErr)
 			default:
@@ -293,8 +301,8 @@ func (s *Store) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, 
 	return spends, err
 }
 
-// FinishUnfinished implements utxo.UnfinishedListWriter: it deletes the creating bin of every
-// record that holds it. A record without it is already finished and is not written.
+// FinishUnfinished implements utxo.UnfinishedListWriter: it deletes the creating bin of each record
+// unfinishedFilter matches, a single inline record holding it. Any other record is not written.
 func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []error {
 	errs := make([]error, len(txids))
 

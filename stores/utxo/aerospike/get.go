@@ -343,9 +343,17 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 		spendableIn  int
 		conflicting  bool
 		locked       bool
+		creating     bool
 	)
 
 	if value != nil {
+		if creatingBin, found := value.Bins[fields.Creating.String()]; found {
+			var ok bool
+			if creating, ok = creatingBin.(bool); !ok {
+				return nil, errors.NewProcessingError("invalid creating", nil)
+			}
+		}
+
 		utxos, ok := value.Bins[fields.Utxos.String()].([]interface{})
 		if ok {
 			// The Utxos bin holds only the actual outputs for this batch, not a
@@ -393,6 +401,12 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 					spendingData = spendpkg.NewSpendingData(txID, int(vin))
 				}
 			}
+		}
+
+		// An unspent output of an unfinished record cannot be spent yet, so it is reported as not
+		// found. A claimed output keeps its spender, so SetConflicting still finds the child.
+		if creating && spendingData == nil {
+			return &utxo.SpendResponse{Status: int(utxo.Status_NOT_FOUND)}, nil
 		}
 
 		utxoSpendableInBin, found := value.Bins[fields.UtxoSpendableIn.String()]
