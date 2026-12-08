@@ -274,7 +274,18 @@ func boundTimeouts(ctx context.Context, policy *aerospike.BasePolicy) {
 // SpendInputs implements utxo.UnfinishedListWriter.
 func (s *Store) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool,
 	flags utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
-	spends, err = s.spendItemsInputs(ctx, tx, blockHeight, lanePos, inputs, flags)
+	defer func() {
+		handleSpendPanic(recover(), &err, s.logger)
+	}()
+
+	call, err := s.prepareSpendCallInputs(tx, blockHeight, lanePos, inputs, flags)
+	if err != nil {
+		return nil, err
+	}
+
+	s.enqueueSpendItems(ctx, call.toEnqueue)
+
+	spends, err = s.finishSpendCall(ctx, call)
 	if err == nil {
 		s.countSpendLanes(spends, lanePos)
 	}

@@ -592,16 +592,46 @@ func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, l
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
 
-	return s.spendItemsInputs(ctx, tx, blockHeight, lanePos, nil, ignoreFlags...)
+	call, err := s.prepareSpendCall(tx, blockHeight, lanePos, ignoreFlags...)
+	if err != nil {
+		return nil, err
+	}
+
+	s.enqueueSpendItems(ctx, call.toEnqueue)
+
+	return s.finishSpendCall(ctx, call)
 }
 
-// spendItemsInputs is spendItems for the inputs of tx that inputs marks, or every input when inputs
-// is nil.
-func (s *Store) spendItemsInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, ignoreFlags ...utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
-	defer func() {
-		handleSpendPanic(recover(), &err, s.logger)
-	}()
+// spendCall is one transaction's spends on their way through the spend batcher: the items, the
+// group they complete, and the items the circuit breaker admitted, which go to the batcher.
+type spendCall struct {
+	tx        *bt.Tx
+	spends    []*utxo.Spend
+	items     []*batchSpend
+	group     *completion.Group
+	toEnqueue []*batchSpend
+	// waitUntil, when set, ends the wait instead of the spend wait timeout from the wait's start.
+	waitUntil time.Time
+}
 
+// spendWaitTimeout is utxostore_spendWaitTimeout, or 30 s when it is not set.
+func (s *Store) spendWaitTimeout() time.Duration {
+	if s.settings.UtxoStore.SpendWaitTimeout <= 0 {
+		return 30 * time.Second
+	}
+
+	return s.settings.UtxoStore.SpendWaitTimeout
+}
+
+// prepareSpendCall builds tx's spend items, one group for all of them, and admits each through the
+// circuit breaker. An item the breaker refuses is completed here and left out of toEnqueue.
+func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
+	return s.prepareSpendCallInputs(tx, blockHeight, lanePos, nil, ignoreFlags...)
+}
+
+// prepareSpendCallInputs is prepareSpendCall for the inputs of tx that inputs marks, or every input
+// when inputs is nil.
+func (s *Store) prepareSpendCallInputs(tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
 	if blockHeight == 0 {
 		return nil, errors.NewProcessingError("blockHeight must be greater than zero")
 	}
@@ -613,7 +643,7 @@ func (s *Store) spendItemsInputs(ctx context.Context, tx *bt.Tx, blockHeight uin
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
 
-	spends, err = utxo.GetSpends(tx)
+	spends, err := utxo.GetSpends(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -690,25 +720,38 @@ func (s *Store) spendItemsInputs(ctx context.Context, tx *bt.Tx, blockHeight uin
 		}
 	}
 
+	return &spendCall{tx: tx, spends: spends, items: items, group: group, toEnqueue: toEnqueue}, nil
+}
+
+// enqueueSpendItems puts items into the spend batcher with one send. A send the batcher refuses
+// completes every item with its error.
+func (s *Store) enqueueSpendItems(ctx context.Context, items []*batchSpend) {
 	// PutBatchCtx is a no-op on an empty slice (e.g. every input fast-failed).
 	// Guard the enqueue: Store.Close may close the spend batcher while an
-	// external caller is still spending. One send carries the whole group, so a
-	// rejected send rejects every item — complete all of them and let the
-	// resolveSpendCompletions path below report it, instead of parking on
+	// external caller is still spending. One send carries every item, so a
+	// rejected send rejects every item — complete all of them and let
+	// finishSpendCall report it, instead of parking on
 	// group.Wait for the full spendTimeout and reporting a bogus timeout.
-	if enqueueErr := safeBatcherPutBatchCtx(s.spendBatcher, ctx, toEnqueue, "spend"); enqueueErr != nil {
-		for _, item := range toEnqueue {
+	if enqueueErr := safeBatcherPutBatchCtx(s.spendBatcher, ctx, items, "spend"); enqueueErr != nil {
+		for _, item := range items {
 			// The batcher never saw the item, so its probe slot comes back here.
 			s.spendCircuitBreaker.Release(takeSlot(item))
 			item.complete(enqueueErr)
 		}
 	}
+}
+
+// finishSpendCall waits for every item of call, then resolves the answers and rolls back a failed
+// call's other spends.
+func (s *Store) finishSpendCall(ctx context.Context, call *spendCall) ([]*utxo.Spend, error) {
+	tx, items, spends, group := call.tx, call.items, call.spends, call.group
 
 	// One shared wait for the whole batch, instead of one goroutine + timer
 	// per input. spendTimeout mirrors the previous per-item fallback.
-	spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-	if spendTimeout <= 0 {
-		spendTimeout = 30 * time.Second
+	spendTimeout := s.spendWaitTimeout()
+	if !call.waitUntil.IsZero() {
+		// A call sent with others shares their deadline, which started when they went in.
+		spendTimeout = max(time.Until(call.waitUntil), time.Millisecond)
 	}
 
 	if waitErr := group.Wait(ctx, spendTimeout); waitErr != nil {
@@ -1396,8 +1439,10 @@ func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash)
 }
 
 type keyIgnoreLocked struct {
-	key               *aerospike.Key
-	hash              *chainhash.Hash
+	key *aerospike.Key
+	// hash is the parent txid by value: every spend carries its own pointer to it, so a pointer
+	// here gave each spend a record operation of its own, even two spends of one record.
+	hash              chainhash.Hash
 	blockHeight       uint32
 	ignoreConflicting bool
 	ignoreLocked      bool
@@ -1549,7 +1594,7 @@ func (s *Store) prepareSpendBatches(batch []*batchSpend, batchID uint64) (map[ke
 		mapValue := s.createSpendMapValue(idx, bItem)
 		useKey := keyIgnoreLocked{
 			key:               key,
-			hash:              bItem.spend.TxID,
+			hash:              *bItem.spend.TxID,
 			blockHeight:       bItem.blockHeight,
 			ignoreConflicting: bItem.ignoreConflicting,
 			ignoreLocked:      bItem.ignoreLocked,
