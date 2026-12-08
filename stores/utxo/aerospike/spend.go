@@ -564,21 +564,40 @@ var _ utxo.LaneSpender = (*Store)(nil)
 // successful batches, as not carried.
 func (s *Store) spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	spends, err := s.spendItems(ctx, tx, blockHeight, lanePos, ignoreFlags...)
-	if err == nil && s.laneShadow() {
-		// A checkpoint-marker spender has no record, so it stores no copy of its parents' positions.
-		if lanePos == lane.CheckpointSpender {
-			s.countLaneCheckpointSpends(len(spends))
-			return spends, err
-		}
-
-		s.countLaneSpends(len(spends), lanePos != lane.None)
-		s.countLaneParentPositions(spends, lanePos != lane.None)
+	if err == nil {
+		s.countSpendLanes(spends, lanePos)
 	}
 
 	return spends, err
 }
 
+// countSpendLanes counts a successful spend's outputs with lane positions on; see spend.
+func (s *Store) countSpendLanes(spends []*utxo.Spend, lanePos uint64) {
+	if !s.laneShadow() {
+		return
+	}
+
+	// A checkpoint-marker spender has no record, so it stores no copy of its parents' positions.
+	if lanePos == lane.CheckpointSpender {
+		s.countLaneCheckpointSpends(len(spends))
+		return
+	}
+
+	s.countLaneSpends(len(spends), lanePos != lane.None)
+	s.countLaneParentPositions(spends, lanePos != lane.None)
+}
+
 func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
+	defer func() {
+		handleSpendPanic(recover(), &err, s.logger)
+	}()
+
+	return s.spendItemsInputs(ctx, tx, blockHeight, lanePos, nil, ignoreFlags...)
+}
+
+// spendItemsInputs is spendItems for the inputs of tx that inputs marks, or every input when inputs
+// is nil.
+func (s *Store) spendItemsInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, ignoreFlags ...utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
 	defer func() {
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
@@ -597,6 +616,22 @@ func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, l
 	spends, err = utxo.GetSpends(tx)
 	if err != nil {
 		return nil, err
+	}
+
+	if inputs != nil {
+		if len(inputs) != len(spends) {
+			return nil, errors.NewProcessingError("[SPEND] %d input marks for %d inputs", len(inputs), len(spends))
+		}
+
+		marked := make([]*utxo.Spend, 0, len(spends))
+
+		for k, sp := range spends {
+			if inputs[k] {
+				marked = append(marked, sp)
+			}
+		}
+
+		spends = marked
 	}
 
 	items := make([]*batchSpend, len(spends))
