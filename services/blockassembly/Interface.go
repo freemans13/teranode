@@ -67,6 +67,26 @@ type QueueStats struct {
 	DoubleSpendWindow time.Duration
 }
 
+// ProcessedBlock is the block block assembly last finished moving to, returned by
+// GetBlockAssemblyProcessedBlock. With GenerationKnown false it is block assembly's
+// current block instead (GetBlockAssemblyState).
+type ProcessedBlock struct {
+	// Hash is the hash of the block.
+	Hash chainhash.Hash
+
+	// Height is the height of the block.
+	Height uint32
+
+	// Generation changes whenever a reorg or reset takes blocks off block assembly's chain,
+	// and starts at a random value each time block assembly starts. Two reads with different
+	// generations mean coinbases may have been removed between them.
+	Generation uint64
+
+	// GenerationKnown is false when the answer came from a block assembly built before
+	// GetBlockAssemblyProcessedBlock, which has no generation.
+	GenerationKnown bool
+}
+
 // ClientI defines the interface for block assembly client operations.
 // This interface provides methods for external components to interact with the block assembly service,
 // including transaction submission, mining operations, and service management functions.
@@ -202,6 +222,22 @@ type ClientI interface {
 	//   - QueueStats: Queue depth, head-batch age and the reported double-spend window
 	//   - error: Any error encountered during retrieval
 	GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, error)
+
+	// GetBlockAssemblyProcessedBlock retrieves the block block assembly last finished
+	// moving to. The server answers without waiting on the subtree-processor main loop, so
+	// block validation's readiness wait uses it rather than GetBlockAssemblyState, which
+	// queues behind a block move. During a reset it reports the block from before the
+	// reset, or, when the reset takes blocks off the chain from a block above their common
+	// ancestor, that ancestor. Against a block assembly built before this call the client
+	// falls back to GetBlockAssemblyState, and returns and waits as that does.
+	//
+	// Parameters:
+	//   - ctx: Context for cancellation
+	//
+	// Returns:
+	//   - ProcessedBlock: Hash and height of the processed block
+	//   - error: Any error encountered during retrieval
+	GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedBlock, error)
 
 	// GetBlockAssemblyBlockCandidate retrieves the block candidate for block assembly.
 	//

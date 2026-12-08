@@ -87,6 +87,17 @@ service BlockAssemblyAPI {
   // GetBlockAssemblyState can (that call may wait up to 1s on GetSubtreeHashes).
   rpc GetBlockAssemblyQueueStats (EmptyMessage) returns (QueueStatsMessage) {}
 
+  // GetBlockAssemblyProcessedBlock returns the block block assembly last finished
+  // moving to (after a start, the saved tip it resumed from, once the startup
+  // coinbase check has run), with a generation. It reads one atomic value and
+  // never waits on the subtree-processor main loop, so a caller that needs only
+  // the height (block validation's readiness wait) is not held behind a block
+  // move. During a forward move or reset it reports the block from before. A
+  // reorg or reset that takes blocks off the chain changes the generation and,
+  // if the reported block was above their common ancestor, lowers it to that
+  // ancestor, before it removes their coinbases.
+  rpc GetBlockAssemblyProcessedBlock (EmptyMessage) returns (ProcessedBlockMessage) {}
+
   // GenerateBlocks creates new blocks (typically for testing purposes).
   // Allows specification of block count and recipient address.
   rpc GenerateBlocks (GenerateBlocksRequest) returns (EmptyMessage) {}
@@ -319,6 +330,13 @@ message QueueStatsMessage {
   // none. Reported rather than read from the reader's own settings for the same
   // reason as queueMaxItems.
   int64 maxHeld = 6;
+}
+
+// ProcessedBlockMessage is the block block assembly has finished moving to.
+message ProcessedBlockMessage {
+  uint32 height = 1; // height of the block
+  bytes hash = 2; // hash of the block, 32 bytes
+  uint64 generation = 3; // changes whenever blocks leave block assembly's chain, and is random at each start
 }
 
 // Response containing the difficulty required for the next block (not the
