@@ -224,6 +224,11 @@ func (s *Server) prunerProcessor(ctx context.Context) {
 
 			prunerActive.Set(1)
 
+			// Lane floors before the pruning phases, so a block's floors are normally stored before
+			// the phases delete; the blob deletion worker, notified above, runs beside them. A failed
+			// or timed-out floor run is retried next cycle and never holds back the phases.
+			s.writeLaneFloors(ctx, sig)
+
 			switch s.runPrunePhases(ctx, blockHeight, blockHashStr) {
 			case prunePhasesShutdown:
 				prunerActive.Set(0)

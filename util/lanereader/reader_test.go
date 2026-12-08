@@ -205,7 +205,7 @@ func takes(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 func seedFloor(t *testing.T, store blockchainstore.Store, anchor *stored) {
 	t.Helper()
 
-	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, []lane.Floor{{Lane: 0, Position: 1}}))
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, storedLateRows(t, store), []lane.Floor{{Lane: 0, Position: 1}}))
 }
 
 // follow runs one follower step and requires it to reach the best block.
@@ -293,6 +293,18 @@ func (f failingSource) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *c
 
 func (f failingSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
 	f.t.Error("LaneMapRowsEndingAbove called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) LaneMapRowsEndingAboveFloors(context.Context, []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	f.t.Error("LaneMapRowsEndingAboveFloors called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	f.t.Error("NewestLaneFloors called at off")
 
 	return nil, nil
 }
@@ -1313,7 +1325,7 @@ func TestReaderCountsABlockBelowItsStartNotLoadedWithoutAWalk(t *testing.T) {
 	b1 := c.add(nil)
 	b2 := c.add(b1, takes(t, 3, 1))
 	anchor := c.line(b2, 6)
-	require.NoError(t, store.InsertLaneFloors(t.Context(), anchor.id, []lane.Floor{{Lane: 0, Position: 1}, {Lane: 3, Position: 2}}))
+	require.NoError(t, store.InsertLaneFloors(t.Context(), anchor.id, storedLateRows(t, store), []lane.Floor{{Lane: 0, Position: 1}, {Lane: 3, Position: 2}}))
 	c.line(anchor, 2)
 
 	source := &countingSource{Source: store}
@@ -1954,7 +1966,7 @@ func TestReaderFoldsOlderRowsEndingAboveTheFloor(t *testing.T) {
 		b1 := c.mined(nil)
 		fork := c.mined(nil)
 		anchor := c.minedLine(b1, 2)
-		require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, []lane.Floor{{Lane: 7, Position: 1}}))
+		require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, storedLateRows(t, store), []lane.Floor{{Lane: 7, Position: 1}}))
 		require.NoError(t, store.InsertLaneMapRows(context.Background(), b1.id, takes(t, 7, 1)))
 		require.NoError(t, store.InsertLaneMapRows(context.Background(), fork.id, takes(t, 7, 2)))
 		c.minedLine(anchor, 3)
@@ -2496,4 +2508,14 @@ func TestReaderMinedOnMainChain(t *testing.T) {
 	mined, reason = r.MinedOnMainChain(lane.None)
 	require.False(t, mined)
 	require.Equal(t, "no_position", reason)
+}
+
+// storedLateRows is the store's late-rows count, which a floor insert must carry to be accepted.
+func storedLateRows(t *testing.T, store blockchainstore.Store) uint64 {
+	t.Helper()
+
+	n, err := store.LaneLateRows(t.Context())
+	require.NoError(t, err)
+
+	return n
 }
