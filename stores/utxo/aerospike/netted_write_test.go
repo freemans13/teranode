@@ -399,9 +399,29 @@ func TestNettedListWrite(t *testing.T) {
 		_, err = store.CreateUnfinished(ctx, second, height)
 		require.NoError(t, err)
 
-		md, err := store.Get(ctx, second.TxIDChainHash(), fields.Creating, fields.Fee)
-		require.NoError(t, err)
-		require.True(t, md.Creating, "the subtree pre-check reads the creating flag")
+		// The subtree pre-check's two reads, one by one and batched, return the creating flag.
+		requireCreating := func(want bool) {
+			t.Helper()
+
+			var md meta.Data
+			require.NoError(t, store.GetMeta(ctx, second.TxIDChainHash(), &md))
+			require.Equal(t, want, md.Creating, "GetMeta")
+
+			batch := []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Creating, fields.Fee}}}
+			require.NoError(t, store.BatchDecorate(ctx, batch, fields.Creating, fields.Fee))
+			require.NoError(t, batch[0].Err)
+			require.NotNil(t, batch[0].Data)
+			require.Equal(t, want, batch[0].Data.Creating, "BatchDecorate")
+
+			// A read with the default fields brings the inpoints a cache stores, so the flag too.
+			batch = []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, batch))
+			require.NoError(t, batch[0].Err)
+			require.NotNil(t, batch[0].Data)
+			require.Equal(t, want, batch[0].Data.Creating, "BatchDecorate with the default fields")
+		}
+
+		requireCreating(true)
 
 		// A spend refuses it whatever the caller's flags.
 		child := nettedSpendOutput(t, second, 0)
@@ -425,6 +445,7 @@ func TestNettedListWrite(t *testing.T) {
 		require.NoError(t, answers[0].Err)
 		require.NotEqual(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
 		require.False(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload left out the finished record")
+		requireCreating(false)
 	})
 
 	t.Run("a found record keeps a claim whose spender is created after it is read", func(t *testing.T) {
