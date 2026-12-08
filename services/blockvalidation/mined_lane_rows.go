@@ -60,16 +60,25 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	return nil
 }
 
-// markMinedIfLaneRowsStored runs when the mined step failed on block, at its mined write or its row
-// insert. It sets mined_set when the block's lane map rows are already stored and its mined_set
-// generation is still 0, and reports whether it did. Both writers of rows insert them as the last
-// write before mined_set: quick validation's commit after its creates, which mark every record
-// mined, and the mined step after its mined write. Only a write that bumps the generation clears
-// mined_set or untags a record, so at generation 0 stored rows mean a mined step finished the
-// block's records, and only mined_set is left. The mined write then fails on a transaction quick
-// validation stores without a record, or on a record the pruner has since deleted, and the heal
-// would add records the stored rows do not hold, so the insert would never match them. A block with
-// no rows yet, at a later generation, or invalid (as every unmarking run's block is) is left failed.
+// markMinedIfLaneRowsStored runs when the mined step failed on block: at its row insert, or at its
+// mined write when that write only left records unmarked (model.MinedWriteIncompleteKey), so it
+// found no transaction already on our chain among the records it did mark, and ran the check
+// against older blocks. It does not check the transactions of the batches that failed. It sets mined_set when the block's lane map rows are already stored and its mined_set
+// generation is still 0, and reports whether it did. Two kinds of rows can be stored then:
+//   - Rows block validation wrote. Quick validation's commit inserts them after its creates, which
+//     mark every record mined, and the mined step after its mined write; both are the last write
+//     before mined_set. Only a write that bumps the generation clears mined_set or untags a record,
+//     so at generation 0 these rows mean a mined step finished the block's records.
+//   - Rows the seeder wrote. They stand for the snapshot's records, which carry block id 0, not the
+//     block's, and no mined step ran. The seeder stores its own blocks with mined_set true, so only
+//     a block a forced seed found already stored reaches here, and setting mined_set gives it the
+//     state the seeder gives its own blocks.
+//
+// Either way only mined_set is left. A full run would fail at the mined write on a transaction
+// quick validation stores without a record, or on a record the pruner has since deleted, and the
+// heal would add records the stored rows do not hold, so the insert would never match them. A
+// block with no rows yet, at a later generation, or invalid (as every unmarking run's block is) is
+// left failed.
 func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
 	if meta.Invalid || meta.MinedSetGeneration != 0 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return false, nil
