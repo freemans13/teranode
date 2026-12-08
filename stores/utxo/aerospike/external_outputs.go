@@ -144,9 +144,14 @@ func (s *Store) externalParentOutputsFrom(ctx context.Context, previousTxHash ch
 
 	key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
 
-	// Another lookup may fill the cache first, and then this file is not read. A retry after a
-	// cancelled leader opens the file again.
-	defer func() { opened.close() }()
+	// Another lookup may fill the cache first, and then this file is not read. A lookup that waits
+	// for another's read closes it first: its file permit may be the one that read needs. A retry
+	// after a cancelled leader opens the file again.
+	closeOpened := func() {
+		opened.close()
+		opened = nil
+	}
+	defer closeOpened()
 
 	fetch := func() (*externalOutputs, bool, error) {
 		file := opened
@@ -165,7 +170,7 @@ func (s *Store) externalParentOutputsFrom(ctx context.Context, previousTxHash ch
 	}
 
 	for {
-		outputs, err := s.externalOutputsCache.GetOrSet(key, fetch)
+		outputs, err := s.externalOutputsCache.GetOrSetBeforeWait(key, fetch, closeOpened)
 
 		var cancelled *cancelledExternalRead
 		if !errors.As(err, &cancelled) {
