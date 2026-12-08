@@ -80,7 +80,7 @@ const responseLanePos = "lanePos"
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v74" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v76" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
