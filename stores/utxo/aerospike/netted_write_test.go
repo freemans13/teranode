@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -399,9 +400,60 @@ func TestNettedListWrite(t *testing.T) {
 		_, err = store.CreateUnfinished(ctx, second, height)
 		require.NoError(t, err)
 
-		md, err := store.Get(ctx, second.TxIDChainHash(), fields.Creating, fields.Fee)
-		require.NoError(t, err)
-		require.True(t, md.Creating, "the subtree pre-check reads the creating flag")
+		// The subtree pre-check's two reads, one by one and batched, return the creating flag.
+		requireCreating := func(want bool) {
+			t.Helper()
+
+			var md meta.Data
+			require.NoError(t, store.GetMeta(ctx, second.TxIDChainHash(), &md))
+			require.Equal(t, want, md.Creating, "GetMeta")
+
+			batch := []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Creating, fields.Fee}}}
+			require.NoError(t, store.BatchDecorate(ctx, batch, fields.Creating, fields.Fee))
+			require.NoError(t, batch[0].Err)
+			require.NotNil(t, batch[0].Data)
+			require.Equal(t, want, batch[0].Data.Creating, "BatchDecorate")
+
+			// A read with the default fields brings the inpoints a cache stores, so the flag too.
+			batch = []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, batch))
+			require.NoError(t, batch[0].Err)
+			require.NotNil(t, batch[0].Data)
+			require.Equal(t, want, batch[0].Data.Creating, "BatchDecorate with the default fields")
+		}
+
+		requireCreating(true)
+
+		// Read through the meta cache, it is stored only once finished, whichever field list the read
+		// names. Each read gets a cache of its own.
+		cacheReads := map[string]func(*txmetacache.TxMetaCache) error{
+			"the call's fields": func(c *txmetacache.TxMetaCache) error {
+				return c.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}, fields.Fee, fields.TxInpoints)
+			},
+			"the item's fields": func(c *txmetacache.TxMetaCache) error {
+				return c.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Fee, fields.TxInpoints}}})
+			},
+			"GetMeta": func(c *txmetacache.TxMetaCache) error {
+				return c.GetMeta(ctx, second.TxIDChainHash(), &meta.Data{})
+			},
+		}
+
+		requireCachedThrough := func(want bool) {
+			t.Helper()
+
+			for name, read := range cacheReads {
+				cached, err := txmetacache.NewTxMetaCache(ctx, test.CreateBaseTestSettings(t), ulogger.TestLogger{}, store, txmetacache.Unallocated)
+				require.NoError(t, err)
+
+				c := cached.(*txmetacache.TxMetaCache)
+				require.NoError(t, read(c), name)
+
+				_, found := c.GetMetaCached(ctx, *second.TxIDChainHash())
+				require.Equal(t, want, found, "read with %s", name)
+			}
+		}
+
+		requireCachedThrough(false)
 
 		// A spend refuses it whatever the caller's flags.
 		child := nettedSpendOutput(t, second, 0)
@@ -425,6 +477,8 @@ func TestNettedListWrite(t *testing.T) {
 		require.NoError(t, answers[0].Err)
 		require.NotEqual(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
 		require.False(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload left out the finished record")
+		requireCreating(false)
+		requireCachedThrough(true)
 	})
 
 	t.Run("a found record keeps a claim whose spender is created after it is read", func(t *testing.T) {
