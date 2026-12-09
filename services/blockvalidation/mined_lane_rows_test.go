@@ -27,6 +27,7 @@ import (
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -108,6 +109,10 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 		return ids, err
 	}
 
+	if ids == nil {
+		ids = make(map[chainhash.Hash][]uint32, 1)
+	}
+
 	if s.replace {
 		ids[*hashes[0]] = []uint32{s.extra}
 	} else {
@@ -115,6 +120,163 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 	}
 
 	return ids, nil
+}
+
+// The shortcut on the Aerospike store, where the heal runs, with a fault that clears later or stays
+// for a retry: the block is never marked over a record it would leave locked or unmarked, and is
+// marked once the fault clears.
+func TestMinedStepShortcutAfterTheHeal(t *testing.T) {
+	cases := []struct {
+		name string
+		// prepare stores f's block and puts the fault in place; clear removes it.
+		prepare func(t *testing.T, f quickLaneCommitFixture) (clear func())
+		// keep is whether the fault is still in place on the worker's heal and retry, and markedWithIt
+		// whether they mark the block all the same.
+		keep         bool
+		markedWithIt bool
+	}{
+		{
+			// The heal's record makes the retry's rows differ, so the row step's shortcut marks the block.
+			name:    "a lookup that fails once sends the block to the heal, and the retry marks it",
+			prepare: lookupFailsAfterARecordIsDeleted,
+		},
+		{
+			// Neither the heal nor the row step's shortcut needs the lookup.
+			name:         "a lookup that keeps failing sends the block to the heal, and the retry marks it",
+			prepare:      lookupFailsAfterARecordIsDeleted,
+			keep:         true,
+			markedWithIt: true,
+		},
+		{
+			// As the heal leaves the records it creates, until a mined write marks them.
+			name: "a locked record leaves the block to the mined write, which unlocks it",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) func() {
+				storeWithRows(t, f)
+				require.NoError(t, f.bv.utxoStore.SetLocked(context.Background(), []chainhash.Hash{*f.txs[4].TxIDChainHash()}, true))
+				store := f.bv.utxoStore
+				f.bv.utxoStore = &minedKillUtxoStore{Store: store, k: &minedKill{at: 1}}
+
+				return func() { f.bv.utxoStore = store }
+			},
+			keep: true,
+		},
+	}
+
+	// The store refuses a read batch over the chunk, as Aerospike refuses one over batch-max-requests.
+	chunk := recordReadChunk
+	recordReadChunk = 2
+
+	t.Cleanup(func() { recordReadChunk = chunk })
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SHORTCUT_HEAL_"+c.name)
+			withSubtreeFiles(t, f)
+			require.Greater(t, len(f.txs), recordReadChunk+1, "the block's records span several chunks")
+
+			ctx := context.Background()
+			f.bv.utxoStore = &batchLimitUtxoStore{Store: f.bv.utxoStore, limit: recordReadChunk}
+			clear := c.prepare(t, f)
+
+			setMinedErr := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			require.True(t, hasErrorMarker(setMinedErr, minedStatusNotWrittenKey), "%v", setMinedErr)
+			require.False(t, blockMined(t, f))
+
+			switch {
+			case c.markedWithIt:
+				setMinedErr = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+			case c.keep:
+				require.Error(t, f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr))
+				require.False(t, blockMined(t, f), "the fault is still there")
+
+				clear()
+
+				setMinedErr = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+				if setMinedErr != nil {
+					setMinedErr = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+				}
+			default:
+				clear()
+
+				setMinedErr = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+			}
+
+			require.NoError(t, setMinedErr)
+			require.True(t, blockMined(t, f))
+
+			meta, err := f.bv.utxoStore.Get(ctx, f.txs[4].TxIDChainHash(), fields.Locked)
+			require.NoError(t, err)
+			require.False(t, meta.Locked, "the mined write unlocked the record")
+		})
+	}
+}
+
+// lookupFailsAfterARecordIsDeleted stores f's block with rows that differ from those a retry builds,
+// as a heal's new record makes them differ, deletes a record and fails every block lookup.
+func lookupFailsAfterARecordIsDeleted(t *testing.T, f quickLaneCommitFixture) func() {
+	ctx := context.Background()
+	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+	storeUnderReservedID(t, f)
+	require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))))
+	require.NoError(t, f.bv.utxoStore.Delete(ctx, f.txs[4].TxIDChainHash()))
+
+	chain := f.bv.blockchainClient
+	f.bv.blockchainClient = &ancestorCheckChain{ClientI: chain, lookupErr: errors.NewServiceError("the block lookup is down")}
+
+	return func() { f.bv.blockchainClient = chain }
+}
+
+// batchLimitUtxoStore refuses a BatchDecorate of more than limit records, as Aerospike refuses a batch
+// over its batch-max-requests.
+type batchLimitUtxoStore struct {
+	utxo.Store
+	limit int
+}
+
+func (s *batchLimitUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+
+func (s *batchLimitUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, names ...fields.FieldName) error {
+	if len(items) > s.limit {
+		return errors.NewStorageError("batch of %d records over the limit of %d", len(items), s.limit)
+	}
+
+	return s.Store.BatchDecorate(ctx, items, names...)
+}
+
+// carriedIDsUtxoStore reads f's txs[4] back from BatchDecorate carrying ids in place of the block ids
+// it holds, as a record left untagged, or created by the seeder, would read.
+type carriedIDsUtxoStore struct {
+	utxo.Store
+	hash chainhash.Hash
+	ids  []uint32
+}
+
+func (s *carriedIDsUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+
+func (s *carriedIDsUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, names ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, names...); err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if item.Hash == s.hash && item.Data != nil {
+			item.Data.BlockIDs = s.ids
+		}
+	}
+
+	return nil
+}
+
+// decorateFailUtxoStore fails every BatchDecorate, as a store that cannot be read would.
+type decorateFailUtxoStore struct {
+	utxo.Store
+}
+
+func (s *decorateFailUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+
+func (s *decorateFailUtxoStore) BatchDecorate(context.Context, []*utxo.UnresolvedMetaData, ...fields.FieldName) error {
+	return errors.NewStorageError("the record read is down")
 }
 
 // ancestorCheckChain answers every check against older blocks with ancestor and err, and fails every
@@ -127,6 +289,27 @@ type ancestorCheckChain struct {
 	// recent chain that every lookup finds stored, standing for an older block on our chain.
 	ancestor bool
 	olderID  uint32
+	// recentID, when set, is added to the recent chain's ids as a stored block, standing for a recent
+	// ancestor; minedSetErr fails every SetBlockMinedSet.
+	recentID    uint32
+	minedSetErr error
+}
+
+func (c *ancestorCheckChain) GetBlockHeaderIDs(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]uint32, error) {
+	ids, err := c.ClientI.GetBlockHeaderIDs(ctx, blockHash, numberOfHeaders)
+	if err != nil || c.recentID == 0 {
+		return ids, err
+	}
+
+	return append(ids, c.recentID), nil
+}
+
+func (c *ancestorCheckChain) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash, generation uint64) error {
+	if c.minedSetErr != nil {
+		return c.minedSetErr
+	}
+
+	return c.ClientI.SetBlockMinedSet(ctx, blockHash, generation)
 }
 
 func (c *ancestorCheckChain) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
@@ -134,7 +317,7 @@ func (c *ancestorCheckChain) GetBlockByID(ctx context.Context, id uint64) (*mode
 		return nil, c.lookupErr
 	}
 
-	if c.olderID != 0 && id == uint64(c.olderID) {
+	if (c.olderID != 0 && id == uint64(c.olderID)) || (c.recentID != 0 && id == uint64(c.recentID)) {
 		return c.ClientI.GetBlockByID(ctx, 0)
 	}
 
@@ -461,14 +644,40 @@ func distinctPositions(t *testing.T, f quickLaneCommitFixture) []uint64 {
 func storeWithRows(t *testing.T, f quickLaneCommitFixture) {
 	t.Helper()
 
+	require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), storeWithBitmaps(t, f)))
+}
+
+// storeWithBitmaps writes f's block's lane bitmaps files, unlocks its records, stores the block under
+// its reserved id and returns the rows its mined step would store.
+func storeWithBitmaps(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
+	t.Helper()
+
 	ctx := context.Background()
 	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+	// As commitBlock's unlock pass does, every record is unlocked before the block is stored.
+	hashes := make([]chainhash.Hash, 0, len(f.txs))
+	for _, tx := range f.txs {
+		hashes = append(hashes, *tx.TxIDChainHash())
+	}
+
+	require.NoError(t, f.bv.utxoStore.SetLocked(ctx, hashes, false))
 	storeUnderReservedID(t, f)
 
 	rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)
 	require.NoError(t, err)
-	require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rows.Rows))
+
+	return rows.Rows
+}
+
+// markRecord adds blockID to the block ids f's txs[4] carries.
+func markRecord(t *testing.T, f quickLaneCommitFixture, blockID uint32) {
+	t.Helper()
+
+	_, err := f.bv.utxoStore.SetMinedMulti(context.Background(), []*chainhash.Hash{f.txs[4].TxIDChainHash()}, utxo.MinedBlockInfo{
+		BlockID: blockID, BlockHeight: f.block.Height, OnLongestChain: true,
+	})
+	require.NoError(t, err)
 }
 
 // storeWithRowsButNoCoinbaseRow stores f's block under its reserved id with its rows but not its
@@ -477,14 +686,8 @@ func storeWithRowsButNoCoinbaseRow(t *testing.T, f quickLaneCommitFixture) uint3
 	t.Helper()
 
 	ctx := context.Background()
-	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
-	storeUnderReservedID(t, f)
 
-	rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)
-	require.NoError(t, err)
-
-	_, others := splitCoinbaseRows(rows.Rows)
+	_, others := splitCoinbaseRows(storeWithBitmaps(t, f))
 	require.NotEmpty(t, others)
 	require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), others))
 
@@ -611,6 +814,9 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 	// a4 spends the root, so every store holds a record for it.
 	gone := f.txs[4].TxIDChainHash()
 	deleted := recordGone && stored && !blockMined(t, f) && len(storedRows(t, f)) > 0
+	if recordGone && !deleted && k.at > 0 {
+		t.Skip("nothing was deleted at this kill point, so the run without a deleted record covers it")
+	}
 
 	if deleted {
 		require.NoError(t, utxoStore.Delete(ctx, gone))
@@ -670,8 +876,10 @@ func TestMinedStepRowsRule(t *testing.T) {
 		allUnder  bool
 		absentInc float64
 		failures  float64
-		// notHealed is whether the run's error must not lead the worker to the heal.
-		notHealed      bool
+		// failurePath is whether a failing run's error leads the worker to the failure path, the heal
+		// included; requeue is whether the worker requeues it. Both are asserted on every failing run.
+		failurePath    bool
+		requeue        bool
 		coinbaseStored bool
 	}{
 		{
@@ -707,15 +915,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			// write now fails, as one does on a record stored without, or since pruned.
 			name: "a block whose rows are stored at mined_set generation 0 is marked with no mined write",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
-				ctx := context.Background()
-				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
-				storeUnderReservedID(t, f)
-
-				rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)
-				require.NoError(t, err)
-				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rows.Rows))
-
+				storeWithRows(t, f)
 				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
 			},
 			mined: true,
@@ -728,48 +928,116 @@ func TestMinedStepRowsRule(t *testing.T) {
 				parentID := storeWithRowsButNoCoinbaseRow(t, f)
 				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: parentID, replace: true}
 			},
-			rows: true,
+			rows:        true,
+			failurePath: true,
 		},
 		{
 			name: "a failed mined-write batch hiding an unfinished heal marker does not mark stored rows",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
-				ctx := context.Background()
-				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
-				storeUnderReservedID(t, f)
+				storeWithRows(t, f)
 
-				rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)
+				markerID, err := f.bv.healMarkerID(context.Background(), f.block.Hash())
 				require.NoError(t, err)
-				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rows.Rows))
-
-				markerID, err := f.bv.healMarkerID(ctx, f.block.Hash())
-				require.NoError(t, err)
-				markedIDs, err := f.bv.utxoStore.SetMinedMulti(ctx, []*chainhash.Hash{f.txs[4].TxIDChainHash()}, utxo.MinedBlockInfo{
-					BlockID: markerID, BlockHeight: f.block.Height, OnLongestChain: true,
-				})
-				require.NoError(t, err)
-				require.Contains(t, markedIDs[*f.txs[4].TxIDChainHash()], markerID)
+				markRecord(t, f, markerID)
 				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+			},
+			rows:           true,
+			failurePath:    true,
+			coinbaseStored: true,
+		},
+		{
+			// A record without the block's id was never finished, or was untagged since.
+			name: "a failed mined-write batch holding a record that carries no block id does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				f.bv.utxoStore = &carriedIDsUtxoStore{Store: &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}, hash: *f.txs[4].TxIDChainHash()}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failurePath:    true,
+		},
+		{
+			// The seeder's records carry block id 0 and not the block's.
+			name: "a failed mined-write batch holding a record with only the seeder's block id does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				f.bv.utxoStore = &carriedIDsUtxoStore{Store: &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}, hash: *f.txs[4].TxIDChainHash(), ids: []uint32{0}}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failurePath:    true,
+		},
+		{
+			name: "a failed mined-write batch hiding a record in a recent block on our chain does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+
+				const recentID = 1 << 28
+				markRecord(t, f, recentID)
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, recentID: recentID}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failurePath:    true,
+		},
+		{
+			name: "a failed mined-write batch, the check of an older block its records name failing, does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+
+				const olderID = 1 << 29
+				markRecord(t, f, olderID)
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, olderID: olderID, err: errors.NewServiceError("the older-block check is down")}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failurePath:    true,
+		},
+		{
+			name: "a failed mined-write batch, reading the block's records failing, does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				f.bv.utxoStore = &decorateFailUtxoStore{Store: &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failurePath:    true,
+		},
+		{
+			// Rows at a later generation may hold records untagged since; the full run must finish it.
+			name: "a block whose rows are stored at mined_set generation 1 is not marked with no mined write",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failurePath:    true,
+		},
+		{
+			// The write may have committed before its failure came back, so the heal must not run.
+			name: "a block whose rows are stored at mined_set generation 0, its mined_set write failing, is not sent to the heal",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewServiceError("the reply was lost")}
 			},
 			rows:           true,
 			coinbaseStored: true,
 		},
 		{
-			// Block id 0 on a record is the seeder's, not a transaction mined in genesis.
-			name:  "a failed mined-write batch holding a seeded record marks stored rows",
-			mined: true,
+			name: "a block whose rows are stored at mined_set generation 0, its generation moving before mined_set, is requeued",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-
-				markedIDs, err := f.bv.utxoStore.SetMinedMulti(context.Background(), []*chainhash.Hash{f.txs[4].TxIDChainHash()}, utxo.MinedBlockInfo{
-					BlockID: 0, BlockHeight: 0, OnLongestChain: true,
-				})
-				require.NoError(t, err)
-				require.Contains(t, markedIDs[*f.txs[4].TxIDChainHash()], uint32(0))
 				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewStateError("the generation moved")}
 			},
 			rows:           true,
 			coinbaseStored: true,
+			requeue:        true,
 		},
 		{
 			// The mined write never judges a failed batch, so the shortcut must.
@@ -787,6 +1055,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, ancestor: true, olderID: olderID}
 			},
 			rows:           true,
+			failurePath:    true,
 			coinbaseStored: true,
 		},
 		{
@@ -796,7 +1065,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: 1 << 30}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, err: errors.NewServiceError("the older-block check is down")}
 			},
-			rows: true,
+			rows:        true,
+			failurePath: true,
 		},
 		{
 			// A record naming an id no stored block holds is a heal cut part way, as is an unmarked one.
@@ -806,18 +1076,19 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: 1 << 30, replace: true}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient}
 			},
-			rows: true,
+			rows:        true,
+			failurePath: true,
 		},
 		{
-			// The heal would write the unmarked record, which the stored rows do not hold.
-			name: "a block whose rows are stored at mined_set generation 0, a failed lookup of a block id its records name, is not marked or healed",
+			// A read of the shortcut's own that fails leaves the block to the failure path, as before.
+			name: "a block whose rows are stored at mined_set generation 0, a failed lookup of a block id its records name, is left to the failure path",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRowsButNoCoinbaseRow(t, f)
 				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: 1 << 30, replace: true}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, lookupErr: errors.NewServiceError("the block lookup is down")}
 			},
-			rows:      true,
-			notHealed: true,
+			rows:        true,
+			failurePath: true,
 		},
 		{
 			// A row insert that the stored rows refuse at generation 0 keeps those rows.
@@ -833,6 +1104,22 @@ func TestMinedStepRowsRule(t *testing.T) {
 			mined:    true,
 			rows:     true,
 			failures: 1,
+		},
+		{
+			// A failed mined_set write may have committed, so the row step returns it without the heal.
+			name: "a block stored with other rows than its lane bitmaps files hold, at mined_set generation 0, its mined_set write failing, is not sent to the heal",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				storeUnderReservedID(t, f)
+
+				stored := append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))
+				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), stored))
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewServiceError("the reply was lost")}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failures:       1,
 		},
 		{
 			name:    "a block whose lane bitmaps files hold one position fewer than its transactions",
@@ -898,12 +1185,14 @@ func TestMinedStepRowsRule(t *testing.T) {
 			}
 
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
-
 			require.Equal(t, c.mined, err == nil, "%v", err)
 
-			if c.notHealed {
-				require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "%v", err)
+			if err != nil {
+				require.Equal(t, c.failurePath, hasErrorMarker(err, minedStatusNotWrittenKey), "%v", err)
 			}
+
+			var requeue *setMinedRequeueError
+			require.Equal(t, c.requeue, errors.As(err, &requeue), "%v", err)
 			require.Equal(t, c.mined, blockMined(t, f))
 
 			coinbase, others := splitCoinbaseRows(storedRows(t, f))

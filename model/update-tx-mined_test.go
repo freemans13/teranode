@@ -1036,49 +1036,54 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			},
 		}
 
-		// Hash present, but slice does not contain current blockID 15.
+		// Hash present, but its slice does not contain current blockID 15.
 		blockIDsMap := map[chainhash.Hash][]uint32{
-			*testTx.TxIDChainHash(): {7},
+			*testTx.TxIDChainHash(): {},
 		}
 
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(blockIDsMap, nil).Once()
 
-		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, false)
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "coverage gap(s) from SetMinedMulti")
-		assert.NotContains(t, err.Error(), "batches", "pure coverage-gap error must not mention batches")
-		mockStore.AssertExpectations(t)
-	})
-
-	t.Run("I/O-only failure reports a batch-specific error", func(t *testing.T) {
-		// Pure I/O scenario: SetMinedMulti returns an error. The model layer logs
-		// and counts it, then surfaces a batches-failed error.
-		mockStore := &utxo.MockUtxostore{}
-
-		testTx := newTx(302)
-		block := &Block{}
-		block.Height = 100
-		block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
-		block.SubtreeSlices = []*subtree.Subtree{
-			{
-				Nodes: []subtree.Node{{Hash: *testTx.TxIDChainHash()}},
-			},
-		}
-
-		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
-			Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
-
 		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to set mined status for")
-		assert.Contains(t, err.Error(), "1 batches")
-		assert.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
-		assert.True(t, minedWriteIncomplete(err), "a write that only left records unmarked is marked as such")
+		require.Contains(t, err.Error(), "coverage gap(s) from SetMinedMulti")
+		require.NotContains(t, err.Error(), "batches", "pure coverage-gap error must not mention batches")
+		require.True(t, minedWriteIncomplete(err), "a write that only left a record unmarked is marked as such")
 		mockStore.AssertExpectations(t)
 	})
+
+	// Pure I/O: SetMinedMulti returns an error, which the model layer surfaces as a batches-failed
+	// error. Only a run that marks the block judges what the write left, so only it is marked.
+	for _, c := range []struct {
+		name       string
+		unsetMined bool
+	}{
+		{name: "I/O-only failure reports a batch-specific error"},
+		{name: "an I/O failure of a run that unmarks the block is not marked as only unmarked records", unsetMined: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mockStore := &utxo.MockUtxostore{}
+
+			testTx := newTx(302)
+			block := &Block{}
+			block.Height = 100
+			block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
+			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *testTx.TxIDChainHash()}}}}
+
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
+
+			err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, c.unsetMined)
+
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "failed to set mined status for")
+			require.Contains(t, err.Error(), "1 batches")
+			require.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
+			require.Equal(t, !c.unsetMined, minedWriteIncomplete(err), "only a write that marks the block judges what it left")
+			mockStore.AssertExpectations(t)
+		})
+	}
 
 	t.Run("mixed I/O and coverage failures report a combined error", func(t *testing.T) {
 		// Two SetMinedMulti calls: one returns success with a coverage gap, the
@@ -1118,17 +1123,18 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		// First batch ([tx1, tx2]): success but tx1's slice omits blockID 15 -> 1 coverage gap.
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(map[chainhash.Hash][]uint32{
-				*tx1.TxIDChainHash(): {7},  // coverage gap: 15 missing
+				*tx1.TxIDChainHash(): {},   // coverage gap: 15 missing
 				*tx2.TxIDChainHash(): {15}, // covered
 			}, nil).Once()
 		// Second batch ([tx3]): I/O failure -> 1 batch error.
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
 
-		err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, false)
+		err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
+		require.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
+		require.True(t, minedWriteIncomplete(err), "a write that only left records unmarked is marked as such")
 		mockStore.AssertExpectations(t)
 	})
 
@@ -1138,12 +1144,16 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		name     string
 		ids      []uint32
 		chainIDs map[uint32]bool
+		client   *mockBlockchainClientForSlowPath
+		marked   bool
 	}{
 		{name: "a transaction already on our chain beside a failed batch", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{9: true}},
 		{name: "an older block id with no blockchain client to check it", ids: []uint32{15, 3}, chainIDs: map[uint32]bool{9: true}},
 		{name: "an empty list of the chain's block ids, which skips the check", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{}},
+		// The control: the same older id, checked and found off our chain, leaves only the unmarked records.
+		{name: "an older block id the blockchain finds off our chain", ids: []uint32{15, 3}, chainIDs: map[uint32]bool{9: true}, client: &mockBlockchainClientForSlowPath{checkBlockResult: false}, marked: true},
 	} {
-		t.Run(c.name+" is not marked as only unmarked records", func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s, marked as only unmarked records %t", c.name, c.marked), func(t *testing.T) {
 			freshSettings := test.CreateBaseTestSettings(t)
 			freshSettings.UtxoStore = settings.UtxoStoreSettings{
 				SpendBatcherSize:  1,
@@ -1176,10 +1186,15 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 				Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
 
-			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, c.chainIDs, true, nil, false)
+			var client blockchainClientI
+			if c.client != nil {
+				client = c.client
+			}
+
+			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, c.chainIDs, true, client, false)
 
 			require.ErrorContains(t, err, "failed to set mined status for 1 batches")
-			require.False(t, minedWriteIncomplete(err))
+			require.Equal(t, c.marked, minedWriteIncomplete(err))
 			mockStore.AssertExpectations(t)
 		})
 	}
@@ -1706,8 +1721,8 @@ func TestUpdateTxMinedStatus_SlowPathDetection(t *testing.T) {
 
 		// Should return error from blockchain client
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to check old block IDs")
-		assert.False(t, minedWriteIncomplete(err), "the older-block check never ran to a verdict")
+		require.Contains(t, err.Error(), "failed to check old block IDs")
+		require.False(t, minedWriteIncomplete(err), "the older-block check never ran to a verdict")
 
 		mockStore.AssertExpectations(t)
 	})
