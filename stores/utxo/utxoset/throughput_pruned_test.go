@@ -360,8 +360,13 @@ func tpNewStore(t *testing.T, dsn string) (*Store, func()) {
 	tSettings.UtxoStore.DBTimeout = 60 * time.Second
 	tSettings.UtxoStore.SpendBatcherDurationMillis = 5
 	tSettings.UtxoStore.StoreBatcherDurationMillis = 5
-	tSettings.UtxoStore.SpendBatcherSize = 500
-	tSettings.UtxoStore.StoreBatcherSize = 500
+	tSettings.UtxoStore.SpendBatcherSize = tpEnvInt("THROUGHPUT_BATCH_SIZE", 500)
+	tSettings.UtxoStore.StoreBatcherSize = tpEnvInt("THROUGHPUT_BATCH_SIZE", 500)
+
+	// THROUGHPUT_MAX_CONCURRENT bounds the batches in flight at once (utxostore_batcherMaxConcurrent).
+	if n := tpEnvInt("THROUGHPUT_MAX_CONCURRENT", 0); n > 0 {
+		tSettings.UtxoStore.BatcherMaxConcurrent = n
+	}
 	tSettings.GlobalBlockHeightRetention = tpRetention
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
 
