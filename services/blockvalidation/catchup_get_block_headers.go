@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
@@ -155,8 +156,8 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	// ends the run as a local fault rather than reading the end of the list as a fork
 	// (handleExhaustedAncestorWalk), so the peer is not charged, but the catchup cannot get past
 	// that point until the lag shrinks. That needs a lag of 100k blocks by default, so the cap is
-	// kept for now, but it is a trade and not the free conservatism it looks like. On the netted
-	// route, and below the checkpoint wherever catch-up quick validates, the caveat does not
+	// kept for now, but it is a trade and not the free conservatism it looks like. Where the
+	// window ends at a checkpoint (model.CatchupWindowEndsAtCheckpoint), the caveat does not
 	// apply: the window there counts from the locator height to the next checkpoint
 	// (model.CatchupWindow), so lag lengthens the window instead of
 	// truncating it. Note it also sets
@@ -207,15 +208,17 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	// iteration variables
 	iteration := 0
-	// When catch-up quick validates the next block, below the hardcoded checkpoint, the window ends
-	// at the next hardcoded checkpoint above the tip, counted from the height the locator starts at
-	// (model.CatchupWindow), so no block of the window is above its verified checkpoint and fully
-	// validated; elsewhere this is the setting.
+	// When catch-up quick validates the next block, below the hardcoded checkpoint, the window is
+	// sized to reach the next hardcoded checkpoint above the tip, counted from the height the locator
+	// starts at (model.CatchupWindow); elsewhere this is the setting. A peer chain short of that
+	// checkpoint, or a fork, can still leave the window without a verified checkpoint.
 	maxAccumulatedHeaders := model.CatchupWindow(u.settings, u.utxoStore, bestBlockMeta.Height, locatorHeight)
 	windowEndsAtCheckpoint := model.CatchupWindowEndsAtCheckpoint(u.settings, u.utxoStore, bestBlockMeta.Height+1)
 	totalHeadersFetched := 0
 	reachedTarget := false
 	stoppedOnCap := false
+	stoppedOnCheckpoint := false
+	startsAtLocator := false
 	stopReason := ""
 
 	// Iterate until we reach the target or chain tip
@@ -404,12 +407,18 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 		u.logger.Infof("[catchup][%s] iteration %d: received %d headers from peer", chainTipHash.String(), iteration, len(blockHeaders))
 
-		// A window that ends at a checkpoint is counted from our locator height. A peer that starts
-		// its headers below that height, as on a fork, would stop short of the checkpoint on every
-		// retry, so there, or when the start cannot be looked up, the window is at least the setting.
-		if iteration == 1 && windowEndsAtCheckpoint && !u.servedFromLocator(ctx, chainTipHash, blockHeaders[0], locatorHeight) {
-			windowEndsAtCheckpoint = false
-			maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
+		// A window that ends at a checkpoint is counted from our locator height, so it reaches the
+		// checkpoint only when the peer starts at our locator's first entry. A peer that starts
+		// anywhere else (on a fork, or below or above that entry on our own chain) could stop short
+		// of it on every retry, so it gets at least the setting's window. The netted route keeps
+		// the checkpoint window, as before: it refuses a window without a verified checkpoint.
+		if iteration == 1 && windowEndsAtCheckpoint {
+			startsAtLocator = blockHeaders[0].Hash().IsEqual(locatorHashes[0])
+
+			if !startsAtLocator && !model.NettedRouteAt(u.settings, u.utxoStore, bestBlockMeta.Height+1) {
+				windowEndsAtCheckpoint = false
+				maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
+			}
 		}
 
 		// Validate headers batch (checkpoint validation) and proof of work
@@ -484,6 +493,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 				stoppedOnCap = true
 				stopReason = fmt.Sprintf("Memory limit reached (%d headers)", maxAccumulatedHeaders)
 				if windowEndsAtCheckpoint {
+					stoppedOnCheckpoint = true
 					stopReason = fmt.Sprintf("Reached the next checkpoint (%d headers)", maxAccumulatedHeaders)
 				}
 				break
@@ -534,6 +544,23 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		u.logger.Warnf("[catchup][%s] stopped after %d iterations without reaching target", chainTipHash.String(), iteration)
 	}
 
+	// A window that stopped on its checkpoint and starts at our locator's first entry has its last
+	// header at that checkpoint's height, so it must be the checkpoint. A peer that serves another
+	// block there is refused, at any fork depth.
+	endsOnCheckpoint := stoppedOnCheckpoint && startsAtLocator
+	if endsOnCheckpoint {
+		if err := checkWindowEndsOnCheckpoint(u.settings.ChainCfgParams.Checkpoints, locatorHeight, allCatchupHeaders); err != nil {
+			if circuitBreaker != nil {
+				circuitBreaker.RecordFailure()
+			}
+
+			return catchup.CreateCatchupResult(
+				allCatchupHeaders, blockUpTo.Hash(), startHash, startHeight, startTime, baseURL,
+				iteration, failedIterations, false, "Checkpoint violation",
+			), nil, err
+		}
+	}
+
 	// Credit the peer for serving headers. This is a generic interaction success
 	// (reputation), deliberately NOT a catchup success: the whole catchup records
 	// exactly one attempt (doCatchup) and one outcome, so counting this stage as a
@@ -560,6 +587,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	result := catchup.CreateCatchupResultWithLocator(allCatchupHeaders, blockUpTo.Hash(), startHash, startHeight, startTime, baseURL, iteration, failedIterations, reachedTarget, stopReason, locatorHashes)
 	result.StoppedOnCap = stoppedOnCap
+	result.EndsOnCheckpoint = endsOnCheckpoint
 
 	return result, bestBlockHeader, nil
 }
@@ -656,19 +684,21 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 	}
 }
 
-// servedFromLocator reports whether first, the first header the peer served, is a block we hold at
-// locatorHeight or above. It is true on the netted route, which refuses a fork below the checkpoint.
-// A failed lookup is logged and reported as false.
-func (u *Server) servedFromLocator(ctx context.Context, chainTipHash *chainhash.Hash, first *model.BlockHeader, locatorHeight uint32) bool {
-	if model.NettedRouteAt(u.settings, u.utxoStore, locatorHeight+1) {
-		return true
+// checkWindowEndsOnCheckpoint returns an invalid-response error unless the last of headers, a
+// window whose first header is at startHeight, is the hardcoded checkpoint at its height.
+func checkWindowEndsOnCheckpoint(checkpoints []chaincfg.Checkpoint, startHeight uint32, headers []*model.BlockHeader) error {
+	last := headers[len(headers)-1]
+	lastHeight := startHeight + uint32(len(headers)) - 1
+
+	for _, checkpoint := range checkpoints {
+		if checkpoint.Height > 0 && uint32(checkpoint.Height) == lastHeight {
+			if last.Hash().IsEqual(checkpoint.Hash) {
+				return nil
+			}
+
+			return errors.NewNetworkInvalidResponseError("CHECKPOINT VERIFICATION FAILED: the header window ends at checkpoint height %d with hash %s, not the checkpoint's %s", lastHeight, last.Hash().String(), checkpoint.Hash.String())
+		}
 	}
 
-	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, first.Hash())
-	if err != nil || meta == nil {
-		u.logger.Warnf("[catchup][%s] could not look up the first header %s the peer served, so the window is at least blockvalidation_max_accumulated_headers: %v", chainTipHash.String(), first.Hash().String(), err)
-		return false
-	}
-
-	return meta.Height >= locatorHeight
+	return errors.NewProcessingError("the header window ends at height %d, where there is no hardcoded checkpoint", lastHeight)
 }
