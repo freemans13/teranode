@@ -539,6 +539,17 @@ type externalIndexKey struct {
 // checkIndexedOutputs.
 type indexedOutputs map[uint32]*bt.Output
 
+// anyOnPage reports whether the file gave an output at any index asked for on page, a record of batchSize slots.
+func (o indexedOutputs) anyOnPage(page, batchSize uint32) bool {
+	for vout, output := range o {
+		if output != nil && vout/batchSize == page {
+			return true
+		}
+	}
+
+	return false
+}
+
 // openedExternal is an external file a lookup opened and did not read by position, handed to
 // the whole read so the file is not opened twice. reader is at the start of the body.
 type openedExternal struct {
@@ -888,10 +899,6 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 		if err == nil {
 			slotOf := func(vout uint32) (slot interface{}, missing bool, err error) {
 				read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]
-				if read.missing {
-					s.logger.Warnf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), vout/batchSize)
-				}
-
 				if read.err != nil || read.missing {
 					return nil, read.missing, read.err
 				}
@@ -913,10 +920,14 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 				source = verified
 			}
 
-			// A missing page is logged where it is found; any other stop is the record and the file
-			// disagreeing on whether this output exists.
+			// A stop at a missing page is logged below; any other stop is the record and the file
+			// disagreeing on this output.
 			if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; whole && read != nil && !read.missing {
-				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree on whether it exists, so the parent is read whole", parent.txid.String(), unsettled)
+				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+			}
+
+			if whole {
+				s.logMissingPages(parent, pages, batchSize)
 			}
 		}
 
@@ -931,19 +942,45 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 	}
 }
 
+// logMissingPages logs each page record a parent's lookup asked for and found missing, once the
+// check is done, so the level does not depend on which index the check reached first. A page where
+// the file gave an output asked for may have lost data, and is a warning. A page asked for only at
+// indexes the file has no output at is usually a bad outpoint from the network, and is logged at
+// debug.
+func (s *Store) logMissingPages(parent *indexedParent, pages map[utxoPage]*utxoPageRead, batchSize uint32) {
+	missing := make(map[uint32]struct{})
+
+	for vout := range parent.outputs {
+		if read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]; read != nil && read.missing {
+			missing[vout/batchSize] = struct{}{}
+		}
+	}
+
+	for page := range missing {
+		logf := s.logger.Debugf
+		if parent.outputs.anyOnPage(page, batchSize) {
+			logf = s.logger.Warnf
+		}
+
+		logf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), page)
+	}
+}
+
 // checkIndexedOutputs checks the outputs a 2.0 file gave against the record's utxo slots, which
 // slotOf returns for an index: the slot (nil for none), missing when the page record or its utxos
 // bin is absent, or an error. The record decides which outputs exist and the file supplies only
 // their bytes:
 //
-//   - an output the era rule keeps (as readExternalOutputs applies it) must have a slot holding
-//     the utxo hash of exactly that output, or the file is corrupt: a storage error;
+//   - an output the era rule keeps (as readExternalOutputs applies it) is verified when its slot
+//     holds the utxo hash of exactly that output;
 //   - an index with no output, or whose output the era rule drops, answers no output when its
 //     slot is empty too.
 //
 // Any other combination, or a missing page, is one the check cannot settle: whole is true, unsettled
 // is the output index it stopped at, and the caller reads the parent whole, which gives the answer
-// a 1.0 file gives.
+// a 1.0 file gives. A slot whose hash differs is one of these, since a reassigned output's slot
+// holds its new owner's hash. So a changed output in an outputs file gets the answer a 1.0
+// outputs file with the same change gives.
 func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf func(vout uint32) (interface{}, bool, error),
 	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, unsettled uint32, err error) {
 	verified = make(indexedOutputs, len(outputs))
@@ -988,7 +1025,7 @@ func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf fun
 		}
 
 		if !bytes.Equal(hash[:], stored[:chainhash.HashSize]) {
-			return nil, false, 0, errors.NewStorageError("[checkIndexedOutputs][%s] output %d read from the external file does not match the utxo hash in its record: corrupt file", txid.String(), vout)
+			return nil, true, vout, nil
 		}
 
 		verified[vout] = output

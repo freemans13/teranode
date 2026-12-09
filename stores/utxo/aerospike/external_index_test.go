@@ -66,6 +66,7 @@ type warningRecorder struct {
 	ulogger.Logger
 	mu       sync.Mutex
 	warnings []string
+	debugs   []string
 }
 
 func (w *warningRecorder) Warnf(format string, args ...interface{}) {
@@ -81,6 +82,21 @@ func (w *warningRecorder) saw(part string) bool {
 	defer w.mu.Unlock()
 
 	return slices.ContainsFunc(w.warnings, func(warning string) bool { return strings.Contains(warning, part) })
+}
+
+func (w *warningRecorder) Debugf(format string, args ...interface{}) {
+	w.mu.Lock()
+	w.debugs = append(w.debugs, fmt.Sprintf(format, args...))
+	w.mu.Unlock()
+
+	w.Logger.Debugf(format, args...)
+}
+
+func (w *warningRecorder) sawDebug(part string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return slices.ContainsFunc(w.debugs, func(line string) bool { return strings.Contains(line, part) })
 }
 
 // fileMagic returns the first eight bytes of a file in dir whose name ends in suffix.
@@ -462,6 +478,26 @@ func TestOutputIndexFor_RefusesBodiesItCannotIndex(t *testing.T) {
 	}
 }
 
+// A missing page is warned about when the file gave an output on it, whatever order a batch asked in.
+func TestIndexedOutputs_AnyOnPage(t *testing.T) {
+	output := &bt.Output{Satoshis: 1, LockingScript: &bscript.Script{}}
+
+	for _, tc := range []struct {
+		name    string
+		outputs indexedOutputs
+		want    bool
+	}{
+		{name: "an output on the page", outputs: indexedOutputs{25: output}, want: true},
+		{name: "no output at an index on the page", outputs: indexedOutputs{25: nil}},
+		{name: "an output and an index with none, on one page", outputs: indexedOutputs{25: nil, 24: output}, want: true},
+		{name: "an output on another page", outputs: indexedOutputs{25: nil, 5: output}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.outputs.anyOnPage(2, 10))
+		})
+	}
+}
+
 // The record decides which outputs exist and the file supplies their bytes.
 func TestCheckIndexedOutputs(t *testing.T) {
 	tx := mixedParent(t)
@@ -500,8 +536,8 @@ func TestCheckIndexedOutputs(t *testing.T) {
 			slots: map[uint32]slot{99: {}}, wantOutputs: map[uint32]bool{99: false}},
 		{name: "dropped by the era, no slot", height: preGenesis, outputs: indexedOutputs{3: tx.Outputs[3]},
 			slots: map[uint32]slot{3: {}}, wantOutputs: map[uint32]bool{3: false}},
-		{name: "wrong bytes for the hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
-			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantErr: true},
+		{name: "slot hash differs from the output", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true},
 		{name: "malformed slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantErr: true},
 		{name: "page read failed", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
@@ -634,6 +670,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.Equal(t, whole, reads("whole"), "no parent was read whole")
 	})
 
+	// The whole read re-hashes the file against the txid, and this file is no longer that transaction.
 	t.Run("wrong bytes are a storage error", func(t *testing.T) {
 		parent, parentHash := createParent(t)
 
@@ -648,20 +685,47 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		requireAnswers(t, parent, lookup(t, parentHash, 6), []uint32{6})
 	})
 
-	t.Run("a missing page record is read whole", func(t *testing.T) {
+	// A reassigned output's slot holds its new hash, which the file cannot match. The parent is read
+	// whole, and a sibling looked up in the same batch is still answered.
+	t.Run("a reassigned output is read whole beside its sibling", func(t *testing.T) {
 		parent, parentHash := createParent(t)
 
-		key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))
+		hash, err := util.UTXOHashFromOutput(&parentHash, parent.Outputs[5], 5)
 		require.NoError(t, err)
 
-		_, err = client.Delete(nil, key)
-		require.NoError(t, err)
+		reassigned := &utxo.Spend{TxID: &parentHash, Vout: 5, UTXOHash: hash}
+		newHash := chainhash.HashH([]byte("new owner"))
+
+		require.NoError(t, store.FreezeUTXOs(ctx, []*utxo.Spend{reassigned}, tSettings))
+		require.NoError(t, store.ReAssignUTXO(ctx, reassigned, &utxo.Spend{TxID: &parentHash, Vout: 5, UTXOHash: &newHash}, tSettings))
 
 		reread := reads("indexed_reread_whole")
 
-		requireAnswers(t, parent, lookup(t, parentHash, last), []uint32{last})
+		requireAnswers(t, parent, lookup(t, parentHash, 5, 6), []uint32{5, 6})
 		require.Greater(t, reads("indexed_reread_whole"), reread)
-		require.True(t, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)), "the missing page is named")
+	})
+
+	// An index past the file's last output is not warned about: it is usually a bad outpoint, not lost data.
+	t.Run("a missing page record is read whole", func(t *testing.T) {
+		for _, vouts := range [][]uint32{{last}, {last + 1}, {last + 1, last}, {3 * batchSize, last}} {
+			parent, parentHash := createParent(t)
+
+			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))
+			require.NoError(t, err)
+
+			_, err = client.Delete(nil, key)
+			require.NoError(t, err)
+
+			reread := reads("indexed_reread_whole")
+
+			requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
+			require.Greater(t, reads("indexed_reread_whole"), reread)
+			missingPage := fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)
+			require.Equal(t, slices.Contains(vouts, last), warnings.saw(missingPage),
+				"outputs %v: the missing page is warned about only where the file has an output on it", vouts)
+			require.Equal(t, !slices.Contains(vouts, last), warnings.sawDebug(missingPage),
+				"outputs %v: a missing page with no output asked on it is logged at debug", vouts)
+		}
 	})
 
 	t.Run("an output its record has no slot for is logged", func(t *testing.T) {
