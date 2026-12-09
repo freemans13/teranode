@@ -152,6 +152,14 @@ func tpCleanDB(t *testing.T, dsn string) {
 
 	require.NoError(t, pool.Ping(ctx))
 
+	// The drops below would wipe a live store, so refuse any database not named as a test or bench one.
+	var dbName string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName))
+
+	if !strings.Contains(dbName, "test") && !strings.Contains(dbName, "bench") {
+		t.Fatalf("tpCleanDB: refusing to drop the store's tables in database %q, whose name has neither test nor bench in it", dbName)
+	}
+
 	_, _ = pool.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
 	                       WHERE datname = current_database() AND pid != pg_backend_pid()`)
 
@@ -856,7 +864,7 @@ func tpSampleWaits(ctx context.Context, pool *pgxpool.Pool) func() string {
 				rows, err := pool.Query(sctx, `SELECT COALESCE(wait_event_type || ':' || wait_event, 'CPU'), count(*)
 				                                FROM pg_stat_activity
 				                               WHERE state = 'active' AND backend_type = 'client backend'
-				                                 AND pid <> pg_backend_pid()
+				                                 AND datname = current_database() AND pid <> pg_backend_pid()
 				                               GROUP BY 1`)
 				if err != nil {
 					continue
