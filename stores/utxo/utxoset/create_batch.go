@@ -998,8 +998,10 @@ func (s *Store) runIdentPlanCopy(ctx context.Context, q querier, cp copier, p *c
 
 // runIdentPlan claims the identity half of a plan on the identity table.
 func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan) error {
-	if cp, ok := q.(copier); ok && !s.createNoCopy {
-		return s.runIdentPlanCopy(ctx, q, cp, p)
+	// Only inside a database transaction: on a pool the claim and the two COPYs would commit
+	// separately, and a failure between them would leave an identity row with no body.
+	if dbTx, ok := q.(pgx.Tx); ok && !s.createNoCopy {
+		return s.runIdentPlanCopy(ctx, dbTx, dbTx, p)
 	}
 
 	stmt, argCount := createIdentPlanSQL, 26
