@@ -697,9 +697,15 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 
 	samples := make([]float64, 0, cfg.reps)
 
+	walBefore := tpReadWAL(ctx, statPool)
+	waits := tpSampleWaits(driverCtx, statPool)
+
+	var measuredOps int64
+
 	for r := 0; r < cfg.reps; r++ {
 		start := time.Now()
 		ops := runPhase(cfg.measure)
+		measuredOps += ops
 		elapsed := time.Since(start)
 
 		if elapsed <= 0 {
@@ -715,6 +721,17 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 				time.Now().Format("15:04:05"), numWorkers, r+1, cfg.reps, tps, u, ident, body,
 				curH.Load(), totalMined.Load(), len(mineCh), cap(mineCh), gatedPauses.Load())
 		}
+	}
+
+	walAfter := tpReadWAL(ctx, statPool)
+	waitSummary := waits()
+
+	if measuredOps > 0 {
+		n := float64(measuredOps)
+		t.Logf("[wal] workers=%d copy=%t tx=%d records/tx=%.2f fpi/tx=%.3f bytes/tx=%.0f lsn=%s..%s %s",
+			numWorkers, !s.createNoCopy, measuredOps,
+			float64(walAfter.records-walBefore.records)/n, float64(walAfter.fpi-walBefore.fpi)/n,
+			float64(walAfter.bytes-walBefore.bytes)/n, walBefore.lsn, walAfter.lsn, waitSummary)
 	}
 
 	cancel()
@@ -750,6 +767,8 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 
 	for _, w := range cfg.workers {
 		s, stop := tpNewStore(t, dsn)
+		// THROUGHPUT_CREATE_COPY=0 measures the single-statement identity create, for comparison.
+		s.createNoCopy = os.Getenv("THROUGHPUT_CREATE_COPY") == "0"
 		samples := tpRunValidator(t, s, w, cfg, statPool)
 		stop()
 
@@ -763,5 +782,104 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 
 	for _, line := range results {
 		t.Log(line)
+	}
+}
+
+// tpWAL is a reading of pg_stat_wal and the WAL insert position.
+type tpWAL struct {
+	records, fpi int64
+	bytes        float64
+	lsn          string
+}
+
+func tpReadWAL(ctx context.Context, pool *pgxpool.Pool) tpWAL {
+	var w tpWAL
+
+	_ = pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::float8, pg_current_wal_insert_lsn()::text
+	                        FROM pg_stat_wal`).Scan(&w.records, &w.fpi, &w.bytes, &w.lsn)
+
+	return w
+}
+
+// tpSampleWaits samples pg_stat_activity every 100 ms until the returned function is called, and
+// that function summarises the samples: mean and peak backends waiting on LWLock:WALInsert, mean
+// active backends, and the five commonest wait events.
+func tpSampleWaits(ctx context.Context, pool *pgxpool.Pool) func() string {
+	sctx, stop := context.WithCancel(ctx)
+	done := make(chan string, 1)
+
+	go func() {
+		var (
+			samples, walInsertSum, walInsertMax, activeSum int64
+			byEvent                                        = map[string]int64{}
+		)
+
+		tk := time.NewTicker(100 * time.Millisecond)
+		defer tk.Stop()
+
+		for {
+			select {
+			case <-sctx.Done():
+				type kv struct {
+					k string
+					v int64
+				}
+
+				top := make([]kv, 0, len(byEvent))
+				for k, v := range byEvent {
+					top = append(top, kv{k, v})
+				}
+
+				sort.Slice(top, func(i, j int) bool { return top[i].v > top[j].v })
+
+				parts := make([]string, 0, 5)
+				for i := 0; i < len(top) && i < 5; i++ {
+					parts = append(parts, fmt.Sprintf("%s=%.1f", top[i].k, float64(top[i].v)/float64(max(samples, 1))))
+				}
+
+				done <- fmt.Sprintf("samples=%d walinsert_mean=%.2f walinsert_max=%d active_mean=%.1f top_waits=[%s]",
+					samples, float64(walInsertSum)/float64(max(samples, 1)), walInsertMax,
+					float64(activeSum)/float64(max(samples, 1)), strings.Join(parts, " "))
+
+				return
+			case <-tk.C:
+				rows, err := pool.Query(sctx, `SELECT COALESCE(wait_event_type || ':' || wait_event, 'CPU'), count(*)
+				                                FROM pg_stat_activity
+				                               WHERE state = 'active' AND backend_type = 'client backend'
+				                                 AND pid <> pg_backend_pid()
+				                               GROUP BY 1`)
+				if err != nil {
+					continue
+				}
+
+				samples++
+
+				for rows.Next() {
+					var (
+						ev string
+						n  int64
+					)
+
+					if rows.Scan(&ev, &n) != nil {
+						continue
+					}
+
+					byEvent[ev] += n
+					activeSum += n
+
+					if ev == "LWLock:WALInsert" {
+						walInsertSum += n
+						walInsertMax = max(walInsertMax, n)
+					}
+				}
+
+				rows.Close()
+			}
+		}
+	}()
+
+	return func() string {
+		stop()
+		return <-done
 	}
 }

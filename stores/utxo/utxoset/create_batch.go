@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -851,8 +852,156 @@ func (s *Store) runSeedPlan(ctx context.Context, q querier, p *createPlan) error
 	return p.settle(rows)
 }
 
+// copier is the part of pgx.Tx the COPY create path needs.
+type copier interface {
+	CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error)
+}
+
+// identClaimOnly cuts the body and UTXO inserts out of an identity create statement, leaving the
+// claim and the containment insert, and renumbers the scalar and lane parameters that followed the
+// UTXO arrays ($25 to $28 become $17 to $20) so no parameter is left unreferenced.
+//
+// It is how the COPY path gets all five forms of the claim (createIdentPlanSQL and the four lane
+// forms) from the statements that already exist, so a later edit to the claim reaches both paths.
+// The body and UTXO rows then go in by COPY, for the claimed transactions only.
+func identClaimOnly(stmt string) string {
+	const cutFrom, cutTo = ",\nbody AS (", "\nSELECT t.k\n"
+
+	from, to := strings.Index(stmt, cutFrom), strings.LastIndex(stmt, cutTo)
+	if strings.Count(stmt, cutFrom) != 1 || from < 0 || to < from {
+		panic("utxoset: cannot cut the body and UTXO inserts out of the identity create statement")
+	}
+
+	out := stmt[:from] + stmt[to:]
+
+	for n := 17; n <= 24; n++ {
+		if strings.Contains(out, "$"+strconv.Itoa(n)+"::") {
+			panic("utxoset: the identity claim still reads UTXO parameter $" + strconv.Itoa(n))
+		}
+	}
+
+	return strings.NewReplacer("$25::", "$17::", "$26::", "$18::", "$27::", "$19::", "$28::", "$20::").Replace(out)
+}
+
+// The claim-only forms of createIdentPlanSQL and createIdentPlanLaneForms, for runIdentPlanCopy.
+var (
+	createIdentClaimSQL       = identClaimOnly(createIdentPlanSQL)
+	createIdentClaimLaneForms = [4]string{
+		identClaimOnly(createIdentPlanLaneForms[0]),
+		identClaimOnly(createIdentPlanLaneForms[1]),
+		identClaimOnly(createIdentPlanLaneForms[2]),
+		identClaimOnly(createIdentPlanLaneForms[3]),
+	}
+)
+
+var (
+	txBodyCopyColumns   = []string{"created_height", "txid", "raw_tx"}
+	utxoCopyColumns     = []string{"satoshis", "created_height", "spendable_from", "mined_height", "block_id", "leaf", "flags", "ukey", "txid", "script"}
+	utxoCopyLaneColumns = append(append([]string(nil), utxoCopyColumns...), "lane_position")
+)
+
+// runIdentPlanCopy is runIdentPlan with the body and UTXO heap inserts moved to COPY.
+//
+// INSERT ... SELECT writes one heap WAL record per row; COPY goes through the heap multi-insert
+// path and writes one record per page of rows. The claim stays a statement, because its ON
+// CONFLICT and its guards are what decide which transactions are new. The body and UTXO rows of
+// exactly the claimed transactions follow by COPY in the same database transaction, so a failure
+// anywhere rolls all three back together, as the single statement did.
+func (s *Store) runIdentPlanCopy(ctx context.Context, q querier, cp copier, p *createPlan) error {
+	stmt, argCount := createIdentClaimSQL, 18
+	if s.laneColumn {
+		stmt, argCount = createIdentClaimLaneForms[s.createLaneForm()], 20
+	}
+
+	// raw_tx ($11) is still a column of t but nothing reads it now; NULL keeps the bytes off the wire.
+	args := append(make([]any, 0, argCount),
+		p.idx, p.leaves, p.txids, p.heights, p.offChain, p.sizes,
+		p.inpoints, p.locktimes, p.createdAt, p.txFlags, [][]byte(nil), p.lo, p.hi,
+		p.minedHeight, p.blockID, p.subtreeIdx,
+		s.claimFloor(), p.fees)
+	if s.laneColumn {
+		args = append(args, p.lanes)
+	}
+
+	if s.laneParentColumn {
+		args = append(args, p.parentLanes)
+	}
+
+	rows, err := q.Query(ctx, stmt, args...)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Create] store", err)
+	}
+
+	claimed, err := p.settleClaims(rows)
+	if err != nil || len(claimed) == 0 {
+		return err
+	}
+
+	bodies := make([][]any, 0, len(claimed))
+	claimedTxids := make(map[string]any, len(claimed))
+
+	for k := range p.idx {
+		if _, ok := claimed[p.idx[k]]; !ok {
+			continue
+		}
+
+		bodies = append(bodies, []any{p.heights[k], p.txids[k], p.bodies[k]})
+
+		// The UTXO's lane_position is the one the claim wrote on the identity row:
+		// NULLIF(t.lane_position, 0).
+		var lanePos any
+		if p.lanes != nil && p.lanes[k] != 0 {
+			lanePos = p.lanes[k]
+		}
+
+		claimedTxids[string(p.txids[k])] = lanePos
+	}
+
+	if _, err := cp.CopyFrom(ctx, pgx.Identifier{"tx_body"}, txBodyCopyColumns, pgx.CopyFromRows(bodies)); err != nil {
+		return errors.NewStorageError("[utxoset][Create] copy bodies", err)
+	}
+
+	withLane := s.laneColumn && s.laneCoinColumn
+	cols := utxoCopyColumns
+
+	if withLane {
+		cols = utxoCopyLaneColumns
+	}
+
+	utxos := make([][]any, 0, len(p.utxoTxids))
+
+	for c, id := range p.utxoTxids {
+		lanePos, ok := claimedTxids[string(id)]
+		if !ok {
+			continue
+		}
+
+		row := []any{p.utxoSats[c], p.utxoHeights[c], p.utxoSpendable[c], int32(0), int32(0),
+			p.utxoLeaves[c], p.utxoFlags[c], p.utxoUkeys[c], id, p.utxoScripts[c]}
+		if withLane {
+			row = append(row, lanePos)
+		}
+
+		utxos = append(utxos, row)
+	}
+
+	if len(utxos) == 0 {
+		return nil
+	}
+
+	if _, err := cp.CopyFrom(ctx, pgx.Identifier{"utxo"}, cols, pgx.CopyFromRows(utxos)); err != nil {
+		return errors.NewStorageError("[utxoset][Create] copy utxos", err)
+	}
+
+	return nil
+}
+
 // runIdentPlan claims the identity half of a plan on the identity table.
 func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan) error {
+	if cp, ok := q.(copier); ok && !s.createNoCopy {
+		return s.runIdentPlanCopy(ctx, q, cp, p)
+	}
+
 	stmt, argCount := createIdentPlanSQL, 26
 	if s.laneColumn {
 		stmt, argCount = createIdentPlanLaneForms[s.createLaneForm()], 28
@@ -1006,6 +1155,14 @@ func (s *Store) judgeFencedCreates(ctx context.Context, q querier, p *createPlan
 // Shared by both statements: they claim on different tables but each returns the k of every
 // transaction it inserted, so the answer a caller gets does not depend on which one ran.
 func (p *createPlan) settle(rows pgx.Rows) error {
+	_, err := p.settleClaims(rows)
+
+	return err
+}
+
+// settleClaims is settle, also handing back the plan rows whose claim took, for the COPY path,
+// which writes the bodies and UTXOs of exactly those rows after the claim.
+func (p *createPlan) settleClaims(rows pgx.Rows) (map[int32]struct{}, error) {
 	claimed := make(map[int32]struct{}, len(p.owner))
 
 	for rows.Next() {
@@ -1013,7 +1170,7 @@ func (p *createPlan) settle(rows pgx.Rows) error {
 
 		if err := rows.Scan(&k); err != nil {
 			rows.Close()
-			return errors.NewStorageError("[utxoset][Create] scan", err)
+			return nil, errors.NewStorageError("[utxoset][Create] scan", err)
 		}
 
 		claimed[k] = struct{}{}
@@ -1022,7 +1179,7 @@ func (p *createPlan) settle(rows pgx.Rows) error {
 	rows.Close()
 
 	if err := rows.Err(); err != nil {
-		return errors.NewStorageError("[utxoset][Create] rows", err)
+		return nil, errors.NewStorageError("[utxoset][Create] rows", err)
 	}
 
 	if p.countLanes {
@@ -1030,7 +1187,7 @@ func (p *createPlan) settle(rows pgx.Rows) error {
 	}
 
 	if len(claimed) == len(p.owner) {
-		return nil
+		return claimed, nil
 	}
 
 	// A transaction the claim did not insert is one the store already holds. The statement
@@ -1048,7 +1205,7 @@ func (p *createPlan) settle(rows pgx.Rows) error {
 		p.errs[item] = errors.NewTxExistsError("[utxoset][Create] %s", h.String())
 	}
 
-	return nil
+	return claimed, nil
 }
 
 // countLaneCoverage counts the lane position coverage of each record the claim took. A record with

@@ -50,6 +50,10 @@ type Store struct {
 	laneParentColumn bool
 	laneCoinColumn   bool
 
+	// createNoCopy sends identity creates back to the single INSERT ... SELECT statement instead of
+	// claim-then-COPY (runIdentPlanCopy). Prototype switch, for measuring the two side by side.
+	createNoCopy bool
+
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
 	// then does ParentOutputsForValidation read each parent's own position, and does the store
 	// count lane position coverage.
