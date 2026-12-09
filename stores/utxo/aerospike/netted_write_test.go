@@ -245,9 +245,9 @@ func (r *nettedRecorder) RecordFinished(ctx context.Context, txid chainhash.Hash
 	return r.Store.RecordFinished(ctx, txid)
 }
 
-func (r *nettedRecorder) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
+func (r *nettedRecorder) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) ([]bool, error) {
 	if r.enter(callUnwind) {
-		return errKilled
+		return nil, errKilled
 	}
 
 	defer r.record(callUnwind, time.Now())
@@ -775,6 +775,20 @@ func TestNettedListWrite(t *testing.T) {
 				_, err = store.Create(ctx, parent, height, utxostore.WithConflicting(true))
 				require.NoError(t, err)
 
+				// The child's unfinished record lost its claim with the parent's record. Its spend is now
+				// refused by a conflicting parent, so it is unwound and created conflicting too.
+				childSpends, err := store.Spend(ctx, child, height, utxostore.IgnoreFlags{IgnoreLocked: true})
+				require.Error(t, err)
+				require.True(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
+
+				outcome, err = utxostore.ResolveRefusedUnfinished(ctx, store, child, childSpends)
+				require.NoError(t, err)
+				require.Equal(t, utxostore.RefusedUnfinishedUnwound, outcome)
+				require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Exists)
+
+				_, err = store.Create(ctx, child, height, utxostore.WithConflicting(true))
+				require.NoError(t, err)
+
 				return
 			}
 
@@ -809,6 +823,35 @@ func TestNettedListWrite(t *testing.T) {
 }
 
 func TestNettedListWriteRaces(t *testing.T) {
+	t.Run("a root refused by a conflicting parent leaves no record of its descendants", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1690
+
+		w := deepWorkload(t, 0x56, 3, 1)
+		w.StoreRoots(t, store, height-1)
+
+		_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*w.Roots[0].TxIDChainHash()}, true)
+		require.NoError(t, err)
+
+		results, err := store.SpendAndCreateMulti(ctx, w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		// As the level path leaves it: the validator then creates each of them conflicting.
+		require.Equal(t, utxostore.MultiTxFailed, results[0].Status)
+
+		for i, tx := range w.Txs {
+			if i > 0 {
+				require.Equal(t, utxostore.MultiTxParentFailed, results[i].Status, "tx %d", i)
+			}
+
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Exists, "tx %d left a record", i)
+		}
+
+		requireUnspent(t, store, w.Roots[0], 0)
+	})
+
 	t.Run("a conflicting parent, or a locked one unless the list ignores locks, refuses a later child claim", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -1080,7 +1123,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, errs[0])
 		require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*child.TxIDChainHash()})[0])
 
-		require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{parent}, []chainhash.Hash{*parent.TxIDChainHash()}))
+		gone, err := store.UnwindUnfinished(ctx, []*bt.Tx{parent}, []chainhash.Hash{*parent.TxIDChainHash()})
+		require.NoError(t, err)
+		require.Equal(t, []bool{false}, gone, "a record left whole is reported as gone")
 		require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating, "the finished child's parent was unwound")
 		requireSpender(t, store, parent, 0, child, 0)
 
@@ -1097,7 +1142,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, aErr)
 		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.External.String(), true)))
 
-		require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{other.Txs[1]}, []chainhash.Hash{*other.Txs[1].TxIDChainHash()}))
+		gone, err = store.UnwindUnfinished(ctx, []*bt.Tx{other.Txs[1]}, []chainhash.Hash{*other.Txs[1].TxIDChainHash()})
+		require.NoError(t, err)
+		require.Equal(t, []bool{false}, gone)
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Exists, "another kind of create was unwound")
 		requireSpender(t, store, other.Txs[0], 0, other.Txs[1], 0)
 
@@ -1133,8 +1180,10 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, errs[1])
 		require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*third.TxIDChainHash()})[0])
 
-		require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{first, second, third},
-			[]chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash(), *third.TxIDChainHash()}))
+		gone, err = store.UnwindUnfinished(ctx, []*bt.Tx{first, second, third},
+			[]chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash(), *third.TxIDChainHash()})
+		require.NoError(t, err)
+		require.Equal(t, []bool{false, false, false}, gone)
 		require.True(t, readRaw(t, client, store, first.TxIDChainHash()).Creating, "the grandparent was unwound")
 		require.True(t, readRaw(t, client, store, second.TxIDChainHash()).Creating, "the parent was unwound")
 		requireSpender(t, store, second, 0, third, 0)
