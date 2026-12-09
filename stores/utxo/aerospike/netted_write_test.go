@@ -144,14 +144,14 @@ func (r *nettedRecorder) CreateUnfinished(ctx context.Context, tx *bt.Tx, h uint
 	return r.Store.CreateUnfinished(ctx, tx, h, opts...)
 }
 
-func (r *nettedRecorder) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32) []error {
+func (r *nettedRecorder) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool) []error {
 	if r.enter(callClaims) {
 		return killedAll(len(parents))
 	}
 
 	defer r.record(callClaims, time.Now())
 
-	return r.Store.WriteClaims(ctx, parents, claims, h)
+	return r.Store.WriteClaims(ctx, parents, claims, h, ignoreLocked)
 }
 
 func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, lanePos uint64, inputs []bool, flags utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
@@ -498,13 +498,13 @@ func TestNettedListWrite(t *testing.T) {
 
 		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
 			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
-		}}, height)
+		}}, height, false)
 		require.NoError(t, errs[0])
 
 		// A retry of a claim that landed writes nothing: the output no longer holds its bare entry.
 		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
 			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
-		}}, height)
+		}}, height, false)
 		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
 		require.Equal(t, 1, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
 
@@ -525,7 +525,7 @@ func TestNettedListWrite(t *testing.T) {
 		// A claim write on a finished record writes nothing.
 		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
 			{Vout: 0, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 1), SpenderLanePosition: lane.None},
-		}}, height)
+		}}, height, false)
 		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
 		requireUnspent(t, store, parent, 0)
 	})
@@ -618,7 +618,7 @@ func TestNettedListWrite(t *testing.T) {
 func TestNettedListWriteRaces(t *testing.T) {
 	t.Parallel()
 
-	t.Run("a conflicting parent refuses a later child claim", func(t *testing.T) {
+	t.Run("a conflicting parent, or a locked one unless the list ignores locks, refuses a later child claim", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
 		const height = 1750
@@ -634,12 +634,21 @@ func TestNettedListWriteRaces(t *testing.T) {
 		_, err = store.CreateUnfinished(ctx, child, height)
 		require.NoError(t, err)
 
+		claim := [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+		}}
+
+		// A spend refuses a locked parent unless it ignores locks, and so does a claim.
+		require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
+
+		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, claim, height, false)
+		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
+		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
+
 		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 		require.NoError(t, err)
 
-		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
-			{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
-		}}, height)
+		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, claim, height, true)
 		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
 		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
 	})
@@ -660,11 +669,15 @@ func TestNettedListWriteRaces(t *testing.T) {
 		_, err = store.CreateUnfinished(ctx, child, height)
 		require.NoError(t, err)
 
+		// A list that ignores locks claims a locked parent, as its spend would.
+		require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
+
 		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
 			{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
-		}}, height)
+		}}, height, true)
 		require.NoError(t, errs[0])
 		require.Equal(t, 1, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
+		require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, false))
 
 		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
 		require.NoError(t, err)
