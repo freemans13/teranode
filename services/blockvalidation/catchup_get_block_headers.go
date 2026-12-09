@@ -404,6 +404,14 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 		u.logger.Infof("[catchup][%s] iteration %d: received %d headers from peer", chainTipHash.String(), iteration, len(blockHeaders))
 
+		// A window that ends at a checkpoint is counted from our locator height. A peer that starts
+		// its headers below that height, as on a fork, would stop short of the checkpoint on every
+		// retry, so there, or when the start cannot be looked up, the window is at least the setting.
+		if iteration == 1 && windowEndsAtCheckpoint && !u.servedFromLocator(ctx, chainTipHash, blockHeaders[0], locatorHeight) {
+			windowEndsAtCheckpoint = false
+			maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
+		}
+
 		// Validate headers batch (checkpoint validation) and proof of work
 		if err = u.validateBatchHeaders(ctx, blockHeaders); err != nil {
 			if errors.IsMaliciousResponseError(err) {
@@ -646,4 +654,21 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 		u.logger.Infof("[catchup][%s] Using peer %s's actual chain tip %s instead of announced block %s", announced.String(), peerID, peerChainTip.String(), announced.String())
 		return peerChainTip
 	}
+}
+
+// servedFromLocator reports whether first, the first header the peer served, is a block we hold at
+// locatorHeight or above. It is true on the netted route, which refuses a fork below the checkpoint.
+// A failed lookup is logged and reported as false.
+func (u *Server) servedFromLocator(ctx context.Context, chainTipHash *chainhash.Hash, first *model.BlockHeader, locatorHeight uint32) bool {
+	if model.NettedRouteAt(u.settings, u.utxoStore, locatorHeight+1) {
+		return true
+	}
+
+	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, first.Hash())
+	if err != nil || meta == nil {
+		u.logger.Warnf("[catchup][%s] could not look up the first header %s the peer served, so the window is at least blockvalidation_max_accumulated_headers: %v", chainTipHash.String(), first.Hash().String(), err)
+		return false
+	}
+
+	return meta.Height >= locatorHeight
 }

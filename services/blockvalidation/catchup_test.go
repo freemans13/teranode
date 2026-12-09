@@ -3587,135 +3587,119 @@ func AssertCircuitBreakerState(t *testing.T, server *Server, peerID string, expe
 // Checkpoint Validation and Common Ancestor Tests
 // ============================================================================
 
-// TestCheckpointValidationWithSuboptimalAncestor tests the scenario where
-// checkpoint validation fails due to wrong height calculations caused by
-// incorrect common ancestor determination
+// A header window from the tip at 12 ends on checkpoint 15, which catch-up then verifies. When our
+// tip is on a fork off the peer's heavier chain, or the peer's first header cannot be looked up, the
+// window is the setting's, so it is not cut short of the checkpoint on every retry.
 func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
-	// Create test suite with checkpoints configured
-	config := &testhelpers.CatchupServerConfig{
-		SecretMiningThreshold:   100,
-		MaxRetries:              3,
-		RetryDelay:              100 * time.Millisecond,
-		CatchupOperationTimeout: 30,
-	}
-	suite := NewCatchupTestSuiteWithConfig(t, config)
-	defer suite.Cleanup()
-
-	// Create a test chain with specific blocks that will serve as checkpoints
 	blocks := testhelpers.CreateTestBlockChain(t, 20)
-
-	// Configure checkpoints at blocks 5, 10, and 15
-	checkpoint5Hash := blocks[5].Header.Hash()
-	checkpoint10Hash := blocks[10].Header.Hash()
+	fork := testhelpers.CreateTestBlocksWithPrev(t, 2, blocks[10].Header.Hash()) // our 11' and 12'
 	checkpoint15Hash := blocks[15].Header.Hash()
-
-	// Set up checkpoints in the server's chain config
-	suite.Server.settings.ChainCfgParams = &chaincfg.Params{
-		Checkpoints: []chaincfg.Checkpoint{
-			{Height: 5, Hash: checkpoint5Hash},
-			{Height: 10, Hash: checkpoint10Hash},
-			{Height: 15, Hash: checkpoint15Hash},
-		},
-	}
-
-	// Set up the scenario: we have blocks 0-12 locally, peer has 0-19
-	localTip := blocks[12]
 	targetBlock := blocks[19]
 
-	// Mock our current best block
-	suite.MockBlockchain.On("GetBestBlockHeader", mock.Anything).Return(
-		localTip.Header,
-		&model.BlockHeaderMeta{Height: 12, ID: 12},
-		nil,
-	)
+	// lookupFails and lookupFindsNothing make the lookup of the peer's first header fail.
+	lookupFails, lookupFindsNothing := errors.NewServiceError("blockchain unavailable"), errors.NewProcessingError("no metadata")
 
-	// Mock block locator generation - this will include several blocks
-	locatorHashes := []*chainhash.Hash{
-		blocks[12].Header.Hash(), // tip
-		blocks[11].Header.Hash(),
-		blocks[10].Header.Hash(), // checkpoint
-		blocks[8].Header.Hash(),
-		blocks[4].Header.Hash(),
-		blocks[0].Header.Hash(), // genesis
+	// run catches up from localTip at height 12 to block 19, with a peer that serves its chain from
+	// block serveFrom; lookup fails the lookup of that first header, and maxHeaders sets the setting.
+	run := func(t *testing.T, localTip *model.BlockHeader, locator []*chainhash.Hash, serveFrom int, lookup error, maxHeaders int) (*catchup.Result, *Server) {
+		suite := NewCatchupTestSuiteWithConfig(t, &testhelpers.CatchupServerConfig{
+			SecretMiningThreshold:   100,
+			MaxRetries:              3,
+			RetryDelay:              100 * time.Millisecond,
+			CatchupOperationTimeout: 30,
+		})
+		t.Cleanup(suite.Cleanup)
+
+		if maxHeaders > 0 {
+			suite.Server.settings.BlockValidation.CatchupMaxAccumulatedHeaders = maxHeaders
+		}
+
+		suite.Server.settings.ChainCfgParams = &chaincfg.Params{
+			Checkpoints: []chaincfg.Checkpoint{
+				{Height: 5, Hash: blocks[5].Header.Hash()},
+				{Height: 10, Hash: blocks[10].Header.Hash()},
+				{Height: 15, Hash: checkpoint15Hash},
+			},
+		}
+
+		suite.MockBlockchain.On("GetBestBlockHeader", mock.Anything).Return(localTip, &model.BlockHeaderMeta{Height: 12, ID: 12}, nil)
+		suite.MockBlockchain.On("GetBlockLocator", mock.Anything, localTip.Hash(), uint32(12)).Return(locator, nil)
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).Return(false, nil)
+
+		for _, hash := range locator {
+			suite.MockBlockchain.On("GetBlockExists", mock.Anything, hash).Return(true, nil).Maybe()
+		}
+
+		for i := 0; i < 20; i++ {
+			suite.MockBlockchain.On("GetBlockExists", mock.Anything, blocks[i].Header.Hash()).Return(i <= 10, nil).Maybe()
+		}
+
+		switch lookup {
+		case lookupFails:
+			suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return(nil, nil, lookupFails)
+		case lookupFindsNothing:
+			suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return((*model.BlockHeader)(nil), (*model.BlockHeaderMeta)(nil), nil)
+		default:
+			suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return(
+				blocks[serveFrom].Header, &model.BlockHeaderMeta{Height: uint32(serveFrom), ID: uint32(serveFrom)}, nil)
+		}
+
+		suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12)).Maybe()
+
+		var headerBytes []byte
+		for i := serveFrom; i < 20; i++ {
+			headerBytes = append(headerBytes, blocks[i].Header.Bytes()...)
+		}
+
+		httpmock.ActivateNonDefault(util.HTTPClient())
+		t.Cleanup(httpmock.DeactivateAndReset)
+		httpmock.RegisterResponder("GET", `=~^http://test-peer/headers_from_common_ancestor/.*`, httpmock.NewBytesResponder(200, headerBytes))
+
+		result, _, err := suite.Server.catchupGetBlockHeaders(suite.Ctx, targetBlock, "test-peer-id", "http://test-peer")
+		require.NoError(t, err)
+
+		return result, suite.Server
 	}
-	suite.MockBlockchain.On("GetBlockLocator", mock.Anything, localTip.Header.Hash(), uint32(12)).Return(locatorHashes, nil)
 
-	// Mock GetBlockExists for target block
-	suite.MockBlockchain.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).Return(false, nil)
+	t.Run("peer serves from our tip", func(t *testing.T) {
+		locator := []*chainhash.Hash{blocks[12].Header.Hash(), blocks[11].Header.Hash(), blocks[10].Header.Hash(), blocks[8].Header.Hash(), blocks[4].Header.Hash(), blocks[0].Header.Hash()}
+		result, server := run(t, blocks[12].Header, locator, 12, nil, 0)
 
-	// Mock GetBlockExists for blocks we already have (0-12) - return true
-	for i := 0; i <= 12; i++ {
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, blocks[i].Header.Hash()).Return(true, nil).Maybe()
+		require.True(t, result.PartialSuccess, "the window stops short of the target")
+		require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash(), "the window ends at checkpoint 15")
+		require.Equal(t, "Reached the next checkpoint (4 headers)", result.StopReason)
+
+		catchupCtx := &CatchupContext{
+			blockUpTo:          targetBlock,
+			checkpoints:        server.settings.ChainCfgParams.Checkpoints,
+			commonAncestorMeta: &model.BlockHeaderMeta{Height: 12},
+			blockHeaders:       result.Headers[1:],
+		}
+		require.NoError(t, server.verifyCheckpointsInHeaderChain(catchupCtx))
+		require.True(t, catchupCtx.quickValidates(15), "checkpoint 15 is verified in the window")
+	})
+
+	forkLocator := []*chainhash.Hash{fork[1].Header.Hash(), fork[0].Header.Hash(), blocks[10].Header.Hash(), blocks[8].Header.Hash(), blocks[4].Header.Hash(), blocks[0].Header.Hash()}
+
+	for name, lookup := range map[string]error{
+		"our tip is on a fork off the peer's heavier chain":   nil,
+		"the peer's first header cannot be looked up":         lookupFails,
+		"the lookup of the peer's first header finds nothing": lookupFindsNothing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, _ := run(t, fork[1].Header, forkLocator, 10, lookup, 0)
+
+			require.True(t, result.ReachedTarget, "the window reaches the peer's tip past checkpoint 15")
+			require.Len(t, result.Headers, 10)
+		})
 	}
 
-	// Mock GetBlockExists for blocks we don't have (13-19) - return false
-	for i := 13; i < 20; i++ {
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, blocks[i].Header.Hash()).Return(false, nil).Maybe()
-	}
+	t.Run("on a fork with a setting below the checkpoint window", func(t *testing.T) {
+		result, _ := run(t, fork[1].Header, forkLocator, 10, nil, 3)
 
-	// The critical part: Mock GetBlockHeader for the common ancestor
-	// If the algorithm picks block 10 as common ancestor, we need to return its metadata
-	suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[10].Header.Hash()).Return(
-		blocks[10].Header,
-		&model.BlockHeaderMeta{Height: 10, ID: 10},
-		nil,
-	).Maybe()
-
-	// But what if it picks block 4 instead? Then the checkpoint calculations will be wrong
-	suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[4].Header.Hash()).Return(
-		blocks[4].Header,
-		&model.BlockHeaderMeta{Height: 4, ID: 4},
-		nil,
-	).Maybe()
-
-	// With the corrected logic, it should pick block 12 as the common ancestor
-	suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[12].Header.Hash()).Return(
-		blocks[12].Header,
-		&model.BlockHeaderMeta{Height: 12, ID: 12},
-		nil,
-	).Maybe()
-
-	// Mock UTXO store current height
-	suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12)).Maybe()
-
-	// The peer serves its chain from the first locator hash it holds, our tip at 12, as a peer does.
-	var headerBytes []byte
-	for i := 12; i < 20; i++ {
-		headerBytes = append(headerBytes, blocks[i].Header.Bytes()...)
-	}
-
-	// Set up HTTP mock to return these headers
-	httpmock.ActivateNonDefault(util.HTTPClient())
-	defer httpmock.DeactivateAndReset()
-
-	httpmock.RegisterResponder(
-		"GET",
-		`=~^http://test-peer/headers_from_common_ancestor/.*`,
-		httpmock.NewBytesResponder(200, headerBytes),
-	)
-
-	// Test the issue: Run catchup and see if checkpoint validation works correctly
-	result, _, err := suite.Server.catchupGetBlockHeaders(suite.Ctx, targetBlock, "test-peer-id", "http://test-peer")
-
-	// The test should succeed if common ancestor finding and checkpoint validation work correctly
-	require.NoError(t, err, "Catchup should succeed with proper checkpoint validation")
-	assert.NotNil(t, result)
-	// The tip at 12 is below checkpoint 15, so the window ends at that checkpoint, short of the target,
-	// and catch-up quick validates every new block in it.
-	assert.True(t, result.PartialSuccess, "Should be partially successful")
-	require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash(), "the window ends at checkpoint 15")
-
-	catchupCtx := &CatchupContext{
-		blockUpTo:          targetBlock,
-		checkpoints:        suite.Server.settings.ChainCfgParams.Checkpoints,
-		commonAncestorMeta: &model.BlockHeaderMeta{Height: 12},
-		blockHeaders:       result.Headers[1:],
-	}
-	require.NoError(t, suite.Server.verifyCheckpointsInHeaderChain(catchupCtx))
-	require.True(t, catchupCtx.quickValidates(15), "checkpoint 15 is verified in the window")
-
-	t.Logf("Catchup result: Success=%v, ReachedTarget=%v, HeadersRetrieved=%d",
-		result.Success, result.ReachedTarget, result.HeadersRetrieved)
+		require.Len(t, result.Headers, 4, "the window is the larger checkpoint window, blocks 10 to 13")
+		require.Equal(t, "Memory limit reached (4 headers)", result.StopReason, "a window short of checkpoint 15 does not claim to reach it")
+	})
 }
 
 // TestCheckpointValidationHeightCalculation tests that checkpoint validation
