@@ -416,7 +416,7 @@ func TestRereadWhole_StopsWithItsCallers(t *testing.T) {
 
 	source, err := s.rereadWhole(parent)
 	require.NoError(t, err)
-	require.Equal(t, tx.Outputs[1].Satoshis, source.oncePerIndex()(1).Satoshis)
+	require.Equal(t, tx.Outputs[1].Satoshis, source.output(1).Satoshis)
 }
 
 // slowOpenStore takes a second to open a file, and gives up when its context is cancelled first, as
