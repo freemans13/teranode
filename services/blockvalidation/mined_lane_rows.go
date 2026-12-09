@@ -205,3 +205,37 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 
 	return lanes, nil
 }
+
+// recordsNameABlockOnOurChain reports whether a record of the block names a block on its own chain
+// other than itself, which means a transaction already on our chain. It judges carried ids, every
+// block id the block's records hold, the way the mined write judges the ids of the batches that
+// succeeded. ids is the block's own id followed by its recent ancestors' ids, and older ids are
+// asked of the blockchain. The batches that failed are judged only here. Block id 0 is skipped: the
+// seeder writes it on every snapshot record it creates, and no transaction of a later block can be
+// mined in genesis.
+func (u *BlockValidation) recordsNameABlockOnOurChain(ctx context.Context, blockHash *chainhash.Hash, ids []uint32, carried map[uint32]map[int][]*chainhash.Hash) (bool, error) {
+	recent := make(map[uint32]struct{}, len(ids))
+	for _, id := range ids[1:] {
+		recent[id] = struct{}{}
+	}
+
+	var older []uint32
+
+	for id := range carried {
+		if id == ids[0] || id == 0 {
+			continue
+		}
+
+		if _, ok := recent[id]; ok {
+			return true, nil
+		}
+
+		older = append(older, id)
+	}
+
+	if len(older) == 0 {
+		return false, nil
+	}
+
+	return u.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, older, blockHash)
+}

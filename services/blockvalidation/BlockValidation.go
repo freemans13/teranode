@@ -2079,16 +2079,38 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 
 		// Only a write that left records unmarked and found nothing else (model.MinedWriteIncompleteKey),
 		// and whose records name no unstored block: such an id is a heal cut part way, which only the
-		// failure path below finishes. A failed lookup is returned as it is, so the worker retries the
-		// run without the heal, which would add records the stored rows do not hold.
+		// failure path below finishes. Failed batches return no IDs, so read the records directly before
+		// taking the shortcut, and judge their ids for a transaction already on our chain as the mined
+		// write judges the batches that succeeded. A failed read or lookup leaves the block unmarked.
 		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
-			unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, queried.ids())
+			_, carried, _, _, readErr := u.countMissingRecords(ctx, block)
+			if readErr != nil {
+				return errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records name", block.Hash().String(), readErr)
+			}
+
+			allIDs := queried.ids()
+			for id := range carried {
+				allIDs = append(allIDs, id)
+			}
+
+			unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, allIDs)
 			if idsErr != nil {
 				return errors.NewServiceError("[setTxMined][%s] checking the block ids the block's records name", block.Hash().String(), idsErr)
 			}
 
+			onChain := false
 			if !unstored {
+				if onChain, idsErr = u.recordsNameABlockOnOurChain(ctx, block.Hash(), ids, carried); idsErr != nil {
+					return errors.NewServiceError("[setTxMined][%s] checking the block ids the block's records name against its chain", block.Hash().String(), idsErr)
+				}
+			}
+
+			if !unstored && !onChain {
 				if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
+					if marked {
+						u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the mined write left records unmarked: %v", block.Hash().String(), err)
+					}
+
 					return markErr
 				}
 			}
@@ -2127,6 +2149,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// it, so records an earlier step finished are in them.
 	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
 		if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
+			if marked {
+				u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the row step failed: %v", block.Hash().String(), err)
+			}
+
 			return markErr
 		}
 
