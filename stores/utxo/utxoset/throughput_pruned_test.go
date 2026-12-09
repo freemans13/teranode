@@ -191,6 +191,9 @@ func tpP2PKHScript() *bscript.Script {
 // pays a realistic parse cost.
 var tpTxOutputs = tpEnvInt("THROUGHPUT_TX_OUTPUTS", 1)
 
+// tpPadSpendable is THROUGHPUT_PAD_SPENDABLE: padding outputs become spendable P2PKH outputs.
+var tpPadSpendable = os.Getenv("THROUGHPUT_PAD_SPENDABLE") != ""
+
 // tpSeed gives every padding output distinct bytes, so the serialized body does not
 // compress away and hide its own size.
 var tpSeed atomic.Uint64
@@ -199,6 +202,13 @@ var tpSeed atomic.Uint64
 func tpPadOutputs(tx *bt.Tx) {
 	for i := 1; i < tpTxOutputs; i++ {
 		const n = 30 // about a P2PKH-sized output payload
+
+		// THROUGHPUT_PAD_SPENDABLE=1 makes the padding a spendable P2PKH output, so each one is a UTXO
+		// row; the default OP_RETURN padding is never stored as a UTXO.
+		if tpPadSpendable {
+			tx.Outputs = append(tx.Outputs, &bt.Output{Satoshis: 1, LockingScript: tpP2PKHScript()})
+			continue
+		}
 
 		b := make([]byte, 0, 3+n)
 		b = append(b, bscript.OpFALSE, bscript.OpRETURN, byte(n))
