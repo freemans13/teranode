@@ -849,6 +849,8 @@ func applyProtoSwitches(s *Store, list string) {
 			s.journalCopy = true
 		case "mined":
 			s.minedCopy = true
+		case "claim":
+			s.claimCopy = true
 		}
 	}
 }

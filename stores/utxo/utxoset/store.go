@@ -66,6 +66,10 @@ type Store struct {
 	// probes for the containment rows a block still needs and writes them by COPY.
 	minedCopy bool
 
+	// claimCopy is a prototype switch: the identity claim reads which rows it would insert and
+	// writes them by COPY. Databases without lane columns only.
+	claimCopy bool
+
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
 	// then does ParentOutputsForValidation read each parent's own position, and does the store
 	// count lane position coverage.

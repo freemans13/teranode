@@ -908,6 +908,15 @@ var (
 // exactly the claimed transactions follow by COPY in the same database transaction, so a failure
 // anywhere rolls all three back together, as the single statement did.
 func (s *Store) runIdentPlanCopy(ctx context.Context, q querier, cp copier, p *createPlan) error {
+	if s.claimCopy && !s.laneColumn {
+		claimed, err := s.claimByCopy(ctx, q, cp, p)
+		if err != nil || len(claimed) == 0 {
+			return err
+		}
+
+		return s.copyBodiesAndUTXOs(ctx, cp, p, claimed)
+	}
+
 	stmt, argCount := createIdentClaimSQL, 18
 	if s.laneColumn {
 		stmt, argCount = createIdentClaimLaneForms[s.createLaneForm()], 20
@@ -937,6 +946,11 @@ func (s *Store) runIdentPlanCopy(ctx context.Context, q querier, cp copier, p *c
 		return err
 	}
 
+	return s.copyBodiesAndUTXOs(ctx, cp, p, claimed)
+}
+
+// copyBodiesAndUTXOs writes the claimed transactions' bodies and UTXOs by COPY.
+func (s *Store) copyBodiesAndUTXOs(ctx context.Context, cp copier, p *createPlan, claimed map[int32]struct{}) error {
 	bodies := make([][]any, 0, len(claimed))
 	claimedTxids := make(map[string]any, len(claimed))
 
@@ -1191,6 +1205,11 @@ func (p *createPlan) settleClaims(rows pgx.Rows) (map[int32]struct{}, error) {
 		return nil, errors.NewStorageError("[utxoset][Create] rows", err)
 	}
 
+	return p.settleClaimSet(claimed)
+}
+
+// settleClaimSet is settleClaims once the claimed set is known.
+func (p *createPlan) settleClaimSet(claimed map[int32]struct{}) (map[int32]struct{}, error) {
 	if p.countLanes {
 		p.countLaneCoverage(claimed)
 	}
@@ -1446,4 +1465,110 @@ func (s *Store) failBatchWith(items []*createItem, err error, burnReason string)
 	for _, item := range items {
 		item.done <- createResult{err: err, burnReason: burnReason}
 	}
+}
+
+// identClaimProbeAndMined splits the claim-only identity statement for the claimCopy prototype:
+// a probe returning the rows the claim would insert, and the containment insert on its own.
+// Both keep the t CTE, so every parameter keeps its type.
+func identClaimProbeAndMined(stmt string) (probe, mined string) {
+	const (
+		claimHead = ",\nclaim AS ("
+		whereFrom = "     WHERE NOT EXISTS (SELECT 1 FROM tx_mined m"
+		whereTo   = "    ON CONFLICT (leaf, txid) DO NOTHING"
+		minedFrom = "mined AS (\n"
+		minedTo   = "\n)\nSELECT t.k"
+	)
+
+	head := strings.Index(stmt, claimHead)
+	wf, wt := strings.Index(stmt, whereFrom), strings.Index(stmt, whereTo)
+	mf, mt := strings.Index(stmt, minedFrom), strings.LastIndex(stmt, minedTo)
+
+	if head < 0 || wf < 0 || wt < wf || mf < 0 || mt < mf {
+		panic("utxoset: the identity claim statement has an unexpected shape")
+	}
+
+	t := stmt[:head]
+
+	probe = t + "\nSELECT t.k, t.leaf, t.txid, t.created_height, t.off_chain_since,\n" +
+		"       t.fee, t.size_in_bytes, t.tx_inpoints, t.locktime, t.created_at, t.flags\n  FROM t\n" +
+		stmt[wf:wt] +
+		"       AND NOT EXISTS (SELECT 1 FROM tx_ident x WHERE x.leaf = t.leaf AND x.txid = t.txid)"
+
+	// $17, the claim floor, is read only by the claim; the clause keeps its type known.
+	mined = t + "\n" + strings.Replace(stmt[mf+len(minedFrom):mt],
+		"     WHERE t.mined_height > 0\n", "     WHERE t.mined_height > 0 AND $17::int >= 0\n", 1)
+
+	if !strings.Contains(mined, "$17::int >= 0") {
+		panic("utxoset: the containment insert lost its claim-floor clause")
+	}
+
+	return probe, mined
+}
+
+var createIdentProbeSQL, createIdentMinedSQL = identClaimProbeAndMined(createIdentClaimSQL)
+
+var txIdentCopyColumns = []string{"leaf", "txid", "created_height", "off_chain_since",
+	"fee", "size_in_bytes", "tx_inpoints", "locktime", "created_at", "flags"}
+
+// claimByCopy is the claimCopy prototype's claim: the same refusals as the claim statement, read
+// first, then the identity rows by COPY and the containment rows by their own statement. The
+// caller holds every transaction's advisory lock, and every writer of tx_ident takes it, so the
+// probe cannot be overtaken; the primary key stays as the backstop.
+func (s *Store) claimByCopy(ctx context.Context, q querier, cp copier, p *createPlan) (map[int32]struct{}, error) {
+	args := []any{p.idx, p.leaves, p.txids, p.heights, p.offChain, p.sizes,
+		p.inpoints, p.locktimes, p.createdAt, p.txFlags, [][]byte(nil), p.lo, p.hi,
+		p.minedHeight, p.blockID, p.subtreeIdx, s.claimFloor(), p.fees}
+
+	rows, err := q.Query(ctx, createIdentProbeSQL, args...)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][Create] claim probe", err)
+	}
+
+	var (
+		idents  [][]any
+		claimed = make(map[int32]struct{}, len(p.owner))
+		taken   = make(map[string]struct{}, len(p.owner))
+	)
+
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			rows.Close()
+			return nil, errors.NewStorageError("[utxoset][Create] claim probe scan", err)
+		}
+
+		// The claim statement's join reports every k of a claimed transaction; it inserts one row.
+		claimed[vals[0].(int32)] = struct{}{}
+
+		if _, dup := taken[string(vals[2].([]byte))]; dup {
+			continue
+		}
+
+		taken[string(vals[2].([]byte))] = struct{}{}
+		idents = append(idents, vals[1:])
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][Create] claim probe rows", err)
+	}
+
+	if len(idents) > 0 {
+		if _, err := cp.CopyFrom(ctx, pgx.Identifier{"tx_ident"}, txIdentCopyColumns, pgx.CopyFromRows(idents)); err != nil {
+			return nil, errors.NewStorageError("[utxoset][Create] claim copy", err)
+		}
+	}
+
+	for _, h := range p.minedHeight {
+		if h > 0 {
+			if _, err := q.Exec(ctx, createIdentMinedSQL, args...); err != nil {
+				return nil, errors.NewStorageError("[utxoset][Create] claim containment", err)
+			}
+
+			break
+		}
+	}
+
+	return p.settleClaimSet(claimed)
 }
