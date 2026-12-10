@@ -337,20 +337,24 @@ func (l *laneShadow) readPages() {
 	}
 }
 
-// readPageBins reads the slot positions and spent output count of every paged master's pages in one
-// batch. A page that cannot be read leaves its master unread. The read can delay the chunk's delete
-// batch by up to lanePageReadTimeout; a read past the bound leaves its masters unread, and so does a
-// read that finds one past the bound still running when it starts.
+// readPageBins reads the slot positions and spent output count of every paged master's pages, in
+// batches of at most maxPageClearBatch keys, under Aerospike's limit on the keys of one batch. A page
+// that cannot be read leaves its master unread. Each batch can delay the chunk's delete batch by up to
+// lanePageReadTimeout; a batch that fails or passes the bound leaves its masters, and those of the
+// batches after it, unread, and so does a read that finds one past the bound still running when it
+// starts.
 func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
 
 	bins := []string{binSpentUtxos, binSpendLanePos}
 	records := make([]aerospike.BatchRecordIfc, 0, n)
+	owner := make([]*lanePaged, 0, n)
 
 	for _, p := range paged {
 		for _, key := range p.keys {
 			records = append(records, aerospike.NewBatchRead(readPolicy, key, bins))
+			owner = append(owner, p)
 		}
 	}
 
@@ -363,8 +367,61 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 		return
 	}
 
-	l.judge.Reads("page", len(records))
+	for start := 0; start < len(records); start += maxPageClearBatch {
+		end := min(start+maxPageClearBatch, len(records))
 
+		l.judge.Reads("page", end-start)
+
+		if err := l.boundedRead(records[start:end]); err != nil {
+			for _, p := range owner[start:] {
+				p.unread = true
+			}
+
+			// Counted apart from a page another worker deleted first, so an outage shows.
+			l.judge.Reads("page_error", len(records)-start)
+
+			// The swap lets one of several workers failing together warn.
+			if now, last := time.Now().UnixNano(), lastPageReadWarn.Load(); now-last >= int64(time.Minute) && lastPageReadWarn.CompareAndSwap(last, now) {
+				l.s.logger.Warnf("[pruner] lane rule: reading %d pages failed, their masters count spender_unread: %v", len(records)-start, err)
+			}
+
+			records = records[:start]
+
+			break
+		}
+	}
+
+	i := 0
+
+	for _, p := range paged {
+		p.bins = make([]aerospike.BinMap, len(p.keys))
+
+		for k := range p.keys {
+			if i >= len(records) {
+				p.unread = true
+
+				break
+			}
+
+			br := records[i].BatchRec()
+			i++
+
+			if br.Err != nil || br.Record == nil || br.Record.Bins == nil {
+				p.unread = true
+
+				continue
+			}
+
+			p.bins[k] = br.Record.Bins
+		}
+	}
+}
+
+// boundedRead runs one batch read of the lane rule within lanePageReadTimeout. The read runs on its
+// own goroutine so a stalled client cannot hold the delete batch, or the judger, past the bound.
+// state is 0 while it runs, 1 once it returned, 2 once this call gave up on it; a read given up on
+// counts as stale (lanePageReadsStale) until it returns.
+func (l *laneShadow) boundedRead(records []aerospike.BatchRecordIfc) error {
 	policy := aerospike.NewBatchPolicy()
 	if l.s.batchPolicy != nil {
 		*policy = *l.s.batchPolicy
@@ -373,9 +430,6 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 	policy.SocketTimeout = lanePageReadTimeout
 	policy.MaxRetries = 0
 
-	// The read runs on its own goroutine so a stalled client cannot hold the delete batch past the
-	// bound. state is 0 while it runs, 1 once it returned, 2 once this call gave up on it; a read given
-	// up on counts as stale until it returns.
 	var (
 		err   error
 		state atomic.Int32
@@ -406,38 +460,7 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 		}
 	}
 
-	if err != nil {
-		markPagedUnread(paged)
-
-		// Counted apart from a page another worker deleted first, so an outage shows.
-		l.judge.Reads("page_error", len(records))
-
-		// The swap lets one of several workers failing together warn.
-		if now, last := time.Now().UnixNano(), lastPageReadWarn.Load(); now-last >= int64(time.Minute) && lastPageReadWarn.CompareAndSwap(last, now) {
-			l.s.logger.Warnf("[pruner] lane rule: reading %d pages failed, their masters count spender_unread: %v", len(records), err)
-		}
-
-		return
-	}
-
-	i := 0
-
-	for _, p := range paged {
-		p.bins = make([]aerospike.BinMap, len(p.keys))
-
-		for k := range p.keys {
-			br := records[i].BatchRec()
-			i++
-
-			if br.Err != nil || br.Record == nil || br.Record.Bins == nil {
-				p.unread = true
-
-				continue
-			}
-
-			p.bins[k] = br.Record.Bins
-		}
-	}
+	return err
 }
 
 // markPagedUnread marks every paged master unread.
