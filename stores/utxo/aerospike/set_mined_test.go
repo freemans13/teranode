@@ -857,6 +857,8 @@ func TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup(t *testing.T) {
 			require.ErrorIs(t, err, errors.ErrStorageError)
 			require.ErrorContains(t, err, tc.cleanup)
 
+			require.False(t, utxo.SetMinedOnlyMissing(err), "an extra record may still be locked, so the error must not say only records are missing")
+
 			if tc.sibling {
 				require.ErrorContains(t, err, missing.String(), "the sibling's failure must survive the cleanup's")
 			}
@@ -954,6 +956,52 @@ func processBatchResultsWithFailedFollowUps(t *testing.T, fail func(*aerospike.B
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.ErrorContains(t, err, "IncrementSpentRecordsMulti")
 	require.ErrorContains(t, err, "SetDAHForChildRecordsMulti")
+}
+
+// The Lua route's error says only records are missing when every failure is a missing record and its
+// follow-up writes all finished, and not beside any other failure.
+func TestProcessBatchResultsForSetMinedMarksOnlyMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		timedOut     bool // a second record times out
+		failFollowUp bool // a second record's follow-up write fails
+		onlyMissing  bool
+	}{
+		{name: "a missing record alone", onlyMissing: true},
+		{name: "a missing record beside a timed-out one", timedOut: true},
+		{name: "a missing record beside a failed follow-up write", failFollowUp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStoreForSetMinedExpressions(t)
+			s.batchOperateFn = errorOperate()
+
+			missing := &chainhash.Hash{0xA1}
+			missingRec := newFakeBatchWrite(t, missing)
+			missingRec.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
+
+			records, hashes := []aerospike.BatchRecordIfc{missingRec}, []*chainhash.Hash{missing}
+
+			other := &chainhash.Hash{0xA2}
+			otherRec := newFakeBatchWrite(t, other)
+
+			switch {
+			case tc.timedOut:
+				otherRec.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+			case tc.failFollowUp:
+				otherRec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+					LuaSuccess.String(): map[interface{}]interface{}{"status": "OK", "signal": string(LuaSignalAllSpent)},
+				}}
+			}
+
+			if tc.timedOut || tc.failFollowUp {
+				records, hashes = append(records, otherRec), append(hashes, other)
+			}
+
+			_, _, err := s.processBatchResultsForSetMined(context.Background(), records, hashes, utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100})
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.Equal(t, tc.onlyMissing, utxo.SetMinedOnlyMissing(err), "%v", err)
+		})
+	}
 }
 
 // timeoutEveryRecord reports the batch as sent and every record in it as timed out.

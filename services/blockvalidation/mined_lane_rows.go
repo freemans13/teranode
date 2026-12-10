@@ -60,9 +60,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	return nil
 }
 
-// markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row insert: when the insert
-// failed and the block's lane map rows are already stored at mined_set generation 0, it sets mined_set
-// and reports that it did. The mined write before the insert succeeded, so every record is marked.
+// markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row step: when the step
+// failed (a lane bitmaps read not done in time, rows that cannot be built, or the insert) and the
+// block's lane map rows are already stored at mined_set generation 0, it sets mined_set and reports
+// that it did. The mined write before the row step succeeded, so every record is marked.
 // The membership check does not run for a block marked this way.
 func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
 	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
@@ -78,12 +79,12 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 }
 
 // markMinedAfterIncompleteWrite is the stored-rows shortcut at the mined write. It runs only when the
-// write left records unmarked and found nothing else (model.MinedWriteIncompleteKey): the batches that
-// succeeded hold no transaction already on our chain, and the check against older blocks ran. It sets
-// mined_set when all of these hold, and reports whether it did:
+// only records the write left unmarked are ones that do not exist, and it found nothing else
+// (model.MinedWriteIncompleteKey): every other record was marked in full, its extra records unlocked,
+// the batches that succeeded hold no transaction already on our chain, and the check against older
+// blocks ran. It sets mined_set when all of these hold, and reports whether it did:
 //   - the block's lane map rows are stored at mined_set generation 0;
-//   - every record of the block carries the block's id (ids[0]), the failed batches' included, and
-//     none is locked;
+//   - every record of the block carries the block's id (ids[0]), the failed batches' included;
 //   - no record names a block id that no stored block holds, which is a heal cut part way;
 //   - no record names a block on our chain other than the block itself.
 //
@@ -92,22 +93,17 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 // too: a block of only such transactions, or one whose records were all pruned, is marked on its
 // rows. queried is the ids the mined write's check against older blocks asked about. An error from
 // its own reads is returned for the caller to log; the block is then left to the failure path, as
-// when a condition does not hold. Only setMinedRequeueError is the run's own result.
+// when a condition does not hold. The mined_set write's own failures, setMinedRequeueError and
+// storedRowsMarkError, are the run's result. The caller does not call it at strict lane input.
 func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, ids, queried []uint32) (bool, error) {
 	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
 	if err != nil || !stored {
 		return false, err
 	}
 
-	existing, carried, _, _, locked, err := u.countMissingRecords(ctx, block)
+	existing, carried, _, _, err := u.countMissingRecords(ctx, block)
 	if err != nil {
 		return false, errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records carry", block.Hash().String(), err)
-	}
-
-	// The heal creates records locked, and only the mined write unlocks them; a record locked by
-	// conflict processing is not ours to judge. Marked here, the block would never unlock either.
-	if locked > 0 {
-		return false, nil
 	}
 
 	// Rows at generation 0 mean an earlier step marked every record with the block's id. A record
