@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,4 +104,37 @@ func TestSpendGivesAConflictingAndALockedInputEachAnErrorOfItsOwn(t *testing.T) 
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrTxConflicting), "got %v", spends[0].Err)
 	require.False(t, errors.Is(spends[0].Err, errors.ErrTxLocked), "a later conflicting spend reads as locked: %v", spends[0].Err)
+}
+
+// TestIdentOnlyLockRefusesACreateLockedParentAsLocked: with the lockIdentOnly prototype on, a
+// transaction created locked keeps the bit on its identity row only, and a spend of its output
+// and GetSpend must still report it locked, since callers treat locked as retryable.
+func TestIdentOnlyLockRefusesACreateLockedParentAsLocked(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+	s.lockIdentOnly = true
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parent := mkTx(t, 2, 31_000)
+	_, err := s.Create(ctx, parent, 100, utxo.WithLocked(true))
+	require.NoError(t, err)
+	require.Zero(t, utxoFlagsOf(t, s, ctx, parent, 0)&FlagLocked, "the UTXO row must not carry the create-time lock")
+
+	child := spendParentTx(t, parent, nil, 1_000, 0)
+
+	_, err = spendOnly(ctx, s, child, 101)
+	require.ErrorIs(t, err, errors.ErrTxLocked)
+
+	utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+	require.NoError(t, err)
+
+	resp, err := s.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_LOCKED), resp.Status)
+
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, false))
+
+	_, err = spendOnly(ctx, s, child, 101)
+	require.NoError(t, err)
 }

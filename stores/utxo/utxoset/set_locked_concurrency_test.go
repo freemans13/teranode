@@ -4,9 +4,11 @@ import (
 	"math/rand"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -292,5 +294,71 @@ func TestSetLockedConcurrentWithUnspendLeavesEveryCoinAgreeingWithItsTransaction
 
 		coinLocked := utxoFlagsOf(t, s, ctx, byParent[h], 0)&FlagLocked != 0
 		require.Equal(t, got.Locked, coinLocked, "the restored coin of %s disagrees with its transaction's lock", h)
+	}
+}
+
+// TestIdentOnlyLockSerialisesALockWithASpend pins, with the lockIdentOnly prototype on, that a
+// lock and a spend of the same transaction's output wait for each other in either order, so a
+// spend never commits after a SetLocked(true) that has already returned.
+func TestIdentOnlyLockSerialisesALockWithASpend(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	for _, spendFirst := range []bool{true, false} {
+		t.Run(map[bool]string{true: "spend holds, lock waits", false: "lock holds, spend waits and is refused"}[spendFirst], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+			s.lockIdentOnly = true
+			require.NoError(t, s.SetBlockHeight(100))
+
+			parent := mkTx(t, 2, 30_000)
+			_, err := s.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			child := spendParentTx(t, parent, nil, 1_000, 0)
+			parentHash := []chainhash.Hash{*parent.TxIDChainHash()}
+
+			dbTx, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			defer func() { _ = dbTx.Rollback(ctx) }()
+
+			done := make(chan error, 1)
+
+			if spendFirst {
+				require.NoError(t, s.ensureSpendJournalPartition(ctx, 101))
+
+				spends, err := s.spendIn(ctx, dbTx, child, 101)
+				require.NoError(t, err)
+				require.NoError(t, spends[0].Err)
+
+				go func() { done <- s.setLockedDirect(ctx, parentHash, true) }()
+			} else {
+				require.NoError(t, s.setLockedIn(ctx, dbTx, parentHash, true))
+
+				go func() {
+					_, err := spendOnly(ctx, s, child, 101)
+					done <- err
+				}()
+			}
+
+			require.Eventually(t, func() bool {
+				var waiting int
+
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+					 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0`).Scan(&waiting))
+
+				return waiting > 0
+			}, 5*time.Second, 20*time.Millisecond, "the second operation did not wait for the first")
+
+			require.NoError(t, dbTx.Commit(ctx))
+
+			err = <-done
+			if spendFirst {
+				require.NoError(t, err)
+				return
+			}
+
+			require.Error(t, err)
+			require.ErrorIs(t, err, errors.ErrTxLocked, "a spend refused by a lock must say locked, which callers retry")
+		})
 	}
 }

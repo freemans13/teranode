@@ -3,6 +3,7 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"strconv"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
@@ -119,6 +120,12 @@ SELECT 'spent'::text, j.flags, j.spending_txid, j.spending_vin, j.hash_override,
  WHERE j.ukey = $2 AND j.txid = $3
  LIMIT 1`
 
+// getSpendIdentLockSQL is getSpendSQL for the lockIdentOnly prototype: a live UTXO reports its
+// transaction's identity-row lock as its own.
+var getSpendIdentLockSQL = laneStatement(getSpendSQL, "SELECT 'live'::text, u.flags,",
+	"SELECT 'live'::text, u.flags | COALESCE((SELECT i.flags & "+strconv.Itoa(int(FlagLocked))+"::smallint FROM tx_ident i\n"+
+		"                                         WHERE i.leaf = $1 AND i.txid = $3), 0::smallint),")
+
 // GetSpend reports whether an outpoint is unspent, frozen, or spent.
 func (s *Store) GetSpend(ctx context.Context, sp *utxo.Spend) (*utxo.SpendResponse, error) {
 	if sp == nil || sp.TxID == nil {
@@ -127,7 +134,12 @@ func (s *Store) GetSpend(ctx context.Context, sp *utxo.Spend) (*utxo.SpendRespon
 
 	ukey := Pack(sp.TxID[:], sp.Vout)
 
-	rows, err := s.pool.Query(ctx, getSpendSQL, LeafFor(sp.TxID[:]), ukey, sp.TxID[:])
+	stmt := getSpendSQL
+	if s.lockIdentOnly {
+		stmt = getSpendIdentLockSQL
+	}
+
+	rows, err := s.pool.Query(ctx, stmt, LeafFor(sp.TxID[:]), ukey, sp.TxID[:])
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][GetSpend]", err)
 	}

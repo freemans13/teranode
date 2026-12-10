@@ -448,9 +448,13 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 	}
 
 	stmt := spendJournalSQL
-	if s.laneCoinColumn {
+
+	switch {
+	case s.laneCoinColumn && s.lockIdentOnly:
+		stmt = spendJournalIdentLockLaneSQL
+	case s.laneCoinColumn:
 		stmt = spendJournalLaneSQL
-	} else if s.lockIdentOnly {
+	case s.lockIdentOnly:
 		stmt = spendJournalIdentLockSQL
 	}
 
@@ -543,7 +547,12 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 // existed" from "exists but is not yet spendable", and the validator behaves differently for
 // each.
 func (s *Store) classifyPlanMisses(ctx context.Context, q pgx.Tx, p *spendPlan, done map[int32]struct{}) error {
-	rows, err := q.Query(ctx, classifySQL, p.leaves, p.ukeys, p.txids, p.idx)
+	classify := classifySQL
+	if s.lockIdentOnly {
+		classify = classifyIdentLockSQL
+	}
+
+	rows, err := q.Query(ctx, classify, p.leaves, p.ukeys, p.txids, p.idx)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] classify", err)
 	}

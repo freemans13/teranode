@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -64,6 +65,12 @@ const classifySQL = `
 SELECT k.vin, u.flags, u.spendable_from, u.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
   JOIN utxo u ON u.leaf = k.leaf AND u.ukey = k.ukey AND u.txid = k.txid`
+
+// classifyIdentLockSQL is classifySQL for the lockIdentOnly prototype: the identity row's locked
+// bit counts as the UTXO's, since a create-time lock is written there only.
+var classifyIdentLockSQL = laneStatement(classifySQL, "SELECT k.vin, u.flags,",
+	"SELECT k.vin, u.flags | COALESCE((SELECT i.flags & "+strconv.Itoa(int(FlagLocked))+"::smallint FROM tx_ident i\n"+
+		"                                  WHERE i.leaf = k.leaf AND i.txid = k.txid), 0::smallint),")
 
 // spendIn consumes every input of tx, inside a caller-supplied database transaction.
 //
