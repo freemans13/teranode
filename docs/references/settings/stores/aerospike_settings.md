@@ -33,6 +33,7 @@ Aerospike is a high-performance NoSQL database used as a backend for Teranode's 
 | StatsRefreshDuration | time.Duration | 5s | aerospike_statsRefresh | Statistics refresh interval |
 | EnableClientMetrics | bool | true | aerospike_enable_client_metrics | Gate the `client.Stats()` polling goroutine |
 | Debug | bool | false | aerospike_debug | Enable Aerospike debug logging |
+| LogRetryCauses | bool | false | aerospike_logRetryCauses | Count and log why the Aerospike client retried a command |
 
 ## Configuration Dependencies
 
