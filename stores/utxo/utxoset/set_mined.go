@@ -3,12 +3,16 @@ package utxoset
 import (
 	"context"
 	"slices"
+	"strings"
+	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // recordMinedSQL records that one block contains each listed transaction: one containment row
@@ -494,6 +498,25 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 // fork block followed by a main-chain block produces it, and block assembly's load fix-up
 // repairs it.
 func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo) (quiet bool, err error) {
+	if !s.minedCopy {
+		return s.recordMinedOnce(ctx, txids, info, false)
+	}
+
+	quiet, err = s.recordMinedOnce(ctx, txids, info, true)
+
+	// A unique violation in the COPY aborts the database transaction, so the fallback is a fresh
+	// one on the ON CONFLICT statement, which absorbs whatever row the COPY collided with.
+	if isUniqueViolation(err) {
+		minedCopyFallbacks.Add(1)
+
+		return s.recordMinedOnce(ctx, txids, info, false)
+	}
+
+	return quiet, err
+}
+
+// recordMinedOnce is one attempt of recordMined; useCopy takes the minedCopy prototype's path.
+func (s *Store) recordMinedOnce(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, useCopy bool) (quiet bool, err error) {
 	if err := s.ensureTxMinedPartition(ctx, info.BlockHeight); err != nil {
 		if info.OnLongestChain {
 			return false, err
@@ -520,6 +543,14 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 	}
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	// The per-transaction locks first and then the fence, the order creates take them in
+	// (runMinedPlan), so the stamp's exclusive fence request cannot close a cycle.
+	if useCopy {
+		if err := s.lockTxids(ctx, dbTx, txids); err != nil {
+			return false, err
+		}
+	}
 
 	fence, err := s.takeFenceShared(ctx, dbTx)
 	if err != nil {
@@ -569,7 +600,11 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 	}
 
 	for _, g := range leafGroups(txids) {
-		if insert {
+		if insert && useCopy {
+			if err := s.copyMined(ctx, dbTx, g.leaf, g.txids, info, floor); err != nil {
+				return false, err
+			}
+		} else if insert {
 			if _, err := dbTx.Exec(ctx, s.recordMinedForm(), g.leaf, g.txids,
 				int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor); err != nil { //nolint:gosec // heights and ids fit
 				return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
@@ -963,4 +998,106 @@ func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, l
 	}
 
 	return out, nil
+}
+
+// minedCopyFallbacks counts recordMined calls whose COPY hit a unique violation and were rerun on
+// the ON CONFLICT statement.
+var minedCopyFallbacks atomic.Int64
+
+// recordMinedBeforeCopy is a test seam, run between the minedCopy probe and its COPY.
+var recordMinedBeforeCopy func(ctx context.Context, txids [][]byte)
+
+// recordMinedProbe turns a recordMined statement into the minedCopy prototype's probe: its SELECT,
+// limited to the transactions with no containment row for this block yet. It returns the probe
+// and the INSERT's column list.
+func recordMinedProbe(stmt string) (string, []string) {
+	const head = "INSERT INTO tx_mined ("
+
+	start := strings.Index(stmt, head)
+	end := strings.Index(stmt, ")\nSELECT k.txid")
+	conflict := strings.Index(stmt, "ON CONFLICT (txid, mined_height, block_id) DO NOTHING")
+
+	if start < 0 || end < 0 || conflict < 0 {
+		panic("utxoset: recordMined statement has an unexpected shape")
+	}
+
+	cols := strings.Split(stmt[start+len(head):end], ",")
+	for i := range cols {
+		cols[i] = strings.TrimSpace(cols[i])
+	}
+
+	probe := stmt[end+2:conflict] +
+		"WHERE NOT EXISTS (SELECT 1 FROM tx_mined x\n" +
+		"                   WHERE x.txid = k.txid AND x.mined_height = $3::int AND x.block_id = $4::int)"
+
+	return probe, cols
+}
+
+// copyMined is the minedCopy prototype's containment insert: probe for the rows this block still
+// needs, then COPY them. The caller holds every listed transaction's advisory lock.
+func (s *Store) copyMined(ctx context.Context, dbTx pgx.Tx, leaf int16, txids [][]byte, info utxo.MinedBlockInfo, floor int32) error {
+	seen := make(map[string]struct{}, len(txids))
+	unique := make([][]byte, 0, len(txids))
+
+	for _, id := range txids {
+		if _, ok := seen[string(id)]; !ok {
+			seen[string(id)] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+
+	probe, cols := recordMinedProbe(s.recordMinedForm())
+
+	rows, err := dbTx.Query(ctx, probe, leaf, unique,
+		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor) //nolint:gosec // heights and ids fit
+	if err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe", err)
+	}
+
+	var out [][]any
+
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			rows.Close()
+			return errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe scan", err)
+		}
+
+		out = append(out, vals)
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe rows", err)
+	}
+
+	if recordMinedBeforeCopy != nil {
+		recordMinedBeforeCopy(ctx, unique)
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+
+	if _, err := dbTx.CopyFrom(ctx, pgx.Identifier{"tx_mined"}, cols, pgx.CopyFromRows(out)); err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] record mined copy", err)
+	}
+
+	return nil
+}
+
+// isUniqueViolation reports SQLSTATE 23505, checked on the message too for the reason isDeadlock
+// gives: the storage-error wrapper drops the *pgconn.PgError.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
+	}
+
+	return strings.Contains(err.Error(), "(SQLSTATE 23505)")
 }

@@ -847,6 +847,8 @@ func applyProtoSwitches(s *Store, list string) {
 			s.lockIdentOnly = true
 		case "journal":
 			s.journalCopy = true
+		case "mined":
+			s.minedCopy = true
 		}
 	}
 }

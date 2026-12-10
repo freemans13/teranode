@@ -796,6 +796,8 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 		s.lockIdentOnly = os.Getenv("THROUGHPUT_LOCK_IDENT_ONLY") == "1"
 		// THROUGHPUT_JOURNAL_COPY=1 writes the spend journal by COPY (prototype).
 		s.journalCopy = os.Getenv("THROUGHPUT_JOURNAL_COPY") == "1"
+		// THROUGHPUT_MINED_COPY=1 writes containment rows by COPY behind advisory locks (prototype).
+		s.minedCopy = os.Getenv("THROUGHPUT_MINED_COPY") == "1"
 		// THROUGHPUT_IDENT_FILLFACTOR leaves room on tx_ident pages so its updates can stay HOT.
 		if ff := tpEnvInt("THROUGHPUT_IDENT_FILLFACTOR", 0); ff > 0 {
 			for leaf := 0; leaf < NumLeaves; leaf++ {

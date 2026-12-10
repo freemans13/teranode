@@ -62,6 +62,10 @@ type Store struct {
 	// COPY in the same database transaction, instead of inserting them inside the DELETE.
 	journalCopy bool
 
+	// minedCopy is a prototype switch: SetMinedMulti takes the per-transaction advisory locks,
+	// probes for the containment rows a block still needs and writes them by COPY.
+	minedCopy bool
+
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
 	// then does ParentOutputsForValidation read each parent's own position, and does the store
 	// count lane position coverage.

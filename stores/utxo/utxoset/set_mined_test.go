@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -481,4 +482,53 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	got, err := s.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err)
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
+}
+
+// TestMinedCopyFallsBackWhenTheCopyCollides pins the minedCopy prototype's fallback: a containment
+// row that appears between the probe and the COPY (a writer without the advisory lock) is still
+// there on the rerun, which must absorb it, and a hash listed twice must not reach the COPY twice.
+func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	for _, collide := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a row planted before the copy", false: "a hash listed twice"}[collide], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+			s.minedCopy = true
+
+			tx := mkTx(t, 1, 32_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			h := tx.TxIDChainHash()
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			if collide {
+				recordMinedBeforeCopy = func(ctx context.Context, _ [][]byte) {
+					plantMined(t, s, ctx, h[:], info.BlockID, info.BlockHeight, uint32(info.SubtreeIdx)) //nolint:gosec // a small test index
+				}
+
+				t.Cleanup(func() { recordMinedBeforeCopy = nil })
+			}
+
+			before := minedCopyFallbacks.Load()
+
+			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{h, h}, info)
+			require.NoError(t, err)
+
+			wantFallbacks := int64(0)
+			if collide {
+				wantFallbacks = 1
+			}
+
+			require.Equal(t, wantFallbacks, minedCopyFallbacks.Load()-before)
+
+			var rows int
+
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined
+				 WHERE txid = $1 AND mined_height = $2 AND block_id = $3`,
+				h[:], int32(info.BlockHeight), int32(info.BlockID)).Scan(&rows))
+			require.Equal(t, 1, rows)
+			require.Nil(t, markerOf(t, s, ctx, tx), "the mine must still clear the unmined marker")
+		})
+	}
 }
