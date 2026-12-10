@@ -546,7 +546,7 @@ func (s *Store) recordMinedOnce(ctx context.Context, txids [][]byte, info utxo.M
 
 	// The per-transaction locks first and then the fence, the order creates take them in
 	// (runMinedPlan), so the stamp's exclusive fence request cannot close a cycle.
-	if useCopy {
+	if useCopy && !s.minedCopyNoLock {
 		if err := s.lockTxids(ctx, dbTx, txids); err != nil {
 			return false, err
 		}

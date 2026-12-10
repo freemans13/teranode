@@ -751,6 +751,8 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	cpuAfter := tpReadCPU()
 	waitSummary := waits()
 
+	t.Logf("[mined-copy] fallbacks=%d", minedCopyFallbacks.Load())
+
 	if cpuBefore > 0 && cpuAfter > cpuBefore && measuredOps > 0 {
 		t.Logf("[cpu] workers=%d tx=%d db_cpu_us_per_tx=%.1f db_cores=%.2f", numWorkers, measuredOps,
 			float64(cpuAfter-cpuBefore)/float64(measuredOps),
@@ -806,6 +808,8 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 		s.journalCopy = os.Getenv("THROUGHPUT_JOURNAL_COPY") == "1"
 		// THROUGHPUT_MINED_COPY=1 writes containment rows by COPY behind advisory locks (prototype).
 		s.minedCopy = os.Getenv("THROUGHPUT_MINED_COPY") == "1"
+		// THROUGHPUT_MINED_NOLOCK=1 drops the advisory locks from the mined copy (prototype).
+		s.minedCopyNoLock = os.Getenv("THROUGHPUT_MINED_NOLOCK") == "1"
 		// THROUGHPUT_CLAIM_COPY=1 writes identity rows by COPY after a probe (prototype).
 		s.claimCopy = os.Getenv("THROUGHPUT_CLAIM_COPY") == "1"
 		require.False(t, s.claimCopy && s.laneColumn, "the claim-copy prototype has no lane form, so it would be skipped")

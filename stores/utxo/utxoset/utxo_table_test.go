@@ -855,6 +855,8 @@ func applyProtoSwitches(s *Store, list string) {
 			s.journalCopy = true
 		case "mined":
 			s.minedCopy = true
+		case "minednolock":
+			s.minedCopy, s.minedCopyNoLock = true, true
 		case "claim":
 			s.claimCopy = true
 		case "unmined":

@@ -66,6 +66,10 @@ type Store struct {
 	// probes for the containment rows a block still needs and writes them by COPY.
 	minedCopy bool
 
+	// minedCopyNoLock is a prototype switch, with minedCopy: skip the advisory locks and rely on
+	// the containment key and the unique-violation fallback alone.
+	minedCopyNoLock bool
+
 	// claimCopy is a prototype switch: the identity claim reads which rows it would insert and
 	// writes them by COPY. Databases without lane columns only.
 	claimCopy bool
