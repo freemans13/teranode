@@ -977,7 +977,7 @@ func (s *Store) runIdentPlanCopy(ctx context.Context, q querier, cp copier, p *c
 		}
 
 		row := []any{p.utxoSats[c], p.utxoHeights[c], p.utxoSpendable[c], int32(0), int32(0),
-			p.utxoLeaves[c], p.utxoFlags[c], p.utxoUkeys[c], id, p.utxoScripts[c]}
+			p.utxoLeaves[c], utxoCopyFlags(s.lockIdentOnly, p.utxoFlags[c]), p.utxoUkeys[c], id, p.utxoScripts[c]}
 		if withLane {
 			row = append(row, lanePos)
 		}
@@ -1439,4 +1439,14 @@ func (s *Store) failBatchWith(items []*createItem, err error, burnReason string)
 	for _, item := range items {
 		item.done <- createResult{err: err, burnReason: burnReason}
 	}
+}
+
+// utxoCopyFlags is the UTXO row's flags as the COPY path writes them: with lockIdentOnly the
+// locked bit lives on the identity row only.
+func utxoCopyFlags(lockIdentOnly bool, flags int16) int16 {
+	if lockIdentOnly {
+		return flags &^ FlagLocked
+	}
+
+	return flags
 }

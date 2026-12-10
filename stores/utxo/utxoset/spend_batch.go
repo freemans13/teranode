@@ -450,6 +450,8 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 	stmt := spendJournalSQL
 	if s.laneCoinColumn {
 		stmt = spendJournalLaneSQL
+	} else if s.lockIdentOnly {
+		stmt = spendJournalIdentLockSQL
 	}
 
 	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx,

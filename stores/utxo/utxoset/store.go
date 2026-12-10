@@ -54,6 +54,10 @@ type Store struct {
 	// claim-then-COPY (runIdentPlanCopy). Prototype switch, for measuring the two side by side.
 	createNoCopy bool
 
+	// lockIdentOnly is a prototype switch: an identity create writes its UTXO rows without the
+	// locked bit, and the spend checks the parent's identity row for it instead.
+	lockIdentOnly bool
+
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
 	// then does ParentOutputsForValidation read each parent's own position, and does the store
 	// count lane position coverage.

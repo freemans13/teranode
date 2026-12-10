@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -802,3 +803,12 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 
 	return copied, nil
 }
+
+// spendJournalIdentLockSQL is spendJournalSQL for the lockIdentOnly prototype: a spend that
+// honours the locked bit also refuses when the parent's identity row carries it.
+var spendJournalIdentLockSQL = laneStatement(spendJournalSQL,
+	"AND u.spendable_from <= k.spent_height\n",
+	"AND u.spendable_from <= k.spent_height\n"+
+		"       AND ((k.mask & "+strconv.Itoa(int(FlagLocked))+"::smallint) = 0 OR NOT EXISTS (\n"+
+		"             SELECT 1 FROM tx_ident i WHERE i.leaf = k.leaf AND i.txid = k.txid\n"+
+		"                AND (i.flags & "+strconv.Itoa(int(FlagLocked))+"::smallint) <> 0))\n")

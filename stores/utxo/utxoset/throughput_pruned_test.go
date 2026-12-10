@@ -792,6 +792,15 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 		s, stop := tpNewStore(t, dsn)
 		// THROUGHPUT_CREATE_COPY=0 measures the single-statement identity create, for comparison.
 		s.createNoCopy = os.Getenv("THROUGHPUT_CREATE_COPY") == "0"
+		// THROUGHPUT_LOCK_IDENT_ONLY=1 keeps the locked bit on the identity row only (prototype).
+		s.lockIdentOnly = os.Getenv("THROUGHPUT_LOCK_IDENT_ONLY") == "1"
+		// THROUGHPUT_IDENT_FILLFACTOR leaves room on tx_ident pages so its updates can stay HOT.
+		if ff := tpEnvInt("THROUGHPUT_IDENT_FILLFACTOR", 0); ff > 0 {
+			for leaf := 0; leaf < NumLeaves; leaf++ {
+				_, err := s.pool.Exec(context.Background(), fmt.Sprintf("ALTER TABLE tx_ident_l%d SET (fillfactor = %d)", leaf, ff))
+				require.NoError(t, err)
+			}
+		}
 		samples := tpRunValidator(t, s, w, cfg, statPool)
 		stop()
 
