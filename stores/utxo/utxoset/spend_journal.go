@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -821,3 +822,51 @@ var (
 	spendJournalIdentLockSQL     = withIdentLock(spendJournalSQL)
 	spendJournalIdentLockLaneSQL = withIdentLock(spendJournalLaneSQL)
 )
+
+// spendDeleteForm is a spend statement for the journalCopy prototype: the DELETE alone, returning
+// the caller's columns first and then the journal row's, which runSpendPlan writes by COPY in the
+// same database transaction.
+func spendDeleteForm(stmt string, lanes bool) string {
+	cut := strings.Index(stmt, ",\njournal AS (")
+	if cut < 0 {
+		panic("utxoset: spend statement has no journal arm")
+	}
+
+	out := stmt[:cut] + "\nSELECT d.vin, d.satoshis, d.script, d.hash_override"
+	if lanes {
+		out += ", d.lane_position"
+	}
+
+	return out + ",\n       d.spent_height, d.spending_vin, d.created_height, d.spendable_from, d.flags,\n" +
+		"       d.mined_height, d.block_id, d.ukey, d.txid, d.spending_txid\n  FROM del d"
+}
+
+var (
+	spendJournalCopyColumns = []string{"spent_height", "spending_vin", "satoshis", "created_height", "spendable_from",
+		"flags", "mined_height", "block_id", "ukey", "txid", "spending_txid", "script", "hash_override"}
+	spendJournalCopyLaneColumns = append(append([]string{}, spendJournalCopyColumns...), "lane_position")
+)
+
+// spendJournalRow is the part of a journal row the DELETE returns after the caller's columns.
+type spendJournalRow struct {
+	spentHeight, spendingVin, createdHeight, spendableFrom int32
+	flags                                                  int16
+	minedHeight, blockID                                   *int32
+	ukey                                                   [16]byte
+	txid, spendingTxid                                     []byte
+}
+
+func (r *spendJournalRow) dest() []any {
+	return []any{&r.spentHeight, &r.spendingVin, &r.createdHeight, &r.spendableFrom, &r.flags,
+		&r.minedHeight, &r.blockID, &r.ukey, &r.txid, &r.spendingTxid}
+}
+
+func (r *spendJournalRow) copyRow(satoshis int64, script, hashOverride []byte, lanePosition *int64, lanes bool) []any {
+	row := []any{r.spentHeight, r.spendingVin, satoshis, r.createdHeight, r.spendableFrom, r.flags,
+		r.minedHeight, r.blockID, r.ukey, r.txid, r.spendingTxid, script, hashOverride}
+	if lanes {
+		row = append(row, lanePosition)
+	}
+
+	return row
+}

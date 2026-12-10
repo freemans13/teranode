@@ -3,6 +3,8 @@ package utxoset
 import (
 	"context"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -123,6 +125,7 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	s, err := New(ctx, ulogger.TestLogger{}, tSettings, u)
 	require.NoError(t, err)
 
+	applyProtoSwitches(s, os.Getenv("UTXOSET_TEST_PROTO"))
 	closeOnCleanup(t, s)
 	rememberDSN(t, s, dsn)
 
@@ -833,4 +836,17 @@ func TestStorePoolDisablesJIT(t *testing.T) {
 
 	require.Equal(t, "off", jit,
 		"the store's pool must disable JIT; see the comment on the pool setup in New")
+}
+
+// applyProtoSwitches turns on the WAL prototypes named in a comma list (UTXOSET_TEST_PROTO), so
+// the whole package can run with them: identlock, journal, mined, claim, unmined.
+func applyProtoSwitches(s *Store, list string) {
+	for _, name := range strings.Split(list, ",") {
+		switch strings.TrimSpace(name) {
+		case "identlock":
+			s.lockIdentOnly = true
+		case "journal":
+			s.journalCopy = true
+		}
+	}
 }

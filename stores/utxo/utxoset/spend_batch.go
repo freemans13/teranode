@@ -458,6 +458,12 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		stmt = spendJournalIdentLockSQL
 	}
 
+	if s.journalCopy {
+		stmt = spendDeleteForm(stmt, s.laneCoinColumn)
+	}
+
+	var journal [][]any
+
 	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx,
 		p.heights, p.spenders, p.masks, p.vins)
 	if err != nil {
@@ -478,11 +484,24 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 			lanePosition *int64
 		)
 
-		var err error
+		var (
+			err  error
+			jrow spendJournalRow
+		)
+
+		dest := []any{&k, &satoshis, &script, &hashOverride}
 		if s.laneCoinColumn {
-			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &lanePosition)
-		} else {
-			err = rows.Scan(&k, &satoshis, &script, &hashOverride)
+			dest = append(dest, &lanePosition)
+		}
+
+		if s.journalCopy {
+			dest = append(dest, jrow.dest()...)
+		}
+
+		err = rows.Scan(dest...)
+
+		if err == nil && s.journalCopy {
+			journal = append(journal, jrow.copyRow(satoshis, script, hashOverride, lanePosition, s.laneCoinColumn))
 		}
 
 		if err != nil {
@@ -527,6 +546,17 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 	if err := rows.Err(); err != nil {
 		return errors.NewStorageError("[utxoset][Spend] rows", err)
+	}
+
+	if len(journal) > 0 {
+		cols := spendJournalCopyColumns
+		if s.laneCoinColumn {
+			cols = spendJournalCopyLaneColumns
+		}
+
+		if _, err := q.CopyFrom(ctx, pgx.Identifier{"spend_journal"}, cols, pgx.CopyFromRows(journal)); err != nil {
+			return errors.NewStorageError("[utxoset][Spend] journal copy", err)
+		}
 	}
 
 	if s.laneShadow {

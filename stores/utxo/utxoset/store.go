@@ -58,6 +58,10 @@ type Store struct {
 	// locked bit, and the spend checks the parent's identity row for it instead.
 	lockIdentOnly bool
 
+	// journalCopy is a prototype switch: the spend returns its journal rows and writes them by
+	// COPY in the same database transaction, instead of inserting them inside the DELETE.
+	journalCopy bool
+
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
 	// then does ParentOutputsForValidation read each parent's own position, and does the store
 	// count lane position coverage.
