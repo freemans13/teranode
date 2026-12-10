@@ -223,8 +223,8 @@ type SpendAndCreateMultiStore interface {
 // records, then their spends, then the finish. There a record that exists may not
 // have made its spends yet. Readers take an unfinished record as missing, and a
 // later combined SpendAndCreate of its transaction finishes it once that call's
-// own spends have landed. The unwind after a refused spend reads the records it
-// reverses.
+// own spends have landed. A record refused a spend stays unfinished, and the
+// fallback settles it as conflicting.
 func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	blockHeight uint32, opts ...CreateOption) ([]SpendAndCreateMultiResult, error) {
 	list, err := PrepareSpendAndCreateMulti(txs, opts...)
@@ -715,14 +715,6 @@ func (l *listLanes) parentsWritten(i int) bool {
 func (l *listLanes) created(i int, ok bool) {
 	if l != nil && ok {
 		l.wrote[i] = true
-	}
-}
-
-// unwritten records that transaction i's record, written by the first wave, was removed since, so
-// settle counts its position as burned.
-func (l *listLanes) unwritten(i int) {
-	if l != nil {
-		l.wrote[i] = false
 	}
 }
 

@@ -421,21 +421,51 @@ func TestUnspendAfterAHistoricalMatchReleasesTheOutput_Aerospike(t *testing.T) {
 	require.NoError(t, err, "a different spender can take the released output")
 }
 
-// TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike pins an open decision. The existence
-// read asks whether the call's own transaction has a record. A create-first caller (the second wave
-// of SpendAndCreateMulti, RequireParentOutputs, which creates every record before spending) has
-// written that record already, so a replay of a pruned transaction arriving that way finds it and
-// its historical match passes. Such a call carries a transaction of a block being applied, not a
-// mempool submission.
+// TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike pins an open decision: a create-first
+// caller's finished record lets its historical match pass. An unfinished record (the netted write's)
+// reads as missing, so a replay of a pruned transaction written that way is still refused.
 func TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike(t *testing.T) {
 	t.Parallel()
 
-	f := newReplayFixture(t, replayConfig{})
-	f.prune(replayPruneBlock)
+	for _, tc := range []struct {
+		name string
+		// unfinished: CreateUnfinished wrote the record; running: another kind of create still holds
+		// the creating bin on it.
+		unfinished, running bool
+	}{
+		{name: "finished"},
+		{name: "unfinished", unfinished: true},
+		{name: "another kind of create running", running: true},
+	} {
+		unfinished := tc.unfinished
 
-	_, err := f.store.Create(f.ctx, f.child, replayBlock)
-	require.NoError(t, err)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
-	require.NoError(t, err, "the record exists, so the historical match is an ordinary one")
+			f := newReplayFixture(t, replayConfig{})
+			f.prune(replayPruneBlock)
+
+			var err error
+			if unfinished {
+				_, err = f.store.CreateUnfinished(f.ctx, f.child, replayBlock)
+			} else {
+				_, err = f.store.Create(f.ctx, f.child, replayBlock)
+			}
+
+			require.NoError(t, err)
+
+			if tc.running {
+				require.NoError(t, f.client.PutBins(nil, f.childKey, aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.External.String(), true)))
+			}
+
+			_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
+			if unfinished {
+				require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "an unfinished record is no live spender")
+
+				return
+			}
+
+			require.NoError(t, err, "the record exists, so the historical match is an ordinary one")
+		})
+	}
 }

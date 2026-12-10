@@ -1370,6 +1370,34 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				return nil, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 			}
 
+			// A record marked conflicting while still unfinished is being settled
+			// (utxo.SettleRefusedUnfinished), and this call's spends landed for it. The settle is
+			// carried on, which gives every spend back, so a conflicting record owns no output.
+			// Another kind of create holding the bin (ErrTxCreating) is answered below, as on main.
+			if txMetaData.Creating && txMetaData.Conflicting {
+				ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight)
+
+				switch {
+				case errors.Is(settleErr, errors.ErrTxCreating):
+				case settleErr != nil:
+					return nil, errors.NewProcessingError("[Validate][%s] carrying on the settle of the tx's unfinished record failed", txID, settleErr)
+				case !ok:
+					return nil, errors.NewProcessingError("[Validate][%s] the tx's unfinished record was not settled", txID)
+				default:
+					// Its descendants are marked and evicted, as after the settle in the conflicting create below.
+					_, marked, setErr := utxo.MarkConflictingRecursively(decoupledCtx, v.utxoStore, []chainhash.Hash{*tx.TxIDChainHash()})
+					v.sendTxMetaDeletesToKafka(marked)
+
+					if setErr != nil {
+						return nil, errors.NewProcessingError("[Validate][%s] failed to mark the settled tx's descendants as conflicting", txID, setErr)
+					}
+
+					txMetaData.Creating = false
+
+					return txMetaData, errors.NewTxConflictingError("[Validate][%s] tx is conflicting (already exists)", txID)
+				}
+			}
+
 			// The transaction is already durably present; a resubmit is an
 			// idempotent success and must not mutate lock state. It does not
 			// re-drive the block-assembly handoff.
@@ -1511,13 +1539,34 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 						}
 
 						// An unfinished record (utxo.UnfinishedListWriter) is an above-checkpoint list's write that
-						// did not finish: it is neither this conflicting transaction nor a validated one. The
-						// block is retried, and the list's repeat unwinds or finishes it.
-						if txMetaData.Creating {
-							err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID)
-							span.RecordError(err)
+						// did not finish. Its spend was refused by a double spend, so it is settled as conflicting in
+						// place, as this transaction would be created: a half-written spender counts as a spender, as
+						// on main. A record another writer finished first is left for a retry, which meets it finished.
+						settled := false
 
-							return nil, err
+						// A record another kind of create holds (ErrTxCreating) is marked below, as on main.
+						if txMetaData.Creating {
+							ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight)
+
+							var settleFail error
+
+							switch {
+							case errors.Is(settleErr, errors.ErrTxCreating):
+							case settleErr != nil:
+								settleFail = errors.NewProcessingError("[Validate][%s] settling the tx's unfinished record as conflicting failed", txID, settleErr)
+							case !ok:
+								settleFail = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record another writer finished; not marking it conflicting", txID)
+							default:
+								settled = true
+								txMetaData.Creating = false
+								txMetaData.Conflicting = true
+							}
+
+							if settleFail != nil {
+								span.RecordError(settleFail)
+
+								return nil, settleFail
+							}
 						}
 
 						// No lane position is read here: under strict lane input a failed or missing read
@@ -1528,7 +1577,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 						// Tx already exists — ensure it and all its spending descendants are marked conflicting.
 						// NOTE: cascaded descendants may still be in the subtree processor's in-memory template
 						// until the next reset/reload — this path has no subtreeProcessor handle to evict them.
-						if !txMetaData.Conflicting {
+						// A record settled just above is conflicting already; its descendants are marked here.
+						if !txMetaData.Conflicting || settled {
 							_, marked, setErr := utxo.MarkConflictingRecursively(decoupledCtx, v.utxoStore, []chainhash.Hash{*tx.TxIDChainHash()})
 
 							// subtree validation's txmeta cache holds these as non-conflicting.
@@ -1562,6 +1612,19 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				span.RecordError(err)
 
 				return txMetaData, err
+			}
+
+			// A transaction refused this way (utxo.RefusedForEveryWriter) has no record on main. An
+			// unfinished record a list left for it (utxo.UnfinishedListWriter) is released, with its
+			// spends and its unfinished descendants, so the verdict below leaves the same state. After a
+			// double spend the record is left to its list, which settles it.
+			if utxo.RefusedForEveryWriter(spentUtxos) {
+				if _, releaseErr := utxo.ReleaseRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
+					err = errors.NewProcessingError("[Validate][%s] releasing the tx's unfinished record failed", txID, releaseErr)
+					span.RecordError(err)
+
+					return nil, err
+				}
 			}
 
 			// A double spend and nothing else: marked conflicting, so subtree validation can

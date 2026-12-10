@@ -104,6 +104,8 @@ var (
 		fields.UtxoSpendableIn,
 		fields.Conflicting,
 		fields.Creating,
+		fields.TotalExtraRecs,
+		fields.External,
 	}
 )
 
@@ -342,6 +344,14 @@ type Store struct {
 	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()
+
+	// settleAfterStep is a test-only hook that SettleUnfinished runs after each of its first two
+	// steps; nil outside tests. The settle stops there when it answers true.
+	settleAfterStep func(step int) bool
+
+	// reverseAfterProbe is a test-only hook that ReverseMissing runs after its probe found no record;
+	// nil outside tests. ReverseMissing stops there when it answers true.
+	reverseAfterProbe func(txid chainhash.Hash) bool
 
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error

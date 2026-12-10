@@ -10,7 +10,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+// IndeterminateRollbacksForTest reads the indeterminate outcome of the partial-spend rollback counter.
+func IndeterminateRollbacksForTest() float64 {
+	return testutil.ToFloat64(prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate))
+}
 
 // ConflictingIndexVerdict reports whether the conflicting index self-test has
 // finished and, if it has, whether it trusted the index.
@@ -118,12 +124,25 @@ func (s *Store) SetRollbackBeforeProbeForTest(f func()) {
 	s.rollbackBeforeProbe = f
 }
 
+// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after each of its first two
+// steps, which stops the settle there when it answers true, and clears it when given nil.
+func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
+	s.settleAfterStep = f
+}
+
+// SetReverseAfterProbeForTest installs the hook ReverseMissing runs after its probe found no record,
+// which stops it there when it answers true, and clears it when given nil.
+func (s *Store) SetReverseAfterProbeForTest(f func(txid chainhash.Hash) bool) {
+	s.reverseAfterProbe = f
+}
+
 // RollbackRequiredParentSpendsForTest runs the rollback of a failed
-// RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti)
-// that wrote the given spends. rollbackNeeded says whether its failure was a
-// validation error (utxo.IsSpendRollbackError) rather than an infrastructure one.
-func (s *Store) RollbackRequiredParentSpendsForTest(tx *bt.Tx, written []*utxo.Spend, rollbackNeeded bool) {
-	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, requireParentOutput: true, rollbackNeeded: rollbackNeeded}, "test")
+// RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti, or a
+// netted list spend when listSpend is set) that wrote the given spends. rollbackNeeded
+// says whether its failure was a validation error (utxo.IsSpendRollbackError)
+// rather than an infrastructure one.
+func (s *Store) RollbackRequiredParentSpendsForTest(tx *bt.Tx, written []*utxo.Spend, rollbackNeeded, listSpend bool) {
+	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, requireParentOutput: true, rollbackNeeded: rollbackNeeded, listSpend: listSpend}, "test")
 }
 
 // ResolveSpendCompletionsForTest resolves the answered spends of a call by tx,
