@@ -721,6 +721,7 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	samples := make([]float64, 0, cfg.reps)
 
 	walBefore := tpReadWAL(ctx, statPool)
+	cpuBefore := tpReadCPU()
 	waits := tpSampleWaits(driverCtx, statPool)
 
 	var measuredOps int64
@@ -747,7 +748,14 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	}
 
 	walAfter := tpReadWAL(ctx, statPool)
+	cpuAfter := tpReadCPU()
 	waitSummary := waits()
+
+	if cpuBefore > 0 && cpuAfter > cpuBefore && measuredOps > 0 {
+		t.Logf("[cpu] workers=%d tx=%d db_cpu_us_per_tx=%.1f db_cores=%.2f", numWorkers, measuredOps,
+			float64(cpuAfter-cpuBefore)/float64(measuredOps),
+			float64(cpuAfter-cpuBefore)/1e6/(cfg.measure.Seconds()*float64(cfg.reps)))
+	}
 
 	if measuredOps > 0 {
 		n := float64(measuredOps)
@@ -800,6 +808,7 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 		s.minedCopy = os.Getenv("THROUGHPUT_MINED_COPY") == "1"
 		// THROUGHPUT_CLAIM_COPY=1 writes identity rows by COPY after a probe (prototype).
 		s.claimCopy = os.Getenv("THROUGHPUT_CLAIM_COPY") == "1"
+		require.False(t, s.claimCopy && s.laneColumn, "the claim-copy prototype has no lane form, so it would be skipped")
 		// THROUGHPUT_UNMINED_TABLE=1 keeps the unmined marker in tx_unmined (prototype, with claim copy).
 		if os.Getenv("THROUGHPUT_UNMINED_TABLE") == "1" {
 			s.claimCopy, s.unminedTable = true, true
@@ -927,4 +936,27 @@ func tpSampleWaits(ctx context.Context, pool *pgxpool.Pool) func() string {
 		stop()
 		return <-done
 	}
+}
+
+// tpReadCPU reads usage_usec from the cgroup cpu.stat file named by THROUGHPUT_PG_CPUSTAT (the
+// database container's), or 0 when it is unset or unreadable.
+func tpReadCPU() int64 {
+	path := os.Getenv("THROUGHPUT_PG_CPUSTAT")
+	if path == "" {
+		return 0
+	}
+
+	raw, err := os.ReadFile(path) //nolint:gosec // a bench knob naming a cgroup file
+	if err != nil {
+		return 0
+	}
+
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "usage_usec "); ok {
+			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			return n
+		}
+	}
+
+	return 0
 }
