@@ -800,6 +800,13 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 		s.minedCopy = os.Getenv("THROUGHPUT_MINED_COPY") == "1"
 		// THROUGHPUT_CLAIM_COPY=1 writes identity rows by COPY after a probe (prototype).
 		s.claimCopy = os.Getenv("THROUGHPUT_CLAIM_COPY") == "1"
+		// THROUGHPUT_UNMINED_TABLE=1 keeps the unmined marker in tx_unmined (prototype, with claim copy).
+		if os.Getenv("THROUGHPUT_UNMINED_TABLE") == "1" {
+			s.claimCopy, s.unminedTable = true, true
+
+			_, err := s.pool.Exec(context.Background(), unminedTableDDL)
+			require.NoError(t, err)
+		}
 		// THROUGHPUT_IDENT_FILLFACTOR leaves room on tx_ident pages so its updates can stay HOT.
 		if ff := tpEnvInt("THROUGHPUT_IDENT_FILLFACTOR", 0); ff > 0 {
 			for leaf := 0; leaf < NumLeaves; leaf++ {

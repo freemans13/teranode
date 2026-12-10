@@ -1526,6 +1526,7 @@ func (s *Store) claimByCopy(ctx context.Context, q querier, cp copier, p *create
 
 	var (
 		idents  [][]any
+		unmined [][]any
 		claimed = make(map[int32]struct{}, len(p.owner))
 		taken   = make(map[string]struct{}, len(p.owner))
 	)
@@ -1545,7 +1546,17 @@ func (s *Store) claimByCopy(ctx context.Context, q querier, cp copier, p *create
 		}
 
 		taken[string(vals[2].([]byte))] = struct{}{}
-		idents = append(idents, vals[1:])
+
+		row := vals[1:]
+
+		// unminedTable: the marker goes to its own table and the identity row keeps NULL, which
+		// the partial off-chain index does not hold.
+		if s.unminedTable && row[3] != nil {
+			unmined = append(unmined, []any{row[0], row[1], row[3]})
+			row[3] = nil
+		}
+
+		idents = append(idents, row)
 	}
 
 	rows.Close()
@@ -1557,6 +1568,12 @@ func (s *Store) claimByCopy(ctx context.Context, q querier, cp copier, p *create
 	if len(idents) > 0 {
 		if _, err := cp.CopyFrom(ctx, pgx.Identifier{"tx_ident"}, txIdentCopyColumns, pgx.CopyFromRows(idents)); err != nil {
 			return nil, errors.NewStorageError("[utxoset][Create] claim copy", err)
+		}
+	}
+
+	if len(unmined) > 0 {
+		if _, err := cp.CopyFrom(ctx, pgx.Identifier{"tx_unmined"}, []string{"leaf", "txid", "since"}, pgx.CopyFromRows(unmined)); err != nil {
+			return nil, errors.NewStorageError("[utxoset][Create] unmined copy", err)
 		}
 	}
 

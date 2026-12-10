@@ -70,6 +70,11 @@ type Store struct {
 	// writes them by COPY. Databases without lane columns only.
 	claimCopy bool
 
+	// unminedTable is a prototype switch, with claimCopy: the unmined marker of a transaction created
+	// through the identity path lives in tx_unmined instead of tx_ident.off_chain_since, and the
+	// mine deletes it there. Only the create and mine paths are converted.
+	unminedTable bool
+
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
 	// then does ParentOutputsForValidation read each parent's own position, and does the store
 	// count lane position coverage.

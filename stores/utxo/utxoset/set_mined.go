@@ -615,7 +615,12 @@ func (s *Store) recordMinedOnce(ctx context.Context, txids [][]byte, info utxo.M
 			continue
 		}
 
-		if _, err := dbTx.Exec(ctx, clearMarkerSQL, g.leaf, g.txids); err != nil {
+		clear := clearMarkerSQL
+		if s.unminedTable {
+			clear = clearUnminedSQL
+		}
+
+		if _, err := dbTx.Exec(ctx, clear, g.leaf, g.txids); err != nil {
 			return false, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
 		}
 	}
@@ -1101,3 +1106,10 @@ func isUniqueViolation(err error) bool {
 
 	return strings.Contains(err.Error(), "(SQLSTATE 23505)")
 }
+
+// clearUnminedSQL is clearMarkerSQL for the unminedTable prototype.
+const clearUnminedSQL = "DELETE FROM tx_unmined WHERE leaf = $1::smallint AND txid = ANY($2::bytea[])"
+
+// unminedTableDDL creates the unminedTable prototype's table, empty.
+const unminedTableDDL = "DROP TABLE IF EXISTS tx_unmined; " +
+	"CREATE TABLE tx_unmined (leaf SMALLINT NOT NULL, txid BYTEA NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (leaf, txid))"

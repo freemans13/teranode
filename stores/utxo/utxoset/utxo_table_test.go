@@ -126,6 +126,12 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	require.NoError(t, err)
 
 	applyProtoSwitches(s, os.Getenv("UTXOSET_TEST_PROTO"))
+
+	if s.unminedTable {
+		_, err = s.pool.Exec(ctx, unminedTableDDL)
+		require.NoError(t, err)
+	}
+
 	closeOnCleanup(t, s)
 	rememberDSN(t, s, dsn)
 
@@ -851,6 +857,9 @@ func applyProtoSwitches(s *Store, list string) {
 			s.minedCopy = true
 		case "claim":
 			s.claimCopy = true
+		case "unmined":
+			s.claimCopy = true
+			s.unminedTable = true
 		}
 	}
 }
