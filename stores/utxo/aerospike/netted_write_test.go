@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"encoding/binary"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -67,12 +68,18 @@ type nettedRecorder struct {
 	beforeCombined func(tx *bt.Tx)
 	// combinedErr, when it answers an error for a transaction, fails its combined call with it.
 	combinedErr func(tx *bt.Tx) error
+	// releaseErr, when it answers an error for a txid, fails its ReleaseUnfinished call with it.
+	releaseErr func(txid chainhash.Hash) error
+	// unfitting, when set, is a transaction whose record the store answers it cannot write unfinished.
+	unfitting *chainhash.Hash
 	// beforeClaims runs before the claim call, with its arguments.
 	beforeClaims func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool)
 	// beforeReverse runs before each ReverseMissing call, with its context and transaction.
 	beforeReverse func(ctx context.Context, txid chainhash.Hash)
 	// unchecked collects what the list reported as left unchecked for a release.
 	unchecked []chainhash.Hash
+	// burned counts the lane positions the list reported burned, by reason.
+	burned map[string]int
 
 	mu         sync.Mutex
 	calls      []nettedCall
@@ -227,6 +234,34 @@ func (r *nettedRecorder) ReportUncheckedReleases(txids []chainhash.Hash) {
 	r.Store.ReportUncheckedReleases(txids)
 }
 
+func (r *nettedRecorder) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, h uint32) (bool, error) {
+	if r.releaseErr != nil {
+		if err := r.releaseErr(txid); err != nil {
+			return false, err
+		}
+	}
+
+	return r.Store.ReleaseUnfinished(ctx, tx, txid, h)
+}
+
+func (r *nettedRecorder) UnfinishedRecordFits(tx *bt.Tx) bool {
+	if r.unfitting != nil && tx.TxIDChainHash().IsEqual(r.unfitting) {
+		return false
+	}
+
+	return r.Store.UnfinishedRecordFits(tx)
+}
+
+func (r *nettedRecorder) FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error {
+	if r.enter(callFinishSeen) {
+		return errKilled
+	}
+
+	defer r.record(callFinishSeen, time.Now())
+
+	return r.Store.FinishFoundUnfinished(ctx, tx, txid)
+}
+
 func (r *nettedRecorder) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, h uint32) (bool, error) {
 	if r.beforeReverse != nil {
 		r.beforeReverse(ctx, txid)
@@ -294,6 +329,18 @@ func (r *nettedRecorder) FinishUnfinished(ctx context.Context, txids []chainhash
 	defer r.record(callFinish, time.Now())
 
 	return r.Store.FinishUnfinished(ctx, txids)
+}
+
+func (r *nettedRecorder) BurnLanePositions(caller utxostore.Caller, reason string, n int) {
+	r.mu.Lock()
+	if r.burned == nil {
+		r.burned = map[string]int{}
+	}
+
+	r.burned[reason] += n
+	r.mu.Unlock()
+
+	r.Store.BurnLanePositions(caller, reason, n)
 }
 
 func killedAll(n int) []error {
@@ -651,6 +698,79 @@ func TestNettedListWrite(t *testing.T) {
 		}}, height, false)
 		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
 		requireUnspent(t, store, parent, 0)
+	})
+
+	// Lists that overlap on a record created again can both claim on it, each its own outputs.
+	t.Run("a second claim write keeps the first one's spend heights and lane positions", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1500
+
+		w := tests.BuildMultiWorkload(t, 0x07, 1, 1)
+		w.StoreRoots(t, store, height-1)
+
+		parent := w.Txs[0]
+		first, second := nettedSpendOutput(t, parent, 1), nettedSpendOutput(t, parent, 0)
+		firstLane, secondLane := lane.Pack(1, 7), lane.Pack(2, 9)
+
+		_, err := store.CreateUnfinished(ctx, parent, height)
+		require.NoError(t, err)
+
+		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 1, SpendingData: spend.NewSpendingData(first.TxIDChainHash(), 0), SpenderLanePosition: firstLane},
+		}}, height, false)
+		require.NoError(t, errs[0])
+
+		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(second.TxIDChainHash(), 0), SpenderLanePosition: secondLane},
+		}}, height+1, false)
+		require.NoError(t, errs[0])
+
+		raw := readRaw(t, client, store, parent.TxIDChainHash())
+		require.GreaterOrEqual(t, len(raw.SpendHeights), 8)
+		require.GreaterOrEqual(t, len(raw.LaneSlots), 16)
+		require.Equal(t, uint32(height+1), binary.LittleEndian.Uint32(raw.SpendHeights[0:]))
+		require.Equal(t, uint32(height), binary.LittleEndian.Uint32(raw.SpendHeights[4:]), "the first claim's height was overwritten")
+		require.Equal(t, secondLane, binary.LittleEndian.Uint64(raw.LaneSlots[0:]))
+		require.Equal(t, firstLane, binary.LittleEndian.Uint64(raw.LaneSlots[8:]), "the first claim's lane position was overwritten")
+	})
+
+	t.Run("a found record a release deletes before its finish has the repeat's spends given back", func(t *testing.T) {
+		client, store := newNettedStore(t)
+
+		// The caller ends at the same moment, and the give-back still runs.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const height = 1500
+
+		x := nettedOutside(t, 0x7e000100)
+		_, _, err := store.SpendAndCreate(ctx, x, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := nettedSpendOutput(t, x, 0)
+		tx.LockTime = 0x7e000101
+
+		_, err = store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+
+		// The repeat spends x:0 and finds T's record, which a release deletes before the finish.
+		rec := newNettedRecorder(store)
+		rec.before = map[string]func(){callFinishSeen: func() {
+			key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+			require.NoError(t, keyErr)
+
+			_, delErr := client.Delete(nil, key)
+			require.Nil(t, delErr)
+
+			cancel()
+		}}
+
+		_, spends, err := utxostore.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, rec, tx, height, utxostore.WithIgnoreLocked(true))
+		require.True(t, errors.Is(err, errors.ErrProcessing), "got %v", err)
+		require.Nil(t, spends, "spends given back are not returned as live")
+		requireUnspent(t, store, x, 0)
 	})
 
 	t.Run("a failed outside spend leaves the transaction and its descendants unfinished for the fallback", func(t *testing.T) {
@@ -1137,55 +1257,52 @@ func TestNettedListWriteRaces(t *testing.T) {
 		requireSpender(t, store, root, 0, parent, 0)
 	})
 
-	t.Run("a settle gives back a spend an earlier writer made with other previous outputs", func(t *testing.T) {
-		client, store := newNettedStore(t)
-		ctx := context.Background()
+	// Without outpoint-only spends the give-back's hash mismatches, and the stored hash gives the spend back.
+	for _, mode := range []struct {
+		seed         byte
+		outpointOnly bool
+	}{{seed: 0x55, outpointOnly: true}, {seed: 0x58}} {
+		t.Run("a settle gives back a spend an earlier writer made with other previous outputs, outpoint-only "+strconv.FormatBool(mode.outpointOnly), func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
 
-		const height = 1697
+			store.SetOutpointOnlyForTest(mode.outpointOnly)
 
-		w := deepWorkload(t, 0x55, 1, 1)
-		w.StoreRoots(t, store, height-1)
-		root := w.Txs[0]
-		_, _, err := store.SpendAndCreate(ctx, root, height)
-		require.NoError(t, err)
+			const height = 1697
 
-		both := bt.NewTx()
-		for vout := uint32(0); vout < 2; vout++ {
-			require.NoError(t, both.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: vout, LockingScript: root.Outputs[vout].LockingScript, Satoshis: root.Outputs[vout].Satoshis}))
-			both.Inputs[vout].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
-		}
-		require.NoError(t, both.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000_000))
+			w := deepWorkload(t, mode.seed, 1, 1)
+			w.StoreRoots(t, store, height-1)
+			root := w.Txs[0]
+			_, _, err := store.SpendAndCreate(ctx, root, height)
+			require.NoError(t, err)
 
-		// The first writer spends input 0 with the right previous output; a finished transaction takes output 1.
-		_, err = store.CreateUnfinished(ctx, both, height)
-		require.NoError(t, err)
-		_, err = store.SpendInputs(ctx, both, height, lane.None, []bool{true, false}, utxostore.IgnoreFlags{IgnoreLocked: true})
-		require.NoError(t, err)
-		winner := nettedSpendOutput(t, root, 1)
-		_, _, err = store.SpendAndCreate(ctx, winner, height, utxostore.WithIgnoreLocked(true))
-		require.NoError(t, err)
+			both := bt.NewTx()
+			for vout := uint32(0); vout < 2; vout++ {
+				require.NoError(t, both.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: vout, LockingScript: root.Outputs[vout].LockingScript, Satoshis: root.Outputs[vout].Satoshis}))
+				both.Inputs[vout].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
+			}
+			require.NoError(t, both.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000_000))
 
-		// The validator's route carries other satoshis for input 0, and is refused on input 1.
-		both.Inputs[0].PreviousTxSatoshis++
+			// The first writer spends input 0 with the right previous output; a finished transaction takes output 1.
+			_, err = store.CreateUnfinished(ctx, both, height)
+			require.NoError(t, err)
+			_, err = store.SpendInputs(ctx, both, height, lane.None, []bool{true, false}, utxostore.IgnoreFlags{IgnoreLocked: true})
+			require.NoError(t, err)
+			winner := nettedSpendOutput(t, root, 1)
+			_, _, err = store.SpendAndCreate(ctx, winner, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
 
-		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, both, height)
-		if !store.OutpointOnlySpendReady() {
-			// A server without the hash skip cannot give it back: the record is marked, and its spend stays.
-			require.Error(t, err)
-			require.False(t, settled)
-			require.True(t, readRaw(t, client, store, both.TxIDChainHash()).Creating)
-			requireSpender(t, store, root, 0, both, 0)
+			// The validator's route carries other satoshis for input 0, and is refused on input 1.
+			both.Inputs[0].PreviousTxSatoshis++
+
+			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, both, height)
+			require.NoError(t, err)
+			require.True(t, settled)
+			require.False(t, readRaw(t, client, store, both.TxIDChainHash()).Creating)
+			require.Equal(t, 1, readRaw(t, client, store, root.TxIDChainHash()).SpentUtxos, "only the winner's spend is left")
 			requireSpender(t, store, root, 1, winner, 0)
-
-			return
-		}
-
-		require.NoError(t, err)
-		require.True(t, settled)
-		require.False(t, readRaw(t, client, store, both.TxIDChainHash()).Creating)
-		require.Equal(t, 1, readRaw(t, client, store, root.TxIDChainHash()).SpentUtxos, "only the winner's spend is left")
-		requireSpender(t, store, root, 1, winner, 0)
-	})
+		})
+	}
 
 	t.Run("a settle gives back only the record's own spends, and leaves another kind of create alone", func(t *testing.T) {
 		client, store := newNettedStore(t)
@@ -1270,6 +1387,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		w.StoreRoots(t, store, height-1)
 
 		parent, child := w.Txs[1], w.Txs[2]
+		sibling := nettedSpendOutput(t, parent, 1)
 
 		rec := newNettedRecorder(store)
 		rec.onCall = func(kind string) {
@@ -1278,7 +1396,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 			}
 		}
 
-		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		list := append(append([]*bt.Tx{}, w.Txs...), sibling)
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), list, height, utxostore.WithIgnoreLocked(true))
 		require.NoError(t, err)
 
 		for i, r := range results {
@@ -1288,6 +1408,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
 		require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
 		requireSpender(t, store, parent, 0, child, 0)
+		requireSpender(t, store, parent, 1, sibling, 0)
 	})
 
 	t.Run("a transaction too big for one record is written after the waves", func(t *testing.T) {
@@ -1784,7 +1905,8 @@ func deepWorkload(t *testing.T, seed byte, levels, width int) *tests.MultiWorklo
 	return w
 }
 
-// A batch of the netted write ends with the call that waits for it, never later than its own timeout.
+// A netted write's batch policy has its timeouts cut to what is left of the call's deadline, and the
+// configured policy is left as it is. Only the policy values are checked, not a batch sent with them.
 func TestBoundedBatchPolicy(t *testing.T) {
 	configured := aerospike.NewBatchPolicy()
 	configured.TotalTimeout = 5 * time.Minute
@@ -1815,6 +1937,21 @@ func TestBoundedBatchPolicy(t *testing.T) {
 			require.Equal(t, 5*time.Minute, configured.TotalTimeout, "the configured policy is not changed")
 		})
 	}
+
+	t.Run("a give-back's unspend policy has no retry and timeouts cut to the deadline", func(t *testing.T) {
+		configuredWrite := aerospike.NewWritePolicy(0, 0)
+		configuredWrite.MaxRetries = 5
+		configuredWrite.TotalTimeout = 30 * time.Second
+		configuredWrite.SocketTimeout = 30 * time.Second
+
+		got := teranode_aerospike.GiveBackWritePolicy(shortCtx, configuredWrite)
+		require.Equal(t, 5, configuredWrite.MaxRetries, "the configured policy is not changed")
+		require.Zero(t, got.MaxRetries)
+		require.LessOrEqual(t, got.TotalTimeout, 2*time.Second)
+		require.Greater(t, got.TotalTimeout, time.Second)
+		require.LessOrEqual(t, got.SocketTimeout, 2*time.Second)
+		require.Greater(t, got.SocketTimeout, time.Second)
+	})
 }
 
 // A block that stopped part way leaves W's record unfinished, holding the outside coin X:0. A later
@@ -1863,10 +2000,14 @@ func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
 			require.NoError(t, aErr)
 			require.NotNil(t, wRec.Bins[fields.DeleteAtHeight.String()], "a conflicting W gets a delete height, so the pruner removes it")
 
-			// Block F is retried: W is refused at x:0, and the fallback settles it.
-			retry, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{s.r, s.p, s.w}, height, utxostore.WithIgnoreLocked(true))
+			// W was settled when it lost, so on block F's retry the pre-check finds W and R stored and
+			// drops them; the list writes P alone and finishes it.
+			require.False(t, readRaw(t, client, store, s.w.TxIDChainHash()).Creating, "W is settled when it loses")
+
+			retry, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{s.p}, height, utxostore.WithIgnoreLocked(true))
 			require.NoError(t, err)
-			require.Equal(t, utxostore.MultiTxFailed, retry[2].Status)
+			require.NoError(t, retry[0].Err)
+			require.False(t, readRaw(t, client, store, s.p.TxIDChainHash()).Creating, "P is finished")
 			requireSettles(t, client, store, s.w, height)
 			requireSpender(t, store, s.x, 0, s.t, 1)
 			requireUnspent(t, store, s.p, 0)
@@ -1879,7 +2020,7 @@ func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
 func TestSettleUnfinishedKillPoints(t *testing.T) {
 	const height = 1820
 
-	for k, stop := range []int{1, 2} {
+	for k, stop := range []int{1, 2, 3} {
 		t.Run("stopped after step "+strconv.Itoa(stop), func(t *testing.T) {
 			client, store := newNettedStore(t)
 			ctx := context.Background()
@@ -1899,8 +2040,14 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, md.Conflicting, "the mark is the first write")
 
+			tKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.t.TxIDChainHash()[:])
+			require.NoError(t, err)
+			tRec, aErr := client.Get(nil, tKey, fields.DeleteAtHeight.String())
+			require.NoError(t, aErr)
+
 			if stop == 1 {
 				requireSpender(t, store, s.q, 0, s.t, 0)
+				require.Nil(t, tRec.Bins[fields.DeleteAtHeight.String()], "a delete height stamped while T owns a spend")
 
 				qKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.q.TxIDChainHash()[:])
 				require.NoError(t, err)
@@ -1909,6 +2056,12 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 				require.Nil(t, qRec.Bins[fields.ConflictingChildren.String()], "the parents are updated after the mark")
 			} else {
 				requireUnspent(t, store, s.q, 0)
+
+				if stop == 2 {
+					require.Nil(t, tRec.Bins[fields.DeleteAtHeight.String()], "the delete height is stamped after the give-back")
+				} else {
+					require.NotNil(t, tRec.Bins[fields.DeleteAtHeight.String()], "the delete height is stamped once T owns nothing")
+				}
 			}
 
 			errs := store.FinishUnfinished(ctx, []chainhash.Hash{*s.t.TxIDChainHash()})
@@ -2120,10 +2273,17 @@ func requireReleased(t *testing.T, client *uaerospike.Client, store *teranode_ae
 func TestReleaseUnfinished(t *testing.T) {
 	const height = 2400
 
-	for k, refusal := range []string{"immature", "frozen", "hash mismatch"} {
+	// The last row runs as against a server without the outpoint-only skip: every give-back sends the
+	// input's hash, and the mismatched input answers a mismatch.
+	for k, refusal := range []string{"immature", "frozen", "hash mismatch", "hash mismatch, hash-checked give-back"} {
 		t.Run(refusal, func(t *testing.T) {
 			client, store := newNettedStore(t)
 			ctx := context.Background()
+
+			if refusal == "hash mismatch, hash-checked give-back" {
+				store.SetOutpointOnlyForTest(false)
+				refusal = "hash mismatch"
+			}
 
 			s := refusedListScenario(t, client, store, height, 0x7c000000+uint32(k)<<4, refusal) //nolint:gosec // test data
 
@@ -2202,6 +2362,146 @@ func TestReleaseUnfinished(t *testing.T) {
 		requireReleased(t, client, store, s)
 	})
 
+	// T's writes are steps 1 to 4 around C's, so the sixth call is T's second: the children are
+	// released and T's give-back is next.
+	t.Run("a release paused before its give-back leaves the spends of a record written since", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		s := refusedListScenario(t, client, store, height, 0x7c000900, "immature")
+
+		calls, replaced := 0, false
+
+		store.SetSettleAfterStepForTest(func(int) bool {
+			if calls++; calls != 6 {
+				return false
+			}
+
+			store.SetSettleAfterStepForTest(nil)
+
+			// Another release finishes first, and T is written valid once its coinbase has matured.
+			released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
+			require.NoError(t, err)
+			require.True(t, released)
+
+			_, _, err = store.SpendAndCreate(ctx, s.t, height+400, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
+
+			replaced = true
+
+			return false
+		})
+		t.Cleanup(func() { store.SetSettleAfterStepForTest(nil) })
+
+		_, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
+		require.Error(t, err, "the paused release finds T written again")
+		require.True(t, replaced)
+
+		require.False(t, readRaw(t, client, store, s.t.TxIDChainHash()).Creating)
+		requireSpender(t, store, s.p, 0, s.t, 0)
+		requireSpender(t, store, s.y, 0, s.t, 1)
+		requireSpender(t, store, s.z, 0, s.t, 2)
+	})
+
+	t.Run("a mismatched input another writer of T spent with the right previous outputs is given back", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		store.SetOutpointOnlyForTest(false)
+
+		x, y := nettedOutside(t, 0x7c000a00), nettedOutside(t, 0x7c000a01)
+		for _, outside := range []*bt.Tx{x, y} {
+			_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+		}
+
+		tx := nettedSpendOutput(t, x, 0)
+		tx.LockTime = 0x7c000a02
+		nettedAddInput(t, tx, y, 0)
+
+		_, err := store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		_, err = store.SpendInputs(ctx, tx, height, lane.None, []bool{true, true}, utxostore.IgnoreFlags{})
+		require.NoError(t, err)
+
+		// The same transaction with a wrong previous output on y's input: the same txid, another hash.
+		wrong := tx.Clone()
+		wrong.Inputs[1].PreviousTxSatoshis++
+		require.Equal(t, *tx.TxIDChainHash(), *wrong.TxIDChainHash())
+
+		released, err := store.ReleaseUnfinished(ctx, wrong, *tx.TxIDChainHash(), height)
+		require.NoError(t, err)
+		require.True(t, released)
+		requireUnspent(t, store, x, 0)
+		requireUnspent(t, store, y, 0)
+	})
+
+	t.Run("a mismatched input's retry stops once T is written again", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		store.SetOutpointOnlyForTest(false)
+
+		x, y := nettedOutside(t, 0x7c000b00), nettedOutside(t, 0x7c000b01)
+		for _, outside := range []*bt.Tx{x, y} {
+			_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+		}
+
+		tx := nettedSpendOutput(t, x, 0)
+		tx.LockTime = 0x7c000b02
+		nettedAddInput(t, tx, y, 0)
+
+		_, err := store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		_, err = store.SpendInputs(ctx, tx, height, lane.None, []bool{true, true}, utxostore.IgnoreFlags{})
+		require.NoError(t, err)
+
+		wrong := tx.Clone()
+		wrong.Inputs[1].PreviousTxSatoshis++
+
+		// Between the refused unspend of y:0 and its retry, another release deletes T and T is written valid.
+		store.SetGiveBackBeforeRetryForTest(func() {
+			store.SetGiveBackBeforeRetryForTest(nil)
+
+			released, releaseErr := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height)
+			require.NoError(t, releaseErr)
+			require.True(t, released)
+
+			_, _, createErr := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, createErr)
+		})
+		t.Cleanup(func() { store.SetGiveBackBeforeRetryForTest(nil) })
+
+		_, err = store.ReleaseUnfinished(ctx, wrong, *tx.TxIDChainHash(), height)
+		require.Error(t, err, "the release finds T written again")
+
+		require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+		requireSpender(t, store, x, 0, tx, 0)
+		requireSpender(t, store, y, 0, tx, 1)
+	})
+
+	t.Run("a release whose context ends after its mark stops at its next read and is carried on", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		s := refusedListScenario(t, client, store, height, 0x7c000800, "immature")
+
+		releaseCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		store.SetSettleAfterStepForTest(func(int) bool { cancel(); return false })
+		_, err := utxostore.ReleaseRefusedUnfinished(releaseCtx, store, s.t, height)
+		store.SetSettleAfterStepForTest(nil)
+		require.True(t, errors.Is(err, context.Canceled), "%v", err)
+		require.True(t, readRaw(t, client, store, s.c.TxIDChainHash()).Creating, "C was released after the context ended")
+
+		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
+		require.NoError(t, err)
+		require.True(t, released)
+		requireReleased(t, client, store, s)
+	})
+
 	t.Run("a settle stopped after the parents list T is carried on as a release", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -2223,40 +2523,51 @@ func TestReleaseUnfinished(t *testing.T) {
 		requireReleased(t, client, store, s)
 	})
 
-	t.Run("a spend recorded long before the record is left, one made for it given back however late the release", func(t *testing.T) {
-		_, store := newNettedStore(t)
-		ctx := context.Background()
+	// The age is judged against the earlier of the record's height and the release's: each attempt
+	// spends at its own height, and an attempt below the record's height made y's spend at that height.
+	for k, tc := range []struct {
+		name               string
+		spentAt, releaseAt uint32
+	}{
+		{name: "a spend recorded long before the record is left, one made for it given back however late the release", spentAt: height - 1, releaseAt: height + 1000},
+		{name: "a spend an attempt 1,000 blocks below the record's height made is given back", spentAt: height - 1000, releaseAt: height - 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, store := newNettedStore(t)
+			ctx := context.Background()
 
-		x, y := nettedOutside(t, 0x7c000600), nettedOutside(t, 0x7c000601)
-		for _, outside := range []*bt.Tx{x, y} {
-			_, _, err := store.SpendAndCreate(ctx, outside, 50, utxostore.WithCreateOnly())
+			lock := 0x7c000600 + uint32(k)<<4 //nolint:gosec // two rows
+
+			x, y := nettedOutside(t, lock), nettedOutside(t, lock+1)
+			for _, outside := range []*bt.Tx{x, y} {
+				_, _, err := store.SpendAndCreate(ctx, outside, 50, utxostore.WithCreateOnly())
+				require.NoError(t, err)
+			}
+
+			tx := nettedSpendOutput(t, x, 0)
+			tx.LockTime = lock + 2
+			nettedAddInput(t, tx, y, 0)
+
+			// x:0 was spent by tx long ago (a pruned tx replayed); y:0 by this attempt.
+			_, err := store.SpendInputs(ctx, tx, 100, lane.None, []bool{true, false}, utxostore.IgnoreFlags{})
 			require.NoError(t, err)
-		}
+			_, err = store.SpendInputs(ctx, tx, tc.spentAt, lane.None, []bool{false, true}, utxostore.IgnoreFlags{})
+			require.NoError(t, err)
 
-		tx := nettedSpendOutput(t, x, 0)
-		tx.LockTime = 0x7c000602
-		nettedAddInput(t, tx, y, 0)
+			_, err = store.CreateUnfinished(ctx, tx, height)
+			require.NoError(t, err)
 
-		// x:0 was spent by tx long ago (a pruned tx replayed); y:0 by this attempt.
-		_, err := store.SpendInputs(ctx, tx, 100, lane.None, []bool{true, false}, utxostore.IgnoreFlags{})
-		require.NoError(t, err)
-		_, err = store.SpendInputs(ctx, tx, height-1, lane.None, []bool{false, true}, utxostore.IgnoreFlags{})
-		require.NoError(t, err)
+			released, err := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), tc.releaseAt)
+			require.NoError(t, err)
+			require.True(t, released)
+			requireUnspent(t, store, y, 0)
 
-		_, err = store.CreateUnfinished(ctx, tx, height)
-		require.NoError(t, err)
-
-		// The release runs 1,000 blocks after the list; the age is judged against the record's own height.
-		released, err := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height+1000)
-		require.NoError(t, err)
-		require.True(t, released)
-		requireUnspent(t, store, y, 0)
-
-		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: x.TxIDChainHash(), Vout: 0})
-		require.NoError(t, err)
-		require.NotNil(t, resp.SpendingData, "the confirmed spend of x:0 was handed back")
-		require.True(t, resp.SpendingData.TxID.IsEqual(tx.TxIDChainHash()))
-	})
+			resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: x.TxIDChainHash(), Vout: 0})
+			require.NoError(t, err)
+			require.NotNil(t, resp.SpendingData, "the confirmed spend of x:0 was handed back")
+			require.True(t, resp.SpendingData.TxID.IsEqual(tx.TxIDChainHash()))
+		})
+	}
 
 	t.Run("a record another writer finished before the mark is kept", func(t *testing.T) {
 		client, store := newNettedStore(t)
@@ -2283,6 +2594,12 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 		outOfTime bool // the first probe uses up the call's bound, so the next one never starts
 		prestored bool // R and P are stored first, so the list runs level by level and nothing releases Q early
 		passing   bool // with prestored: Q's write fails for a reason another writer may not meet
+		immature  bool // with prestored: Q is refused at an immature coinbase, not at the frozen F
+		// grandchild: T has a child C spending T:0 and outside W; C's claim on T:0 lands after the
+		// release deleted T, so the release never finds C.
+		grandchild bool
+		// releaseFails: the list's release of T (prestored) or of C (grandchild) fails, and is reported.
+		releaseFails bool
 	}{
 		{name: "the list gives back the claim that landed after the release"},
 		{name: "a list its caller cancels still gives back the claim that landed after the release", cancel: true},
@@ -2290,6 +2607,10 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 		{name: "a give-back out of time fails the transaction, and a level-path repeat clears it", outOfTime: true},
 		{name: "on the level path a child whose parent failed is released, not left", prestored: true},
 		{name: "on the level path a child whose parent failed for a passing reason is left for the fallback", prestored: true, passing: true},
+		{name: "on the level path a child whose parent was refused at an immature coinbase is released", prestored: true, immature: true},
+		{name: "a child whose claim on the released transaction never landed is released, its outside spend given back", grandchild: true},
+		{name: "on the level path a child whose release fails is reported, its record left", prestored: true, releaseFails: true},
+		{name: "a child whose release fails is reported, its record left", grandchild: true, releaseFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, store := newNettedStore(t)
@@ -2297,7 +2618,7 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 			const height = 1700
 
-			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // six rows
+			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // ten rows
 
 			a, f, g := nettedOutside(t, lock), nettedOutside(t, lock+1), nettedOutside(t, lock+6)
 			for _, outside := range []*bt.Tx{a, f, g} {
@@ -2316,7 +2637,15 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 			q := nettedSpendOutput(t, r, 0)
 			q.LockTime = lock + 3
-			nettedAddInput(t, q, f, 0)
+
+			if tc.immature {
+				z := laneCoinbase(t)
+				_, _, err = store.SpendAndCreate(ctx, z, height, utxostore.WithSetCoinbase(true), utxostore.WithCreateOnly())
+				require.NoError(t, err)
+				nettedAddInput(t, q, z, 0)
+			} else {
+				nettedAddInput(t, q, f, 0)
+			}
 
 			p := nettedSpendOutput(t, r, 1)
 			p.LockTime = lock + 4
@@ -2331,6 +2660,20 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 			nettedAddInput(t, tx, p, 0)
 
 			list := []*bt.Tx{r, q, p, tx}
+
+			var c, w *bt.Tx
+
+			if tc.grandchild {
+				w = nettedOutside(t, lock+7)
+				_, _, err = store.SpendAndCreate(ctx, w, height-1, utxostore.WithCreateOnly())
+				require.NoError(t, err)
+
+				c = nettedSpendOutput(t, tx, 0)
+				c.LockTime = lock + 8
+				nettedAddInput(t, c, w, 0)
+
+				list = append(list, c)
+			}
 
 			if tc.prestored {
 				for _, stored := range []*bt.Tx{r, p} {
@@ -2352,9 +2695,23 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					writer = rec
 				}
 
+				failing := newNettedRecorder(store)
+				if tc.releaseFails {
+					failing.releaseErr = failRelease(tx)
+					writer = failing
+				}
+
 				results, multiErr := utxostore.DefaultSpendAndCreateMulti(ctx, writer, utxostore.UniformSpendAndCreateMultiWidths(64), list, height, utxostore.WithIgnoreLocked(true))
 				require.NoError(t, multiErr)
 				require.Equal(t, utxostore.MultiTxParentFailed, results[3].Status, "%v", results[3].Err)
+
+				if tc.releaseFails {
+					require.ErrorContains(t, results[3].Err, "whose parent failed, failed")
+					require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, failing.unchecked)
+					require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "T's record is left when its release fails")
+
+					return
+				}
 
 				if tc.passing {
 					require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "T's record was released though another writer may finish it")
@@ -2383,6 +2740,10 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 				}
 
 				indeterminate := teranode_aerospike.IndeterminateRollbacksForTest()
+
+				if tc.releaseFails {
+					rec.releaseErr = failRelease(c)
+				}
 
 				if tc.outOfTime {
 					var first sync.Once
@@ -2432,6 +2793,13 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					// The give-back stopped after its probe is a give-back that did not complete.
 					require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, rec.unchecked)
 					require.InDelta(t, 1, teranode_aerospike.IndeterminateRollbacksForTest()-indeterminate, 0)
+				} else if tc.releaseFails {
+					require.ErrorContains(t, results[4].Err, "whose parent a release deleted, failed")
+					require.Equal(t, []chainhash.Hash{*c.TxIDChainHash()}, rec.unchecked)
+					require.InDelta(t, 1, teranode_aerospike.IndeterminateRollbacksForTest()-indeterminate, 0)
+					require.True(t, readRaw(t, client, store, c.TxIDChainHash()).Creating, "C's record is left when its release fails")
+
+					return
 				} else {
 					require.Empty(t, rec.unchecked)
 					require.InDelta(t, 0, teranode_aerospike.IndeterminateRollbacksForTest()-indeterminate, 0)
@@ -2451,7 +2819,7 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 				}
 			}
 
-			// The fallback refuses Q at its frozen input and releases it.
+			// The fallback refuses Q at its frozen or immature input and releases it.
 			_, err = utxostore.ReleaseRefusedUnfinished(ctx, store, q, height)
 			if err != nil {
 				require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
@@ -2467,8 +2835,394 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 				require.NoError(t, spendErr)
 				require.Nil(t, resp.SpendingData, "%s:%d still names %v", outpoint.TxID, outpoint.Vout, resp.SpendingData)
 			}
+
+			if tc.grandchild {
+				require.False(t, readRaw(t, client, store, c.TxIDChainHash()).Exists, "C's record was left")
+				requireUnspent(t, store, w, 0)
+			}
 		})
 	}
+}
+
+// failRelease fails the list's release of tx.
+func failRelease(tx *bt.Tx) func(chainhash.Hash) error {
+	return func(txid chainhash.Hash) error {
+		if txid.IsEqual(tx.TxIDChainHash()) {
+			return errors.NewStorageError("injected release failure")
+		}
+
+		return nil
+	}
+}
+
+// A list that finds T's record marked by a release still running carries the release on and writes T
+// again, on each path that writes a found record, so the release's delete cannot leave T's inputs spent
+// by no record.
+func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
+	for k, path := range []string{"root", "level", "tail", "plain level"} {
+		t.Run(path, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 1800
+
+			lock := uint32(0x7d100600) + uint32(k)*0x10 //nolint:gosec // four rows
+
+			a, b := nettedOutside(t, lock), nettedOutside(t, lock+1)
+			for _, outside := range []*bt.Tx{a, b} {
+				_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
+				require.NoError(t, err)
+			}
+
+			// T spends A:0, and on every path but the root also P:0, P being in the list.
+			p := nettedSpendOutput(t, b, 0)
+			p.LockTime = lock + 2
+
+			tx := nettedSpendOutput(t, a, 0)
+			tx.LockTime = lock + 3
+
+			list := []*bt.Tx{tx}
+			if path != "root" {
+				nettedAddInput(t, tx, p, 0)
+				list = []*bt.Tx{p, tx}
+			}
+
+			_, err := store.CreateUnfinished(ctx, tx, height)
+			require.NoError(t, err)
+
+			// Release R of T pauses after its give-back, so the list's spends of T's inputs land after it.
+			var paused atomic.Bool
+
+			pausedAt, proceed, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+
+			store.SetSettleAfterStepForTest(func(step int) bool {
+				if step == 3 && paused.CompareAndSwap(false, true) {
+					close(pausedAt)
+					<-proceed
+				}
+
+				return false
+			})
+			t.Cleanup(func() { store.SetSettleAfterStepForTest(nil) })
+
+			go func() {
+				defer close(released)
+
+				_, _ = utxostore.ReleaseRefusedUnfinished(ctx, store, tx, height)
+			}()
+
+			<-pausedAt
+			require.ErrorIs(t, store.FinishFoundUnfinished(ctx, tx, *tx.TxIDChainHash()), errors.ErrTxConflicting)
+
+			rec := newNettedRecorder(store)
+			opts := []utxostore.CreateOption{utxostore.WithIgnoreLocked(true)}
+
+			switch path {
+			case "tail":
+				rec.unfitting = tx.TxIDChainHash()
+			case "plain level":
+				opts = append(opts, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 7, BlockHeight: height, OnLongestChain: true}))
+			}
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), list, height, opts...)
+			require.NoError(t, err)
+
+			last := results[len(results)-1]
+			require.Equal(t, utxostore.MultiTxCreated, last.Status, "%v", last.Err)
+
+			// R carries on to its delete, which finds T finished and leaves it.
+			close(proceed)
+			<-released
+
+			data := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), data), "T has no record")
+			require.False(t, data.Conflicting)
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+			requireSpender(t, store, a, 0, tx, 0)
+
+			if path != "root" {
+				requireSpender(t, store, p, 0, tx, 1)
+			}
+		})
+	}
+
+	// Another list creates T again after the list's release, and another release marks it, before the
+	// list's next write: marks is how many of the list's writes find T marked.
+	for _, tc := range []struct {
+		name  string
+		marks int
+		// deleteBeforeLastRelease: another release deletes T after the last write's spends landed, so the
+		// list's last release finds no record and gives nothing back.
+		deleteBeforeLastRelease bool
+	}{
+		{name: "a record marked again before the rewrite is carried on again", marks: 2},
+		{name: "a record marked before every write fails the transaction, naming nothing", marks: utxostore.MaxMarkedWrites},
+		{name: "a record another release deletes before the last release has the last spends given back", marks: utxostore.MaxMarkedWrites, deleteBeforeLastRelease: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 1800
+
+			lock := uint32(0x7d100800) + uint32(tc.marks)*0x10 //nolint:gosec // three rows
+			if tc.deleteBeforeLastRelease {
+				lock++
+			}
+
+			a := nettedOutside(t, lock)
+			_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := nettedSpendOutput(t, a, 0)
+
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+			require.NoError(t, err)
+
+			var (
+				writes  int
+				markErr error
+			)
+
+			rec := newNettedRecorder(store)
+			rec.beforeCombined = func(*bt.Tx) {
+				if writes++; writes > tc.marks {
+					return
+				}
+
+				if _, createErr := store.CreateUnfinished(ctx, tx, height); createErr != nil && !errors.Is(createErr, errors.ErrTxExists) {
+					markErr = createErr
+				}
+
+				if putErr := client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}); putErr != nil {
+					markErr = putErr
+				}
+			}
+
+			releases := 0
+			rec.releaseErr = func(chainhash.Hash) error {
+				if releases++; tc.deleteBeforeLastRelease && releases == utxostore.MaxMarkedWrites {
+					if _, delErr := client.Delete(nil, key); delErr != nil {
+						return delErr
+					}
+				}
+
+				return nil
+			}
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), []*bt.Tx{tx}, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.NoError(t, markErr)
+
+			if tc.marks == utxostore.MaxMarkedWrites {
+				require.Equal(t, utxostore.MultiTxFailed, results[0].Status)
+				require.ErrorContains(t, results[0].Err, "on each of 3 writes")
+				require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Exists, "T keeps a record")
+				requireUnspent(t, store, a, 0)
+
+				return
+			}
+
+			require.Equal(t, utxostore.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+			require.Equal(t, tc.marks+1, writes)
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+			requireSpender(t, store, a, 0, tx, 0)
+		})
+	}
+
+	t.Run("a finished conflicting record is left as it is", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		tx := nettedSpendOutput(t, nettedOutside(t, 0x7d100700), 0)
+
+		_, err := store.CreateUnfinished(ctx, tx, 1800)
+		require.NoError(t, err)
+
+		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, tx, 1800)
+		require.NoError(t, err)
+		require.True(t, settled)
+		require.NoError(t, store.FinishFoundUnfinished(ctx, tx, *tx.TxIDChainHash()))
+	})
+
+	// A release deletes the marked record the finish found, and another list creates T again unfinished,
+	// before the finish reads it: the replacement is not finished and T is not answered as existing.
+	t.Run("a record created again between the finish and its read is not finished", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1800
+
+		a := nettedOutside(t, 0x7d100710)
+		_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := nettedSpendOutput(t, a, 0)
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		_, err = store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+
+		var recreateErr error
+
+		store.SetFoundFinishBeforeReadForTest(func() {
+			store.SetFoundFinishBeforeReadForTest(nil)
+
+			if _, delErr := client.Delete(nil, key); delErr != nil {
+				recreateErr = delErr
+
+				return
+			}
+
+			_, recreateErr = store.CreateUnfinished(ctx, tx, height)
+		})
+
+		_, _, err = store.SpendAndCreate(ctx, tx, height)
+		require.NoError(t, recreateErr)
+		require.Error(t, err)
+		require.False(t, errors.Is(err, errors.ErrTxExists), "answered as existing: %v", err)
+		require.ErrorContains(t, err, "created again")
+
+		raw := readRaw(t, client, store, tx.TxIDChainHash())
+		require.True(t, raw.Creating, "the replacement was finished")
+		requireSpender(t, store, a, 0, tx, 0)
+	})
+
+	// The same, between the finish the filter refused and the finish's own read of the record.
+	t.Run("a record created again between a refused finish and its first read is not finished", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1800
+
+		a := nettedOutside(t, 0x7d100711)
+		_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := nettedSpendOutput(t, a, 0)
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		_, err = store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+
+		var recreateErr error
+
+		store.SetFinishFilteredBeforeReadForTest(func() {
+			store.SetFinishFilteredBeforeReadForTest(nil)
+
+			if _, delErr := client.Delete(nil, key); delErr != nil {
+				recreateErr = delErr
+
+				return
+			}
+
+			_, recreateErr = store.CreateUnfinished(ctx, tx, height)
+		})
+
+		_, _, err = store.SpendAndCreate(ctx, tx, height)
+		require.NoError(t, recreateErr)
+		require.Error(t, err)
+		require.False(t, errors.Is(err, errors.ErrTxExists), "answered as existing: %v", err)
+		require.ErrorContains(t, err, "created again")
+		require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "the replacement was finished")
+	})
+}
+
+// A record SetConflicting read finished, which is deleted and created again unfinished with its spend
+// landed before the mark, is settled, giving its spend back, rather than marked while it holds it.
+func TestSetConflictingSettlesARecordCreatedAgainBeforeItsMark(t *testing.T) {
+	client, store := newNettedStore(t)
+	ctx := context.Background()
+
+	const height = 1800
+
+	a := nettedOutside(t, 0x7d100720)
+	_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	tx := nettedSpendOutput(t, a, 0)
+	_, _, err = store.SpendAndCreate(ctx, tx, height)
+	require.NoError(t, err)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	var recreateErr error
+
+	store.SetConflictingBeforeMarkForTest(func() {
+		store.SetConflictingBeforeMarkForTest(nil)
+
+		if _, delErr := client.Delete(nil, key); delErr != nil {
+			recreateErr = delErr
+
+			return
+		}
+
+		if _, recreateErr = store.CreateUnfinished(ctx, tx, height); recreateErr != nil {
+			return
+		}
+
+		_, recreateErr = store.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxostore.IgnoreFlags{IgnoreLocked: true})
+	})
+
+	_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+	require.NoError(t, err)
+	require.NoError(t, recreateErr)
+
+	require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "the record was marked without its settle")
+	requireUnspent(t, store, a, 0)
+}
+
+// On the level path a record the first wave found, and a release deleted before its level, is written
+// again at its level with the list's lane position, so that position is held and not counted burned.
+func TestNettedLevelPathHoldsTheLanePositionOfARecreatedRecord(t *testing.T) {
+	_, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
+	ctx := context.Background()
+
+	const height = 1700
+
+	a := nettedOutside(t, 0x7d000900)
+	_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	p := nettedSpendOutput(t, a, 0)
+	p.LockTime = 0x7d000901
+	tx := nettedSpendOutput(t, p, 0)
+	tx.LockTime = 0x7d000902
+
+	// Another list's unfinished record of T, which this list's first wave finds.
+	_, err = store.CreateUnfinished(ctx, tx, height)
+	require.NoError(t, err)
+
+	var (
+		once       sync.Once
+		released   bool
+		releaseErr error
+	)
+
+	rec := newNettedRecorder(store)
+	rec.beforeCombined = func(combined *bt.Tx) {
+		if combined.TxIDChainHash().IsEqual(tx.TxIDChainHash()) {
+			once.Do(func() { released, releaseErr = store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height) })
+		}
+	}
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(203, 0x900), lane.Pack(203, 0x901)))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), []*bt.Tx{p, tx}, height, utxostore.WithIgnoreLocked(true))
+	require.NoError(t, err)
+	require.NoError(t, releaseErr)
+	require.True(t, released, "the release did not run before T's level")
+	require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+	require.Equal(t, lane.Pack(203, 0x901), results[1].Meta.LanePosition, "T was not written with the list's position")
+	require.Empty(t, rec.burned, "a position a record holds was counted burned")
 }
 
 // requireSettles settles tx's record as conflicting and checks it is finished, conflicting and owns no

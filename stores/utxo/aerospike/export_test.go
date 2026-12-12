@@ -13,6 +13,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+// GiveBackWritePolicy is giveBackWritePolicy, the write policy of a give-back's unspend.
+var GiveBackWritePolicy = giveBackWritePolicy
+
 // IndeterminateRollbacksForTest reads the indeterminate outcome of the partial-spend rollback counter.
 func IndeterminateRollbacksForTest() float64 {
 	return testutil.ToFloat64(prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate))
@@ -124,10 +127,41 @@ func (s *Store) SetRollbackBeforeProbeForTest(f func()) {
 	s.rollbackBeforeProbe = f
 }
 
-// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after each of its first two
-// steps, which stops the settle there when it answers true, and clears it when given nil.
+// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after its steps 1 to 3, and
+// ReleaseUnfinished after its steps 1 to 4, which stops the call there when it answers true, and
+// clears it when given nil.
 func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
+}
+
+// SetConflictingBeforeMarkForTest installs the hook SetConflicting runs between its reads and its batch
+// mark, and clears it when given nil.
+func (s *Store) SetConflictingBeforeMarkForTest(f func()) {
+	s.conflictingBeforeMark = f
+}
+
+// SetFoundFinishBeforeReadForTest installs the hook FinishFoundUnfinished runs between a finish that
+// answered ErrTxConflicting and its read of the record, and clears it when given nil.
+func (s *Store) SetFoundFinishBeforeReadForTest(f func()) {
+	s.foundFinishBeforeRead = f
+}
+
+// SetFinishFilteredBeforeReadForTest installs the hook FinishUnfinished runs between a finish its
+// filter refused and its read of the record, and clears it when given nil.
+func (s *Store) SetFinishFilteredBeforeReadForTest(f func()) {
+	s.finishFilteredBeforeRead = f
+}
+
+// SetGiveBackBeforeRetryForTest installs the hook a give-back's retry with the stored hash runs
+// between its read of the output and its re-read of the record, and clears it when given nil.
+func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {
+	s.giveBackBeforeRetry = f
+}
+
+// SetOutpointOnlyForTest sets whether the store takes the server as proven to skip the utxo hash
+// check on an outpoint-only spend and its undo, as New finds at start-up.
+func (s *Store) SetOutpointOnlyForTest(ready bool) {
+	s.outpointOnly.Store(ready)
 }
 
 // SetReverseAfterProbeForTest installs the hook ReverseMissing runs after its probe found no record,
