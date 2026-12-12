@@ -925,7 +925,7 @@ var checkedRowsPerDoc = map[string]int{
 	"subtreevalidation_settings.md": 27,
 	"utxopersister_settings.md":     3,
 	"validator_settings.md":         20,
-	"aerospike_settings.md":         13,
+	"aerospike_settings.md":         14,
 	"blob_settings.md":              1,
 	"utxo_settings.md":              44,
 }

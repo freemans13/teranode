@@ -459,6 +459,7 @@ CounterVec metrics use labels: `function` (function name), `error` (error type).
 
 | Metric Name                                       | Type       | Description                                                     |
 |---------------------------------------------------|------------|-----------------------------------------------------------------|
+| `teranode_aerospike_client_retry_causes_total`    | CounterVec | Aerospike client retries by cause, while aerospike_logRetryCauses is on |
 | `teranode_aerospike_txmeta_get`                   | Counter    | Number of txmeta get calls done to aerospike                    |
 | `teranode_aerospike_utxo_store`                   | Counter    | Number of Create calls done to aerospike                        |
 | `teranode_aerospike_txmeta_errors`                | CounterVec | Number of txmeta map errors                                     |

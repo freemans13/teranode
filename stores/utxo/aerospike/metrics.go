@@ -116,6 +116,9 @@ var (
 	// the check against the record could not settle it)
 	prometheusExternalOutputReads *prometheus.CounterVec
 
+	// client retries, by the cause the client logged (aerospike_logRetryCauses)
+	prometheusClientRetryCauses *prometheus.CounterVec
+
 	prometheusMetricsInitOnce sync.Once
 )
 
@@ -351,6 +354,16 @@ func _initPrometheusMetrics() {
 			Help:      "For replay_protection (spendMulti, spend and addDeletedChildren) and outpoint_only (outpoint-only spends): 1 when sent as a native mod-teranode op, 0 on the UDF or filtered-expression path. For outpoint_only_mode: 1 when the server proved on the UDF that it skips the utxo hash for outpoint-only spends",
 		},
 		[]string{"route"},
+	)
+
+	prometheusClientRetryCauses = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "client_retry_causes_total",
+			Help:      "Aerospike client retries by the cause the client logged before retrying; counted only while aerospike_logRetryCauses is on",
+		},
+		[]string{"cause"},
 	)
 
 	prometheusUtxoSpendAbortInFlight = promauto.NewCounter(

@@ -429,6 +429,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
+	} else if tSettings.Aerospike.LogRetryCauses {
+		installRetryCauseLogger(logger)
 	}
 
 	namespace := aerospikeURL.Path[1:]
