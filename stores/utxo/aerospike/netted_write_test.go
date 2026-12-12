@@ -3474,6 +3474,19 @@ func TestReleaseSpendCheck(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, held)
 
+	// The flag write behind a mark, a stamp and a release's clear starts nothing past the deadline.
+	unfinished := nettedSpendOutput(t, nettedOutside(t, 0x7d100742), 0)
+	_, err = store.CreateUnfinished(ctx, unfinished, 1600)
+	require.NoError(t, err)
+
+	marked, err := store.MarkUnfinishedConflictingForTest(ended, *unfinished.TxIDChainHash())
+	require.Error(t, err)
+	require.False(t, marked)
+
+	md, err := store.Get(ctx, unfinished.TxIDChainHash(), fields.Conflicting)
+	require.NoError(t, err)
+	require.False(t, md.Conflicting, "the mark was written past the deadline")
+
 	orphan := nettedSpendOutput(t, nettedOutside(t, 0x7d100741), 0)
 
 	held, err = store.HoldsSpendsForTest(ctx, orphan, *orphan.TxIDChainHash())
