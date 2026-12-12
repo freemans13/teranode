@@ -267,3 +267,8 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 func BoundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
 	return boundedBatchPolicy(ctx, policy)
 }
+
+// HoldsSpendsForTest runs the release's check that txid is still the spender of every input of tx.
+func (s *Store) HoldsSpendsForTest(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
+	return s.holdsSpends(ctx, tx, txid)
+}
