@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"encoding/binary"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -253,7 +254,7 @@ func (r *nettedRecorder) UnfinishedRecordFits(tx *bt.Tx) bool {
 
 func (r *nettedRecorder) FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error {
 	if r.enter(callFinishSeen) {
-		return errCrashed
+		return errKilled
 	}
 
 	defer r.record(callFinishSeen, time.Now())
