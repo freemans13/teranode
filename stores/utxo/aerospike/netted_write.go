@@ -305,6 +305,99 @@ func boundTimeouts(ctx context.Context, policy *aerospike.BasePolicy) {
 	}
 }
 
+// PermitRetryBudget is how long one combined SpendAndCreate's finish of a found record, and the probe
+// after it, may go on starting repeats of the calls the client refused for a connection permit
+// (utxo.WithPermitRetryUntil): the permit wait of one batch call under the configured batch policy
+// (uaerospike.PermitWait), which that call's own spend and create could each already take.
+func (s *Store) PermitRetryBudget() time.Duration {
+	if s.permitRetryBudgetOverride > 0 {
+		return s.permitRetryBudgetOverride
+	}
+
+	return uaerospike.PermitWait(util.GetAerospikeBatchPolicy(s.settings).TotalTimeout)
+}
+
+// Pauses between the attempts of permitRetryErr: the first, doubled after each refusal up to the most.
+const (
+	permitRetryFirstPause = 10 * time.Millisecond
+	permitRetryMaxPause   = time.Second
+)
+
+// permitRetryErr runs send, and runs it again while the client refuses it for a connection permit
+// (uaerospike.PermitTimeoutError), which sends nothing. No repeat starts after ctx's deadline, or
+// after the bound utxo.WithPermitRetryUntil put on ctx when that comes first; the last refusal is
+// answered then. The first attempt always runs. Each attempt waits for its permit under its own
+// policy, so the bound limits when a repeat starts, not how long it waits. A ctx with neither runs send
+// once. send builds its policy itself, so each attempt's timeouts are cut to what is left when it
+// starts.
+func (s *Store) permitRetryErr(ctx context.Context, send func() error) error {
+	until, bounded := ctx.Deadline()
+	if bound, ok := utxo.PermitRetryUntil(ctx); ok && (!bounded || bound.Before(until)) {
+		until, bounded = bound, true
+	}
+
+	pause := permitRetryFirstPause
+
+	var err error
+
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && (ctx.Err() != nil || !time.Now().Before(until)) {
+			return err
+		}
+
+		err = send()
+
+		var refusal *uaerospike.PermitTimeoutError
+		if !bounded || !errors.As(err, &refusal) {
+			return err
+		}
+
+		timer := time.NewTimer(min(pause, max(time.Until(until), 0)))
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return err
+		case <-timer.C:
+		}
+
+		pause = min(2*pause, permitRetryMaxPause)
+	}
+}
+
+// Calls the test-only permitRefused hook names: a client call permitRetry sends, and a give-back's
+// unspend.
+const (
+	permitCallStore   = "store"
+	permitCallUnspend = "unspend"
+)
+
+// refusedForTest reports whether the test-only permitRefused hook refuses call as the client does
+// when no connection permit comes.
+func (s *Store) refusedForTest(call string) bool {
+	return s.permitRefused != nil && s.permitRefused(call)
+}
+
+// permitRetry is permitRetryErr for a client call.
+func (s *Store) permitRetry(ctx context.Context, send func() aerospike.Error) aerospike.Error {
+	err := s.permitRetryErr(ctx, func() error {
+		if s.refusedForTest(permitCallStore) {
+			return uaerospike.NewPermitTimeoutError()
+		}
+
+		if aErr := send(); aErr != nil {
+			return aErr
+		}
+
+		return nil
+	})
+
+	aErr, _ := err.(aerospike.Error)
+
+	return aErr
+}
+
 // SpendInputs implements utxo.UnfinishedListWriter.
 func (s *Store) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool,
 	flags utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
@@ -351,7 +444,9 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 			records = append(records, aerospike.NewBatchWrite(policy, key, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))))
 		}
 
-		batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
+		batchErr := s.permitRetry(ctx, func() aerospike.Error {
+			return s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
+		})
 
 		for n, record := range records {
 			k := start + n
@@ -857,10 +952,16 @@ func (s *Store) holdsSpends(ctx context.Context, tx *bt.Tx, txid chainhash.Hash)
 			return false, errors.NewProcessingError("[ReleaseUnfinished] key for %s:%d", parent, input.PreviousTxOutIndex, keyErr)
 		}
 
-		policy := *util.GetAerospikeReadPolicy(s.settings)
-		boundTimeouts(ctx, &policy)
+		var rec *aerospike.Record
 
-		rec, getErr := s.client.Get(&policy, key, fields.Utxos.String())
+		getErr := s.permitRetry(ctx, func() (aErr aerospike.Error) {
+			policy := *util.GetAerospikeReadPolicy(s.settings)
+			boundTimeouts(ctx, &policy)
+
+			rec, aErr = s.client.Get(&policy, key, fields.Utxos.String())
+
+			return aErr
+		})
 		if getErr != nil {
 			if getErr.Matches(types.KEY_NOT_FOUND_ERROR) {
 				continue
@@ -976,11 +1077,15 @@ func (s *Store) deleteReleased(ctx context.Context, txid chainhash.Hash) error {
 		return errors.NewProcessingError("[ReleaseUnfinished] key for %s", txid, aErr)
 	}
 
-	policy := util.GetAerospikeWritePolicy(s.settings, 0)
-	policy.FilterExpression = settledFilter()
-	boundTimeouts(ctx, &policy.BasePolicy)
+	aErr = s.permitRetry(ctx, func() aerospike.Error {
+		policy := util.GetAerospikeWritePolicy(s.settings, 0)
+		policy.FilterExpression = settledFilter()
+		boundTimeouts(ctx, &policy.BasePolicy)
 
-	_, aErr = s.client.Delete(policy, key)
+		_, delErr := s.client.Delete(policy, key)
+
+		return delErr
+	})
 
 	switch {
 	case aErr == nil, aErr.Matches(types.KEY_NOT_FOUND_ERROR):
@@ -1025,11 +1130,17 @@ func (s *Store) readSettleState(ctx context.Context, txid chainhash.Hash) (settl
 		return settleState{}, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
 	}
 
-	policy := *util.GetAerospikeReadPolicy(s.settings)
-	boundTimeouts(ctx, &policy)
+	var rec *aerospike.Record
 
-	rec, aErr := s.client.Get(&policy, key, fields.Creating.String(), fields.Conflicting.String(),
-		fields.TotalExtraRecs.String(), fields.External.String(), fields.UnminedSince.String(), fields.BlockHeights.String())
+	aErr = s.permitRetry(ctx, func() (getErr aerospike.Error) {
+		policy := *util.GetAerospikeReadPolicy(s.settings)
+		boundTimeouts(ctx, &policy)
+
+		rec, getErr = s.client.Get(&policy, key, fields.Creating.String(), fields.Conflicting.String(),
+			fields.TotalExtraRecs.String(), fields.External.String(), fields.UnminedSince.String(), fields.BlockHeights.String())
+
+		return getErr
+	})
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
 			return settleState{}, errors.NewTxNotFoundError("[SettleUnfinished] %s has no record", txid)
@@ -1115,7 +1226,9 @@ func (s *Store) setConflictingFiltered(ctx context.Context, txid chainhash.Hash,
 		retention,
 	)
 
-	batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), []aerospike.BatchRecordIfc{record})
+	batchErr := s.permitRetry(ctx, func() aerospike.Error {
+		return s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), []aerospike.BatchRecordIfc{record})
+	})
 
 	// Filtered out, or gone: fenceUnfinished reads which.
 	if br := record.BatchRec(); br != nil && br.Err != nil && (br.Err.Matches(types.FILTERED_OUT) || br.Err.Matches(types.KEY_NOT_FOUND_ERROR)) {
@@ -1167,11 +1280,12 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // output) is repeated with the hash the output stores, so a spend another writer of tx made with the
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
 //
-// Each unspend is sent once, with no client or overload retry (unspendGiveBack), after a re-read and
-// a wait for a connection permit (a fraction of what is left of ctx's deadline, at least 100 ms, so
-// the send can start up to 100 ms past the deadline); a mismatched
-// input's retry with the stored hash reads the output first and re-reads the record after it
-// (unspendStored). An overload answer fails the give-back.
+// Each unspend is sent with no client or overload retry (unspendGiveBack), after a re-read and a wait
+// for a connection permit (a fraction of what is left of ctx's deadline, at least 100 ms, so the send
+// can start up to 100 ms past the deadline). An unspend the client refuses for a permit sent nothing,
+// and is sent again after a fresh re-read until the deadline (permitRetryErr). A mismatched input's
+// retry with the stored hash reads the output first and re-reads the record after it (unspendStored).
+// An overload answer fails the give-back.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
@@ -1189,11 +1303,24 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 			continue
 		}
 
-		if ok, err := held(ctx, txid); err != nil || !ok {
+		// The re-read and the unspend are sent again together, so an unspend refused for a permit is
+		// never sent later than a fresh re-read.
+		var stop bool
+
+		err = s.permitRetryErr(ctx, func() error {
+			ok, heldErr := held(ctx, txid)
+			if heldErr != nil || !ok {
+				stop = true
+
+				return heldErr
+			}
+
+			return s.unspendGiveBack(ctx, sp)
+		})
+
+		if stop {
 			return false, err
 		}
-
-		err = s.unspendGiveBack(ctx, sp)
 		if errors.Is(err, errors.ErrUtxoHashMismatch) {
 			var stillHeld bool
 			if stillHeld, err = s.unspendStored(ctx, sp, txid, held); !stillHeld {
@@ -1212,10 +1339,33 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 // unspendGiveBack is a give-back's unspend: one send under giveBackWritePolicy, without the client's
 // overload retry (uaerospike.Client.ExecuteOnce). Unspend always runs as the UDF (useNativeForSubOp),
 // so this is the path executeTeranodeOp takes for it.
+//
+// A send the client refused for a connection permit is answered as that refusal itself
+// (uaerospike.PermitTimeoutError), so permitRetryErr sends it again: the store's error wrap keeps
+// only the message.
 func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
-	return s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
-		return s.client.ExecuteOnce(policy, key, LuaPackage, "unspend", udfValues(args)...)
+	var refusal *uaerospike.PermitTimeoutError
+
+	err := s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
+		if s.refusedForTest(permitCallUnspend) {
+			refusal = uaerospike.NewPermitTimeoutError()
+
+			return nil, refusal
+		}
+
+		ret, aErr := s.client.ExecuteOnce(policy, key, LuaPackage, "unspend", udfValues(args)...)
+		if refused, ok := aErr.(*uaerospike.PermitTimeoutError); ok {
+			refusal = refused
+		}
+
+		return ret, aErr
 	})
+
+	if refusal != nil {
+		return refusal
+	}
+
+	return err
 }
 
 // giveBackWritePolicy is the write policy of a give-back's unspend: one send, with its timeouts cut to
@@ -1268,10 +1418,16 @@ func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend, txid chainhas
 		return true, errors.NewProcessingError("[SettleUnfinished] key for %s:%d", sp.TxID, sp.Vout, err)
 	}
 
-	policy := *util.GetAerospikeReadPolicy(s.settings)
-	boundTimeouts(ctx, &policy)
+	var rec *aerospike.Record
 
-	rec, aErr := s.client.Get(&policy, key, fields.Utxos.String())
+	aErr := s.permitRetry(ctx, func() (getErr aerospike.Error) {
+		policy := *util.GetAerospikeReadPolicy(s.settings)
+		boundTimeouts(ctx, &policy)
+
+		rec, getErr = s.client.Get(&policy, key, fields.Utxos.String())
+
+		return getErr
+	})
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
 			return true, nil
@@ -1308,11 +1464,25 @@ func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend, txid chainhas
 		return false, errors.NewStorageError("[SettleUnfinished] giving back %s's spend of %s:%d stopped", txid, sp.TxID, sp.Vout, ctxErr)
 	}
 
-	if ok, heldErr := held(ctx, txid); heldErr != nil || !ok {
-		return false, heldErr
+	// As in giveBackSpends, the re-read and the unspend are sent again together after a permit refusal.
+	var stop bool
+
+	err = s.permitRetryErr(ctx, func() error {
+		ok, heldErr := held(ctx, txid)
+		if heldErr != nil || !ok {
+			stop = true
+
+			return heldErr
+		}
+
+		return s.unspendGiveBack(ctx, &withStored)
+	})
+
+	if stop {
+		return false, err
 	}
 
-	return true, s.unspendGiveBack(ctx, &withStored)
+	return true, err
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks
@@ -1324,10 +1494,16 @@ func (s *Store) historicalSpend(ctx context.Context, sp *utxo.Spend, writtenAt u
 		return false, errors.NewProcessingError("[SettleUnfinished] key for %s:%d", sp.TxID, sp.Vout, err)
 	}
 
-	policy := *util.GetAerospikeReadPolicy(s.settings)
-	boundTimeouts(ctx, &policy)
+	var rec *aerospike.Record
 
-	rec, aErr := s.client.Get(&policy, key, fields.SpendHeights.String())
+	aErr := s.permitRetry(ctx, func() (getErr aerospike.Error) {
+		policy := *util.GetAerospikeReadPolicy(s.settings)
+		boundTimeouts(ctx, &policy)
+
+		rec, getErr = s.client.Get(&policy, key, fields.SpendHeights.String())
+
+		return getErr
+	})
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
 			return false, nil
@@ -1361,12 +1537,14 @@ func (s *Store) clearSettledCreating(ctx context.Context, txid chainhash.Hash) e
 		return errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
 	}
 
-	policy := util.GetAerospikeWritePolicy(s.settings, 0)
-	policy.RecordExistsAction = aerospike.UPDATE_ONLY
-	policy.FilterExpression = settledFilter()
-	boundTimeouts(ctx, &policy.BasePolicy)
+	aErr = s.permitRetry(ctx, func() aerospike.Error {
+		policy := util.GetAerospikeWritePolicy(s.settings, 0)
+		policy.RecordExistsAction = aerospike.UPDATE_ONLY
+		policy.FilterExpression = settledFilter()
+		boundTimeouts(ctx, &policy.BasePolicy)
 
-	aErr = s.client.PutBins(policy, key, aerospike.NewBin(fields.Creating.String(), nil))
+		return s.client.PutBins(policy, key, aerospike.NewBin(fields.Creating.String(), nil))
+	})
 
 	switch {
 	case aErr == nil:
