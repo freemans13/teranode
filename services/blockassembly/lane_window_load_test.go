@@ -400,7 +400,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 			childOfPruned := store.add(t, prunedParent, 6, lane.Pack(1, 33), false, func(r *utxo.LaneWindowRecord) {
 				r.ParentLanePositions = []uint64{lane.Pack(1, 21)}
 			})
-			// Below lane 2's cap grant: where the cap only counts it loads, with its parent's position.
+			// Below lane 2's cap grant: the cap acts at rows and lanes, so it does not load.
 			cappedChild := store.add(t, minedParent, 7, lane.Pack(2, 500), false, func(r *utxo.LaneWindowRecord) {
 				r.ParentLanePositions = []uint64{lane.Pack(1, 20)}
 			})
@@ -428,7 +428,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 			// A reset that validates inputs cannot check a pruned parent's spender, so it leaves the child out.
 			require.Equal(t, step == settings.LaneMigrationLanes && !tc.validate, pool.Exists(childOfPruned), "a child of a pruned parent a row takes loads at lanes")
 			require.False(t, pool.Exists(childOfUnread), "a parent the store failed to read is not judged as pruned")
-			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(cappedChild), "a capped record loads where the cap only counts")
+			require.False(t, pool.Exists(cappedChild), "a capped record does not load where the cap acts")
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(staleBlockIDs), "the rows, not its block IDs, say it is unmined")
 			require.False(t, pool.Exists(minedParent))
 
@@ -599,13 +599,13 @@ func TestLaneWindowReloadFails(t *testing.T) {
 			want:   "holds no rows of 1 of the 11 blocks",
 		},
 		{
-			// The window starts at the cap, so a reload with no cap has nothing to read from.
+			// The cap acts at lanes, so a cap that cannot be read fails the reload before the window.
 			name:   "a cap read that fails at lanes",
 			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
 			height: 1005,
 			capErr: errors.NewServiceError("blockchain unavailable"),
 			noRead: true,
-			want:   "no reload target to read the lane window for",
+			want:   "reading the running cap",
 		},
 		{
 			name:   "an index that does not hold the target",
