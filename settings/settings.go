@@ -188,6 +188,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 		},
 		Aerospike: AerospikeSettings{
 			Debug:                           getBool("aerospike_debug", false, alternativeContext...),
+			LogRetryCauses:                  getBool("aerospike_logRetryCauses", false, alternativeContext...),
 			Host:                            getString("aerospike_host", "localhost", alternativeContext...),
 			BatchPolicyURL:                  getURL("aerospike_batchPolicy", "defaultBatchPolicy", alternativeContext...),
 			ReadPolicyURL:                   getURL("aerospike_readPolicy", "defaultReadPolicy", alternativeContext...),
