@@ -139,9 +139,9 @@ var lanePositionWrites = []struct{ table, sql string }{
 }
 
 // WriteLanePositions writes each transaction's position on every row of it that holds none, in
-// batches of LaneConversionBatch transactions, each batch one database transaction over the five
-// tables, and returns how many rows it set by table. A position that is not valid is refused before
-// anything is written.
+// batches of LaneConversionBatch transactions, each batch one database transaction over the four
+// record and journal tables, and returns how many rows it set by table. A position that is not
+// valid is refused before anything is written.
 func WriteLanePositions(ctx context.Context, pool *pgxpool.Pool, items []LanePosition) (LaneWriteCounts, error) {
 	for _, it := range items {
 		if err := lane.CheckPosition(it.Position); err != nil {
@@ -806,11 +806,12 @@ func loadLeafPositions(ctx context.Context, conn *pgxpool.Conn, leaf int16, sour
 // laneWalSettingTable records the server's max_wal_size while the coin step runs under its own.
 const laneWalSettingTable = "lane_conversion_wal_setting"
 
-// laneWalLowerSQL writes the coin step's max_wal_size and laneWalReloadSQL applies it; a test
-// replaces them to make either fail.
+// laneWalLowerSQL writes the coin step's max_wal_size and laneWalReloadSQL applies it, and
+// lanePutBackReloadSQL applies the value put back; a test replaces them to make any of them fail.
 var (
-	laneWalLowerSQL  = "ALTER SYSTEM SET max_wal_size = '" + laneCoinWalSize + "'"
-	laneWalReloadSQL = "SELECT pg_reload_conf()"
+	laneWalLowerSQL      = "ALTER SYSTEM SET max_wal_size = '" + laneCoinWalSize + "'"
+	laneWalReloadSQL     = "SELECT pg_reload_conf()"
+	lanePutBackReloadSQL = "SELECT pg_reload_conf()"
 
 	// lanePutBackStarting runs as the put-back starts on the step's connection; a test closes it there.
 	lanePutBackStarting = func(*pgxpool.Conn) {}
@@ -977,7 +978,7 @@ func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fro
 		return errors.NewStorageError("[utxoset] put max_wal_size back to %s", setting, err)
 	}
 
-	if err := reloadConf(ctx, conn, `SELECT pg_reload_conf()`); err != nil {
+	if err := reloadConf(ctx, conn, lanePutBackReloadSQL); err != nil {
 		return err
 	}
 
