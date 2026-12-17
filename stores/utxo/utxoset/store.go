@@ -219,6 +219,10 @@ type Store struct {
 	// Tests only.
 	markReleaseHook func()
 
+	// lookupStepHook, when set, runs in lookupManyLane after step 1 (the identity and first
+	// containment reads) and after step 2 (the UTXO read), with the step's number. Tests only.
+	lookupStepHook func(step int)
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
@@ -293,12 +297,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if tSettings.UtxoStore.LaneMigration.Stamps() {
 		if err := settings.CheckLaneMigration(tSettings.UtxoStore.LaneMigration); err != nil {
 			return nil, err
-		}
-
-		// utxoset's tx_mined stamp, its lookups and its copy-forward still need the mined write,
-		// which lanes stops, so utxoset has no lanes stage yet.
-		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
-			return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes is not supported on the utxoset store yet; run it at off or shadow")
 		}
 	}
 
