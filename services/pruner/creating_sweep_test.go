@@ -2135,6 +2135,59 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 	})
 }
 
+// The parent read serves only the announce, so it comes after the roll-forward: a refused read still
+// lets an unwinnable record roll back, and a finalized record keeps its announce owed on the retry
+// list, as a failed announce does.
+func TestSweepCreatingTxsRefusedParentReadOnlyHoldsTheAnnounce(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	parent := chainhash.Hash{0xd1}
+
+	for name, unwinnable := range map[string]bool{"a winnable record": false, "an unwinnable record": true} {
+		t.Run(name, func(t *testing.T) {
+			txA := oneOutputTx(1)
+			hashA := *txA.TxIDChainHash()
+
+			store := &fakeSweepStore{
+				NullStore:   ns,
+				stale:       []chainhash.Hash{hashA},
+				getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}}},
+				parentReads: map[chainhash.Hash]*meta.Data{parent: {UnminedSince: 90}}, // unmined, no lane position
+			}
+			if unwinnable {
+				store.spendErr, store.spendSpends = errors.ErrSpent, []*utxo.Spend{{Vout: 8, Err: errors.ErrSpent}}
+			}
+
+			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+			s := newSweepServer(t, store)
+			s.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+			s.blockAssemblyClient = ba
+			s.sweepCreatingTxs(context.Background(), 500)
+
+			require.Zero(t, ba.calls, "the record is not announced")
+
+			if unwinnable {
+				require.Equal(t, []string{"begin", "unspend", "release", "end"}, store.events, "the refused read does not hold back the rollback, which runs to its end")
+				require.Equal(t, []chainhash.Hash{hashA}, store.ended)
+				require.Empty(t, store.finalized)
+
+				return
+			}
+
+			require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
+			require.Empty(t, store.unlocked, "it stays locked")
+
+			s.handOffMu.Lock()
+			defer s.handOffMu.Unlock()
+
+			require.Len(t, s.handOffs, 1, "its announce is owed on the retry list")
+			require.Equal(t, stageAnnounce, s.handOffs[0].stage)
+		})
+	}
+}
+
 // flakyBlockAssembly fails the first failures Store calls, or all of them when failures is negative,
 // and records each call with the validated height it named.
 type flakyBlockAssembly struct {
