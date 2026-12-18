@@ -498,6 +498,12 @@ record, or a parent copy entry whose parent has no record. A store with gaps is 
 still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.
 
+It converts only an Aerospike or utxoset UTXO store, so only those reach strict lane input. Do not
+switch a converted node to the SQL or pebble UTXO store. Neither has the lock block assembly's running
+cap takes on transactions over the cap under strict lane input, so every such lock fails. From
+`utxostore_laneMigration=rows` on, neither can serve the lane-window read block assembly reloads from,
+so the reload fails.
+
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a

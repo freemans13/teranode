@@ -2,6 +2,8 @@ package blockassembly
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -22,8 +24,11 @@ import (
 // position against the cap for its target, block assembly's current block: a record below its
 // lane's cap grant, and a record that spends one the reload skipped, is skipped, left locked, locked
 // when it is not, and kept as dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
-// is retried. At utxostore_laneMigration shadow before the historical conversion, and at lanes, the
-// reload loads as today and only counts what it would skip.
+// is retried. At utxostore_laneMigration shadow before the historical conversion the reload loads as
+// today and only counts what it would skip. At rows and lanes the reload reads the lane window
+// (laneWindowLoad), which judges each record by the lane rows of block assembly's chain. A record
+// found mined is not loaded: at rows it is passed on only for the repair of its unmined mark, and at
+// lanes, where no block unlocks a record, one read locked is unlocked (minedLocked).
 
 // reloadCap judges one reload's records against the running cap.
 type reloadCap struct {
@@ -41,7 +46,10 @@ type reloadCap struct {
 	// read locked, since the lock also reports which a block has mined. locked counts those locked.
 	skipped map[chainhash.Hash]*utxo.UnminedTransaction
 	// mined holds the skipped records the lock found mined, which the reload leaves as they are
-	mined       map[chainhash.Hash]struct{}
+	mined map[chainhash.Hash]struct{}
+	// minedLocked holds the records the lane window found mined that were read locked, which the
+	// reload unlocks at lanes, where no block does
+	minedLocked []chainhash.Hash
 	toLock      []chainhash.Hash
 	locked      int
 	overCap     int
@@ -298,24 +306,30 @@ func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights 
 }
 
 // unlockable returns locked without the records the cap skipped, which stay locked, and those its
-// lock found mined, which are left as they are.
+// lock found mined, which are left as they are: a block's mined write unlocks them. At lanes no block
+// writes a record, so the records the lane window found mined that were read locked are added
+// (minedLocked); the window loads none of them, so none is in locked already.
 func (r *reloadCap) unlockable(locked []chainhash.Hash) []chainhash.Hash {
-	if r == nil || !r.acts || len(r.skipped)+len(r.mined) == 0 {
+	if r == nil || !r.acts {
 		return locked
 	}
 
-	kept := locked[:0]
+	kept := locked
 
-	for _, hash := range locked {
-		_, skipped := r.skipped[hash]
-		_, mined := r.mined[hash]
+	if len(r.skipped)+len(r.mined) > 0 {
+		kept = locked[:0]
 
-		if !skipped && !mined {
-			kept = append(kept, hash)
+		for _, hash := range locked {
+			_, skipped := r.skipped[hash]
+			_, mined := r.mined[hash]
+
+			if !skipped && !mined {
+				kept = append(kept, hash)
+			}
 		}
 	}
 
-	return kept
+	return append(kept, r.minedLocked...)
 }
 
 // lockReloadRoots locks, where the cap acts, the records skipped so far, which are those over the
@@ -449,7 +463,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 
 	if !r.acts || len(r.skipped) == 0 {
 		if !r.acts && r.overCap+r.descendants > 0 {
-			b.logger.Infof("[loadUnminedTransactions] %d records are over the running cap at height %d and %d spend one; at shadow before the lane conversion, and at lanes, they are only counted", r.overCap, r.height, r.descendants)
+			b.logger.Infof("[loadUnminedTransactions] %d records are over the running cap at height %d and %d spend one; at shadow before the lane conversion they are only counted", r.overCap, r.height, r.descendants)
 		}
 
 		b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, nil)
@@ -458,8 +472,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	}
 
 	// the store locks only what the longest chain has not mined; one mined since the read is not
-	// kept as dropped. A descendant of a root that locked can only be mined with that root, after
-	// the root's lock, so it leaves with it when that block's move forgets the root.
+	// kept as dropped, and is passed below so its skipped children are judged at the next block.
 	if len(r.toLock) > 0 {
 		if err := b.lockReloadSkipped(ctx, r); err != nil {
 			return err
@@ -468,7 +481,8 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 
 	prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(r.locked))
 
-	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped)
+	// a record the lock found mined is noted, so a skipped child of it is judged at the next block
+	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped, slices.Collect(maps.Keys(r.mined))...)
 
 	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, %d kept as dropped, %d of them locked by this reload", r.overCap, r.height, r.descendants, len(r.skipped), r.locked)
 
