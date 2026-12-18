@@ -45,8 +45,8 @@ type QueueStats struct {
 	// capacity.
 	MaxItems int64
 
-	// HeldCount is the transactions the reporting process holds in memory, queued plus already
-	// in subtrees. The ingest queue alone reads near empty while the in-memory limit is the
+	// HeldCount is the transactions the reporting process holds in memory: queued, already in
+	// subtrees, and kept dropped by the running cap. The ingest queue alone reads near empty while the in-memory limit is the
 	// bound that is full, so the fill predicate reads this next to Count.
 	HeldCount int64
 
@@ -118,9 +118,8 @@ type ClientI interface {
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
 	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
-	//     strict or no parent is still unmined. Where the running cap acts (not at lanes) block assembly
-	//     holds the transaction if such a parent is over the cap; the pruner's creating sweep passes
-	//     nil, so its records are not held
+	//     strict or no parent is still unmined. Where the running cap acts block assembly
+	//     holds the transaction if such a parent is over the cap
 	//
 	// Returns:
 	//   - bool: True if storage was successful
@@ -286,9 +285,8 @@ type Store interface {
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
 	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
-	//     strict or no parent is still unmined. Where the running cap acts (not at lanes) block assembly
-	//     holds the transaction if such a parent is over the cap; the pruner's creating sweep passes
-	//     nil, so its records are not held
+	//     strict or no parent is still unmined. Where the running cap acts block assembly
+	//     holds the transaction if such a parent is over the cap
 	//
 	// Returns:
 	//   - bool: True if storage was successful
