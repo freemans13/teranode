@@ -86,8 +86,11 @@ type capLockStore struct {
 	conflicting map[chainhash.Hash]bool
 	readErr     error
 	recordErr   map[chainhash.Hash]error
-	// reads counts the BatchDecorate calls
-	reads int
+	// reads counts the BatchDecorate calls that succeed, attempts every call; readDelay slows each
+	// read that succeeds, as a store that does not stop for a deadline
+	reads     int
+	attempts  atomic.Int32
+	readDelay time.Duration
 	// unlockErr fails SetLocked(false) while set; unlocked records the hashes SetLocked(false) took
 	unlockErr error
 	unlocked  []chainhash.Hash
@@ -110,9 +113,13 @@ func (s *capLockStore) heldFor(n int) bool {
 }
 
 func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	s.attempts.Add(1)
+
 	if err := s.Store.BatchDecorate(ctx, reads, fieldNames...); err != nil {
 		return err
 	}
+
+	time.Sleep(s.readDelay)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1665,12 +1672,38 @@ func TestRunningCapUnlockPassesOverAMissingRecord(t *testing.T) {
 	f.stp.unlockReadmitted(t.Context(), []chainhash.Hash{gone, live})
 	require.Equal(t, []chainhash.Hash{live}, f.stp.capUnlockPending, "the next block retries only the record still held")
 
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	attempts := f.store.attempts.Load()
+	require.Equal(t, []chainhash.Hash{gone, live}, f.stp.capHeld(cancelled, []chainhash.Hash{gone, live}), "a read cut off keeps what it did not read")
+	require.Equal(t, attempts, f.store.attempts.Load(), "and reads nothing once cancelled")
+
 	retry := f.stp.capUnlockPending
 	f.stp.capUnlockPending = nil
 	f.stp.unlockReadmitted(t.Context(), retry)
 
 	require.False(t, f.store.isLocked(live))
 	require.Empty(t, f.stp.capUnlockPending)
+
+	// a read that fails keeps every hash
+	f.store.mu.Lock()
+	f.store.readErr = errors.NewStorageError("read failed")
+	f.store.mu.Unlock()
+	require.Equal(t, []chainhash.Hash{gone, live}, f.stp.capHeld(t.Context(), []chainhash.Hash{gone, live}))
+
+	f.store.mu.Lock()
+	f.store.readErr = nil
+	f.store.mu.Unlock()
+
+	// reads past the deadline stop between batches, keeping those not read
+	readKeys, timeout := capReadmitReadKeys, capStoreTimeout
+	capReadmitReadKeys, capStoreTimeout = 1, 50*time.Millisecond
+	f.store.readDelay = capStoreTimeout + 10*time.Millisecond
+
+	t.Cleanup(func() { capReadmitReadKeys, capStoreTimeout = readKeys, timeout })
+
+	ghost := capTxHash("ghost")
+	require.Equal(t, []chainhash.Hash{live, ghost}, f.stp.capHeld(t.Context(), []chainhash.Hash{gone, live, ghost}))
 }
 
 // At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can
