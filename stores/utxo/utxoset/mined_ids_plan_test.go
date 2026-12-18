@@ -366,6 +366,10 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "judgeSuspectsSQL", sql: inline(judgeSuspectsSQL, lit{2, pinFloor}, lit{3, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "laneAuditOwnPositionsSQL", sql: inline(laneAuditOwnPositionsSQL, lit{2, pinLeaf}), leaf: true},
 		{name: "laneAuditTxBlocksSQL", sql: laneAuditTxBlocksSQL},
+		{name: "laneCarrySQL", sql: laneCarrySQL},
+		{name: "laneIdentsSQL", sql: first(laneIdentsCall(int16(pinLeaf), nil, 0)), leaf: true},
+		{name: "laneInpointsSQL", sql: inline(laneInpointsSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "laneRetireSQL", sql: first(laneRetireCall(int16(pinLeaf), nil, nil)), leaf: true},
 		{name: "laneJournalKeptSQL", sql: fmt.Sprintf(laneJournalKeptSQL, ", lane_position", parts.journal)},
 		{name: "laneJournalRowsSQL", sql: laneJournalRowsSQL},
 		{name: "laneJournalScanSQL", sql: fmt.Sprintf(laneJournalScanSQL, ", lane_position", parts.journal), scanByDesign: true},
@@ -422,6 +426,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "recordMinedSQL", sql: inline(recordMinedSQL, lit{1, pinLeaf}, lit{6, pinFloor}), floor: true, leaf: true},
 		{name: "recoverySelectSQL", sql: recoverySelectSQL},
 		{name: "recoveryUpdateSQL", sql: recoveryUpdateSQL},
+		{name: "recreateProbeSQL", sql: inline(recreateProbeSQL, lit{6, pinFloor}), floor: true},
 		{name: "refusedSpendLanesSQL", sql: refusedSpendLanesSQL},
 		{name: "releaseIdentLockSQL", sql: inline(releaseIdentLockSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "releaseMinedLockSQL", sql: inline(releaseMinedLockSQL, lit{3, pinFloor}), floor: true},
@@ -443,12 +448,17 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "spendLanesSQL", sql: spendLanesSQL},
 		{name: "spenderLaneSQL", sql: spenderLaneSQL},
 		{name: "spenderSQL", sql: spenderSQL},
+		{name: "youngSpendSQL", sql: inline(youngSpendSQL, lit{4, pinFloor})},
 		{name: "spendingDataSQL", sql: inline(spendingDataSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "spendsMadeBySQL", sql: spendsMadeBySQL},
 		{name: "spentParentFactsLaneSQL", sql: inline(spentParentFactsLaneSQL, litBool(4, true))},
 		{name: "spentParentFactsLaneSQL", sql: inline(spentParentFactsLaneSQL, litBool(4, false))},
 		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, true))},
 		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, false))},
+		{name: "spentParentAnyFactsLaneSQL", sql: inline(spentParentAnyFactsLaneSQL, litBool(4, true))},
+		{name: "spentParentAnyFactsLaneSQL", sql: inline(spentParentAnyFactsLaneSQL, litBool(4, false))},
+		{name: "spentParentAnyFactsSQL", sql: inline(spentParentAnyFactsSQL, litBool(4, true))},
+		{name: "spentParentAnyFactsSQL", sql: inline(spentParentAnyFactsSQL, litBool(4, false))},
 		{name: "stampSuspectMarkerSQL", sql: inline(stampSuspectMarkerSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "stampPageSQL", sql: inline(stampPageSQL, lit{3, pinLeaf}, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true, leaf: true},
 		{name: "stampUTXOsSQL", sql: stampUTXOsSQL},
@@ -472,10 +482,15 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "unminedSQL", sql: unminedSQL},
 		{name: "unspendLaneSQL", sql: inline(unspendLaneSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
 		{name: "unspendSQL", sql: inline(unspendSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
+		{name: "unwindPresenceSQL", sql: inline(unwindPresenceSQL, lit{1, pinLeaf}, lit{5, pinFloor}), floor: true, leaf: true},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, true))},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, false))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, false))},
+		{name: "utxoFactsAnyLaneSQL", sql: inline(utxoFactsAnyLaneSQL, litBool(5, true))},
+		{name: "utxoFactsAnyLaneSQL", sql: inline(utxoFactsAnyLaneSQL, litBool(5, false))},
+		{name: "utxoFactsAnySQL", sql: inline(utxoFactsAnySQL, litBool(5, true))},
+		{name: "utxoFactsAnySQL", sql: inline(utxoFactsAnySQL, litBool(5, false))},
 		{name: "utxoIndexStatsSQL", sql: utxoIndexStatsSQL},
 		{name: "zeroUndoProbeSQL", sql: zeroUndoProbeSQL},
 	}
@@ -1008,3 +1023,6 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 		}
 	}
 }
+
+// first is the statement text of a (statement, arguments) pair, for planning what a caller runs.
+func first(sql string, _ []any) string { return sql }

@@ -2,7 +2,10 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -108,4 +111,32 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	require.Equal(t, WidthsFor(effective), s.widths, "the database keeps the widths it recorded")
 	require.Equal(t, uint32(8), s.journalRetention)
 	require.NoError(t, s.Close(ctx))
+}
+
+// warnRecorder keeps the warnings a store logs.
+type warnRecorder struct {
+	ulogger.TestLogger
+
+	mu    sync.Mutex
+	warns []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.warns = append(w.warns, fmt.Sprintf(format, args...))
+}
+
+func (w *warnRecorder) has(s string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for _, m := range w.warns {
+		if strings.Contains(m, s) {
+			return true
+		}
+	}
+
+	return false
 }
