@@ -263,6 +263,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		LaneAuditTables, 100, nil, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.NoError(t, err)
 	require.Equal(t, LaneAuditTables, progressed)
+	require.False(t, tally.ConversionWrites, "the standalone audit, with no numbering index, judges the store as it stands")
 
 	require.Equal(t, map[audit.Count]int64{
 		audit.OwnLane:                5,                                        // main, off-chain, both rows of the mined-later record, and ghost's preserved row
@@ -278,7 +279,8 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.ParentsSampleMatch:     9,
 		audit.ParentsSampleWrong:     2,
 		audit.ParentsSampleUnchecked: 1, // the child of a transaction never stored
-		audit.ParentsMissing:         7, // unmined, both rows of the mined-later record, the three spenders and ghost's preserved row
+		audit.ParentsMissing:         6, // unmined, both rows of the mined-later record and the three spenders
+		audit.ParentsNoInputs:        1, // ghost's preserved row, written with no inpoints, as below the checkpoint
 		audit.ParentsNotApplicable:   7,
 		audit.CoinWithPosition: int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs) +
 			len(stampedCoinbase.Outputs) - 1 + len(wrongCoinbase.Outputs) + len(notCoinbase.Outputs)),
@@ -293,6 +295,39 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.CoverCoinSkipped:       int64(len(identTx.Outputs) + len(stampedOff.Outputs)), // not stamped; off the main chain
 	}, tally.Counts)
 	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7 + int64(len(children)+len(families)), "utxoset preserved_parent": 3}, tally.Kinds)
+
+	// With block 11 1,440 deep, the repair reads both coin tables: spentStamped's journal row as well
+	// as the unspent outputs. identTx's coins name genesis's block ID 0 but no mined block, so add none.
+	deep := audit.NewTally(audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0))
+	for _, table := range []string{"utxo", "spend_journal"} {
+		_, err = auditCoinTable(ctx, pool, deep, nil, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
+		require.NoError(t, err)
+	}
+
+	repaired := map[uint32]map[uint8][]uint64{}
+	for id, lanes := range deep.Repairs() {
+		repaired[id] = map[uint8][]uint64{}
+		for l, bm := range lanes {
+			repaired[id][l] = bm.ToArray()
+		}
+	}
+
+	require.Equal(t, map[uint32]map[uint8][]uint64{11: {3: {5, 7, 9}}}, repaired)
+
+	// A preserved row whose containment row is gone still says its block took its position.
+	preserved := chainhash.HashH([]byte("preserved, its containment row dropped"))
+	_, err = s.pool.Exec(ctx, `INSERT INTO preserved_parent (txid, mined_height, block_id, subtree_idx, created_height, preserve_until, lane_position)
+		VALUES ($1, 100, 11, 0, 100, 2000, $2)`, preserved[:], lane.Pack(3, 11))
+	require.NoError(t, err)
+
+	kept := audit.NewTally(audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0))
+	_, err = auditRecordTable(ctx, pool, kept, audit.NewSampler(0), nil, "preserved_parent", "ARRAY[r.block_id]", nil)
+	require.NoError(t, err)
+	require.Len(t, kept.Repairs(), 1)
+	require.Equal(t, []uint64{11}, kept.Repairs()[11][3].ToArray())
+
+	_, err = s.pool.Exec(ctx, `DELETE FROM preserved_parent WHERE txid = $1`, preserved[:])
+	require.NoError(t, err)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
@@ -439,6 +474,7 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 
 	tally, err := AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, index, nil)
 	require.NoError(t, err)
+	require.True(t, tally.ConversionWrites, "the conversion's scan, which numbers, judges a store its writes fill")
 
 	for count, want := range map[audit.Count]int64{
 		audit.NumberInBlock:  4, // first, second, pruned and seeded
@@ -575,8 +611,11 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 		utxo.WithParentLanePositions([]uint64{lane.Pack(2, 2)}), utxo.WithMinedBlockInfo(mined))
 	require.NoError(t, err)
 
+	// Its copy is missing and it stores no inpoints, as a record written below the checkpoint: no copy
+	// can be built, and at lanes nothing reads one, so it does not block completion.
 	tally, found = gaps()
-	require.Equal(t, []audit.Gap{{What: audit.ParentsMissing, N: 1}}, found, "counts %v", tally.Counts)
+	require.Empty(t, found, "counts %v", tally.Counts)
+	require.Equal(t, int64(1), tally.Counts[audit.ParentsNoInputs])
 
 	unpositioned := mkTx(t, 1, 7_000)
 	_, err = s.Create(ctx, unpositioned, 102)
@@ -586,7 +625,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 	require.Equal(t, []audit.Gap{
 		{What: audit.NumberInSuffix, N: 1},
 		{What: audit.OwnNone, N: 1},
-		{What: audit.ParentsMissing, N: 2},
+		{What: audit.ParentsMissing, N: 1},
 		{What: audit.CoverNoOwn, N: 1},
 		{What: audit.CoinWithoutPosition, N: 1},
 	}, found, "counts %v", tally.Counts)

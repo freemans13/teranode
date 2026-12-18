@@ -108,6 +108,9 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 // subtree for numbering, in txid order.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
+	// Only the conversion builds a numbering index, and only its scan judges the store as one whose
+	// conversion writes positions; the standalone audit keeps the verdict of a store as it stands.
+	tally.ConversionWrites = numbering != nil
 
 	if err := CheckLaneAuditTables(tables); err != nil {
 		return tally, err
@@ -218,6 +221,10 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		coinbase := flags&FlagCoinbase != 0
 
 		copyCount, entries := parentCopy(coinbase, parents)
+		if copyCount == audit.ParentsMissing && inpoints == nil {
+			// Written below the checkpoint: no inpoints, so no copy can be built from them.
+			copyCount = audit.ParentsNoInputs
+		}
 		if copyCount == audit.ParentsPresent {
 			copyCount = tally.ParentCopyCount(entries)
 		}
@@ -235,6 +242,14 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		}
 
 		record.BlockIDs = blockIDList(blockIDs)
+
+		switch {
+		case len(record.BlockIDs) != 1:
+		case table == "tx_mined":
+			tally.RepairFromRecord(record.BlockIDs[0], record.Own)
+		case table == "preserved_parent":
+			tally.RepairFromPreserved(record.BlockIDs[0], record.Own)
+		}
 
 		if number != nil {
 			c := backfill.Copy{Identity: identity, Coinbase: coinbase, Own: record.Own}
@@ -473,6 +488,13 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 			bad++
 		default:
 			present++
+
+			// The rows check below queues journal rows as well as unspent outputs, so the repair reads
+			// both: a creator whose outputs are all spent keeps its position on its journal rows only.
+			if minedHeight > 0 {
+				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+			}
+
 			tally.AddCoin(uint32(blockID), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
 		}
 

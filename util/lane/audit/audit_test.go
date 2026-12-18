@@ -3,6 +3,11 @@ package audit
 import (
 	"bytes"
 	"cmp"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,12 +43,14 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"coinbase naming another block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{12}}, OwnCoinbaseLaneWrong, CoverNoOwn},
 		{"coinbase lane on a non-coinbase", Record{Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLaneNotCB, CoverNoOwn},
 		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
+		{"coinbase in another lane, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverQueued},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A walk from height 0 holds genesis, whose block ID is 0 too.
 			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
+			tally.ConversionWrites = strings.Contains(tc.name, "where the conversion repairs rows")
 			tc.record.Kind = "test"
 			tc.record.Parents = ParentsPresent
 			tally.Add(tc.record)
@@ -113,12 +120,13 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 // Every numbering outcome but a kept position has a count, and only the store faults are faults.
 func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	tally := NewTally(testChain(0))
+	tally.ConversionWrites = true
 
-	for o := backfill.Positioned; o <= backfill.SeededPastTip; o++ {
+	for o := backfill.Positioned; o <= backfill.CoinbaseOffMain; o++ {
 		tally.CountNumbering(o)
 	}
 
-	require.Len(t, tally.Counts, 7, "every outcome but Positioned")
+	require.Len(t, tally.Counts, 8, "every outcome but Positioned")
 
 	for o, c := range numberingCounts {
 		require.Equal(t, int64(1), tally.Counts[c])
@@ -126,6 +134,12 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	}
 
 	require.True(t, IsFault(NumberBinsUnreadable))
+
+	// A store whose conversion writes no coinbase position (Aerospike) counts an unplaced coinbase as
+	// it always did.
+	readOnly := NewTally(testChain(0))
+	readOnly.CountNumbering(backfill.CoinbaseOffMain)
+	require.Equal(t, map[Count]int64{NumberCoinbase: 1}, readOnly.Counts)
 }
 
 // A coin is queued against the block it names, or for a coinbase in lane 254 the block its position
@@ -271,6 +285,63 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.True(t, IsReadFailure(PageMasterUnread))
 	require.True(t, IsReadFailure(ParentsSampleUnread))
 	require.False(t, IsReadFailure(OwnNone))
+
+	// The report prints only the counts reportOrder lists, so it lists every Count this package declares.
+	listed := map[Count]bool{}
+	for _, c := range reportOrder {
+		listed[c] = true
+	}
+
+	for _, c := range declaredCounts(t) {
+		require.True(t, listed[c], "reportOrder misses %q", c)
+	}
+}
+
+// declaredCounts reads every constant of type Count from this package's source.
+func declaredCounts(t *testing.T) []Count {
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+
+	var counts []Count
+
+	fset := token.NewFileSet()
+
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		require.NoError(t, err)
+
+		for _, decl := range f.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+
+			for _, spec := range gen.Specs {
+				vs := spec.(*ast.ValueSpec)
+				if typ, ok := vs.Type.(*ast.Ident); !ok || typ.Name != "Count" {
+					continue
+				}
+
+				for _, v := range vs.Values {
+					lit, ok := v.(*ast.BasicLit)
+					require.True(t, ok, "a Count constant is a string literal")
+
+					s, err := strconv.Unquote(lit.Value)
+					require.NoError(t, err)
+
+					counts = append(counts, Count(s))
+				}
+			}
+		}
+	}
+
+	require.NotEmpty(t, counts)
+
+	return counts
 }
 
 // A chain's blocks are in rising height whatever order they are given in.
