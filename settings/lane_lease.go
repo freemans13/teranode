@@ -21,7 +21,7 @@ const (
 	LaneMigrationRows LaneMigration = "rows"
 	// LaneMigrationLanes stops the mined write: block validation's mined step writes the block's
 	// lane rows and proof file and sets mined_set, and its parent and duplicate checks answer from
-	// the rows. Supported on the Aerospike store only.
+	// the rows. Supported on the Aerospike and utxoset stores only.
 	LaneMigrationLanes LaneMigration = "lanes"
 )
 
@@ -118,17 +118,6 @@ func (s *Settings) CheckLaneCap() error {
 
 	if s.UtxoStore.UnminedTxRetention >= s.GlobalBlockHeightRetention {
 		return errors.NewConfigurationError("utxostore_unminedTxRetention (%d) must be below global_blockHeightRetention (%d) at utxostore_laneMigration=%s", s.UtxoStore.UnminedTxRetention, s.GlobalBlockHeightRetention, s.UtxoStore.LaneMigration)
-	}
-
-	return nil
-}
-
-// CheckNettedListWrite refuses utxostore_nettedListWrite at utxostore_laneMigration=lanes, where
-// create-first's recovery is not designed yet. CheckLaneMigration refuses lanes in this build too;
-// this check keeps the pair refused once a build accepts lanes.
-func (u *UtxoStoreSettings) CheckNettedListWrite() error {
-	if u.NettedListWrite && u.LaneMigration == LaneMigrationLanes {
-		return errors.NewConfigurationError("utxostore_nettedListWrite is not supported at utxostore_laneMigration=lanes; set it to false")
 	}
 
 	return nil

@@ -88,8 +88,12 @@ type Store struct {
 	// CREATE TABLE IF NOT EXISTS is not concurrency-safe in PostgreSQL.
 	journalDDL sync.Mutex
 
-	// journalRetention is how far back spends stay undoable, in blocks.
+	// journalRetention is how far back spends stay undoable, in blocks, as configured. Readers use
+	// journalKeep, which raises it at lanes.
 	journalRetention uint32
+
+	// journalRaised logs, once, that journalKeep raised the journal retention.
+	journalRaised sync.Once
 
 	// bodyWindow is the tx_body partition the last create landed in, so the catalog is only
 	// touched when it changes.
@@ -219,6 +223,10 @@ type Store struct {
 	// Tests only.
 	markReleaseHook func()
 
+	// lookupStepHook, when set, runs in lookupManyLane after step 1 (the identity and first
+	// containment reads) and after step 2 (the UTXO read), with the step's number. Tests only.
+	lookupStepHook func(step int)
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
@@ -293,12 +301,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if tSettings.UtxoStore.LaneMigration.Stamps() {
 		if err := settings.CheckLaneMigration(tSettings.UtxoStore.LaneMigration); err != nil {
 			return nil, err
-		}
-
-		// utxoset's tx_mined stamp, its lookups and its copy-forward still need the mined write,
-		// which lanes stops, so utxoset has no lanes stage yet.
-		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
-			return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes is not supported on the utxoset store yet; run it at off or shadow")
 		}
 	}
 
@@ -665,6 +667,8 @@ func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
 
 	s.logger.Infof("[utxoset] retention %d: partitions %s blocks wide; tx_body retention %d, spend journal retention %d, stamp depth %d, create probe reach %d",
 		cfg.retention, recorded, h.bodyRetention, h.journalRetention, h.stampDepth, h.claimReach)
+
+	s.journalKeep() // logs a raise at lanes once, at open
 
 	return nil
 }

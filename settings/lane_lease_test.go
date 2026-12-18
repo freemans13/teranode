@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -81,25 +82,6 @@ func TestCheckLaneCap(t *testing.T) {
 		s.GlobalBlockHeightRetention = tt.keep
 
 		require.Equal(t, tt.refused, s.CheckLaneCap() != nil, "%s cap %d retention %d", tt.step, tt.cap, tt.keep)
-	}
-}
-
-// The netted list write is refused only at lanes, where nothing tells the creating sweep that a
-// tentative record belongs to a block.
-func TestCheckNettedListWrite(t *testing.T) {
-	for _, tc := range []struct {
-		step    LaneMigration
-		netted  bool
-		refused bool
-	}{
-		{LaneMigrationOff, true, false},
-		{LaneMigrationShadow, true, false},
-		{LaneMigrationRows, true, false},
-		{LaneMigrationLanes, true, true},
-		{LaneMigrationLanes, false, false},
-	} {
-		u := UtxoStoreSettings{LaneMigration: tc.step, NettedListWrite: tc.netted}
-		require.Equal(t, tc.refused, u.CheckNettedListWrite() != nil, "%s netted %t", tc.step, tc.netted)
 	}
 }
 
@@ -240,4 +222,20 @@ func TestCheckLaneLeaseBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The utxostore_laneMigration text says lanes runs on utxoset as well as Aerospike, and how utxoset's
+// identity rows leave at lanes, so an operator is not told utxoset refuses a step it now runs.
+func TestLaneMigrationDocNamesUtxosetAtLanes(t *testing.T) {
+	field, ok := reflect.TypeOf(UtxoStoreSettings{}).FieldByName("LaneMigration")
+	require.True(t, ok)
+
+	longdesc, usage := field.Tag.Get("longdesc"), field.Tag.Get("usage")
+
+	require.Contains(t, usage, "lanes on Aerospike and utxoset only")
+	require.Contains(t, longdesc, "Only the Aerospike and utxoset UTXO stores run at lanes")
+	require.Contains(t, longdesc, "Aerospike and utxoset only\n- **rows**")
+	require.Contains(t, longdesc, "On utxoset, lanes writes no new containment row (tx_mined)")
+	require.NotContains(t, longdesc, "Only the Aerospike UTXO store runs at lanes")
+	require.NotContains(t, longdesc, "(Lanes, above); Aerospike only")
 }
