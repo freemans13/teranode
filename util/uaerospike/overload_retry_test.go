@@ -1,6 +1,7 @@
 package uaerospike
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -22,6 +23,29 @@ func newOverloadTestClient(maxElapsed, baseBackoff, maxBackoff time.Duration) *C
 
 func overloadErr(code types.ResultCode) aerospike.Error {
 	return &aerospike.AerospikeError{ResultCode: code}
+}
+
+// breakerRefusalErr stands in for the client's chained error, whose wrapped field cannot be set
+// from outside the client: the outer code is the embedded error's, and the breaker's code sits
+// inside the chain.
+type breakerRefusalErr struct {
+	outerErr
+}
+
+// outerErr names the embedded error, so its field does not shadow the Error method.
+type outerErr = aerospike.Error
+
+func (e breakerRefusalErr) Matches(rcs ...types.ResultCode) bool {
+	return e.outerErr.Matches(rcs...) || slices.Contains(rcs, types.MAX_ERROR_RATE)
+}
+
+// timeoutRefusalErr is a breaker refusal whose chain also holds an earlier attempt's timeout.
+type timeoutRefusalErr struct {
+	breakerRefusalErr
+}
+
+func (e timeoutRefusalErr) Matches(rcs ...types.ResultCode) bool {
+	return e.breakerRefusalErr.Matches(rcs...) || slices.Contains(rcs, types.TIMEOUT)
 }
 
 func newTestBatchRecords(t *testing.T, n int) []aerospike.BatchRecordIfc {
@@ -311,6 +335,118 @@ func TestRetryBatchOnOverload(t *testing.T) {
 		for _, rec := range records {
 			require.Equal(t, types.OK, rec.BatchRec().ResultCode)
 		}
+	})
+
+	t.Run("a record refused alone on its node is resubmitted", func(t *testing.T) {
+		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
+		records := newTestBatchRecords(t, 3)
+
+		// A one-key share of a batch goes out as a single command, which stamps the record with
+		// MAX_RETRIES_EXCEEDED and keeps the breaker's MAX_ERROR_RATE inside the error chain.
+		refused := breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}
+
+		var callSizes []int
+		err := c.retryBatchOnOverload(records, func(recs []aerospike.BatchRecordIfc) aerospike.Error {
+			callSizes = append(callSizes, len(recs))
+
+			for _, rec := range recs {
+				if len(callSizes) == 1 && rec == records[1] {
+					rec.BatchRec().ResultCode = types.MAX_RETRIES_EXCEEDED
+					rec.BatchRec().Err = refused
+				} else {
+					setResult(rec, types.OK)
+				}
+			}
+
+			if len(callSizes) == 1 {
+				return refused
+			}
+
+			return nil
+		})
+
+		require.Nil(t, err)
+		require.Equal(t, []int{3, 1}, callSizes, "the refused record must be resent")
+		require.Nil(t, records[1].BatchRec().Err)
+	})
+
+	// A write that may have been applied by an earlier attempt is not resent: resending a write
+	// that is not idempotent could apply it twice.
+	for _, tc := range []struct {
+		name    string
+		code    types.ResultCode
+		refused aerospike.Error
+		inDoubt bool
+	}{
+		{"an in-doubt record refused alone is not resubmitted", types.MAX_RETRIES_EXCEEDED, breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}, true},
+		{"a record refused alone after a timeout is not resubmitted", types.MAX_RETRIES_EXCEEDED, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, false},
+		{"an in-doubt record the device refused is not resubmitted", types.DEVICE_OVERLOAD, overloadErr(types.DEVICE_OVERLOAD), true},
+		{"a breaker-refused record after a timeout is not resubmitted", types.MAX_ERROR_RATE, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_ERROR_RATE)}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
+			records := newTestBatchRecords(t, 3)
+
+			refused := tc.refused
+
+			var callSizes []int
+			err := c.retryBatchOnOverload(records, func(recs []aerospike.BatchRecordIfc) aerospike.Error {
+				callSizes = append(callSizes, len(recs))
+
+				for _, rec := range recs {
+					if rec == records[1] {
+						rec.BatchRec().ResultCode = tc.code
+						rec.BatchRec().Err = refused
+						rec.BatchRec().InDoubt = tc.inDoubt
+					} else {
+						setResult(rec, types.OK)
+					}
+				}
+
+				return nil
+			})
+
+			// The client reports such a record on the record with a nil batch error, so the call
+			// does too; callers read records one by one, and the held-back one keeps its error.
+			require.NoError(t, err)
+			require.Equal(t, []int{3}, callSizes, "a write that may have been applied must not be resent")
+			require.Equal(t, refused, records[1].BatchRec().Err)
+		})
+	}
+
+	// A node that timed out after receiving its writes leaves them unfinished and in doubt, while
+	// another node's breaker refusal makes the call fail with an overload code.
+	t.Run("an unfinished in-doubt record is not resubmitted and keeps an error", func(t *testing.T) {
+		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
+		records := newTestBatchRecords(t, 3)
+
+		var callSizes []int
+		err := c.retryBatchOnOverload(records, func(recs []aerospike.BatchRecordIfc) aerospike.Error {
+			callSizes = append(callSizes, len(recs))
+
+			if len(callSizes) > 1 {
+				for _, rec := range recs {
+					setResult(rec, types.OK)
+				}
+
+				return nil
+			}
+
+			records[0].BatchRec().ResultCode = types.NO_RESPONSE
+			records[0].BatchRec().InDoubt = true
+			setResult(records[1], types.MAX_ERROR_RATE)
+			setResult(records[2], types.OK)
+
+			return overloadErr(types.MAX_ERROR_RATE)
+		})
+
+		require.Equal(t, []int{3, 1}, callSizes, "only the refused record is resent")
+		require.NoError(t, err, "the refused record succeeded on the retry")
+
+		undecided := records[0].BatchRec()
+		require.NotNil(t, undecided.Err, "the in-doubt record must not read as written")
+		require.True(t, undecided.Err.Matches(types.NO_RESPONSE))
+		require.True(t, undecided.InDoubt)
 	})
 
 	t.Run("non-overload per-record errors are preserved and not resubmitted", func(t *testing.T) {

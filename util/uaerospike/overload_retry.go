@@ -298,16 +298,42 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 // overloadedRecords returns the subset of records that must be resubmitted.
 // includeUnfinished covers client-side rejections (e.g. the MAX_ERROR_RATE
 // breaker) where the call failed as a whole and unprocessed records still
-// carry their initial NO_RESPONSE result code.
+// carry their initial NO_RESPONSE result code. A record sent on its own to its
+// node carries the error of a single command, where the overload code can sit
+// under MAX_RETRIES_EXCEEDED, so its error chain is checked too. No record is
+// resent when its write may have been applied by an earlier attempt (in doubt,
+// or a timeout in the chain): resending a write that is not idempotent could
+// apply it twice.
 func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished bool) []aerospike.BatchRecordIfc {
 	var failed []aerospike.BatchRecordIfc
 
 	for _, rec := range records {
-		switch rec.BatchRec().ResultCode {
+		br := rec.BatchRec()
+
+		mayHaveApplied := br.InDoubt || (br.Err != nil && br.Err.Matches(types.TIMEOUT))
+
+		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
-			failed = append(failed, rec)
+			if !mayHaveApplied {
+				failed = append(failed, rec)
+			}
 		case types.NO_RESPONSE:
-			if includeUnfinished {
+			if !includeUnfinished {
+				continue
+			}
+
+			if !mayHaveApplied {
+				failed = append(failed, rec)
+				continue
+			}
+
+			// The client leaves an unfinished in-doubt write with no error of its own; once the
+			// retries can make the call succeed, the record must still read as undecided.
+			if br.Err == nil {
+				br.Err = &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE, InDoubt: true}
+			}
+		default:
+			if br.Err != nil && !mayHaveApplied && isOverloadError(br.Err) {
 				failed = append(failed, rec)
 			}
 		}
