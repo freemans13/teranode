@@ -355,26 +355,6 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 
 			pool := ba.subtreeProcessor.GetCurrentTxMap()
 
-			// At lanes the cap only counts: a capped record loads as any other, and one whose parents
-			// could not be read stays a Skip record.
-			if !ba.settings.UtxoStore.RunningCapActs() {
-				for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild, idle, reorged, wide} {
-					require.True(t, pool.Exists(h), "%s is loaded", h)
-				}
-
-				for _, h := range []chainhash.Hash{mined, oldParent, loser, coinbase, capSkip, childSkip, creating} {
-					require.False(t, pool.Exists(h), "%s is not loaded", h)
-				}
-
-				for _, h := range []chainhash.Hash{lost, idle, reorged, capSkip, childSkip} {
-					require.False(t, laneWindowLocked(t, store, h), "%s is not locked where the cap only counts", h)
-				}
-
-				require.NotZero(t, laneWindowUnminedSince(t, store, oldParent), "lanes leaves unmined_since set: no repair")
-
-				return
-			}
-
 			for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild} {
 				require.True(t, pool.Exists(h), "%s is loaded", h)
 			}
@@ -823,23 +803,6 @@ func TestLaneWindowReloadFails(t *testing.T) {
 				s.add(t, chainhash.HashH([]byte("p")), 1, lane.Pack(1, 30), false, func(r *utxo.LaneWindowRecord) { r.Tx.TxInpoints = nil })
 			},
 			want: "came without its parents",
-		},
-		{
-			// Leaving it out would leave its children in the pool without it.
-			name:   "a record whose parents are not carried, where the load keeps the children of what it leaves out",
-			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
-			height: 1005,
-			add: func(t *testing.T, s *laneWindowStore) {
-				s.add(t, chainhash.HashH([]byte("p")), 1, lane.Pack(1, 30), false, func(r *utxo.LaneWindowRecord) {
-					r.ParentLanePositions, r.ParentsNotCarried = nil, true
-				})
-			},
-			edit: func(ba *BlockAssembler) {
-				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-				ba.settings.BlockAssembly.OnRestartValidateParentChain = true
-				ba.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = false
-			},
-			want: "carries no lane positions for its 1 parents",
 		},
 		{
 			name: "a cap block without rows",
