@@ -264,8 +264,9 @@ type SubtreeProcessor struct {
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
 	// capReadmitFrom holds the hashes that left the dropped set as no longer unmined since
-	// readmitCapDrops last ran, true for one a block mined. Guarded by droppedMu.
-	capReadmitFrom map[chainhash.Hash]bool
+	// readmitCapDrops last ran, with the height of the block that mined one, else 0. Guarded by
+	// droppedMu.
+	capReadmitFrom map[chainhash.Hash]uint32
 	// capUnlockPending holds transactions re-admission put back in the pool whose unlock failed, for
 	// the next block's re-admission to retry. Guarded by droppedMu.
 	capUnlockPending []chainhash.Hash
@@ -2051,9 +2052,6 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	stp.SetUnminedLoading(true)
 	defer stp.SetUnminedLoading(false)
 
-	// the cap read for the old tip; the reload publishes the new one
-	stp.clearLaneCap(0)
-
 	// reset has no rollback: it commits to a new state (clearing currentTxMap
 	// below, then reloading) unconditionally, unlike moveForwardBlock/
 	// reorgBlocks which can still swap back before their own commit point. A
@@ -2255,6 +2253,12 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	// A successful rotation commits the reset. It may move back any block and reload from the
 	// UTXO store, so no kept block set is known to still hold mined transactions only.
 	stp.clearMinedSets()
+
+	// The cap read for the old tip goes, and the reload publishes the new one; a re-admission note
+	// for a block moved back is no longer trusted. Only here, once the reset is committed: one that
+	// fails before the rotation keeps its old tip and pool, for which both still hold.
+	stp.clearLaneCap(0)
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// The rotation above is itself the cure for any disk tx map error already
 	// pending, or already requesting a reset, before this point (a stale error
@@ -4084,15 +4088,17 @@ func (stp *SubtreeProcessor) AddPositionedBatchBounded(nodes []subtreepkg.Node, 
 	return stp.queue.enqueueCheckedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions, checkedSeq)
 }
 
-// heldBase is the count of transactions the subtrees hold, which the queue's in-memory limit
-// adds the queued and dequeued items to. During a load of the unmined transactions it reports at
-// least the limit. The load raises txCount one transaction at a time, so a producer reading it
+// heldBase is the count of transactions the subtrees hold, and of those the running cap keeps
+// dropped, which the queue's in-memory limit adds the queued and dequeued items to. A dropped
+// entry keeps a transaction's node and parents in memory, and with a stalled tip nothing else
+// bounds how many arrivals spending a dropped transaction it records. During a load of the unmined
+// transactions it reports at least the limit. The load raises txCount one transaction at a time, so a producer reading it
 // early in the load would see almost nothing held, fill the queue up to the limit, and the load
 // would then add the rest on top. Reading full instead refuses mempool ingest as held until the
 // load completes and makes Kafka backpressure pause rather than drop. Block transactions stay
 // exempt from the limit.
 func (stp *SubtreeProcessor) heldBase() int64 {
-	count := int64(stp.txCount.Load()) // nolint:gosec
+	count := int64(stp.txCount.Load()) + stp.capDroppedCount.Load() // nolint:gosec
 
 	if stp.unminedLoading.Load() > 0 {
 		return max(count, stp.queue.maxHeld)
@@ -4131,8 +4137,8 @@ func (stp *SubtreeProcessor) UnminedLoading() bool {
 	return stp.unminedLoading.Load() > 0
 }
 
-// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
-// already in subtrees. It reads atomics only, so a monitoring goroutine can call it.
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
+// in subtrees, and kept dropped by the running cap. It reads atomics only, so a monitoring goroutine can call it.
 //
 // Returns:
 //   - int64: Transactions held in memory
@@ -6213,6 +6219,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	}
 
 	stp.clearLaneCap(newTip)
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// A failed step puts back the map it captured, and a failed catch-up the
 	// map from before it, so a captured map must stay unchanged after the next
@@ -9054,7 +9061,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		}
 
 		// mines no drop, but the cap's judge walks the recorded moves through this one
-		stp.keepForCatchUpRollback(stp.forgetMinedCapDrops(nil, block.Header.Hash(), block.Header.HashPrevBlock))
+		stp.keepForCatchUpRollback(stp.forgetMinedCapDrops(nil, block.Height, block.Header.Hash(), block.Header.HashPrevBlock))
 
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
@@ -9094,7 +9101,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	}
 
 	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap, block.Header.Hash(), block.Header.HashPrevBlock); forgotten != nil {
+	forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height, block.Header.Hash(), block.Header.HashPrevBlock)
+	if forgotten = stp.noteCapParentsInOwnSubtrees(forgotten, block); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
