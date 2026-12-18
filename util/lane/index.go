@@ -34,8 +34,8 @@ import (
 // A reader starts each lane's floor from the lane's stored floor (StartFloor), the newest one whose
 // anchor is an ancestor of its tip, and folds the rows of the blocks above that anchor into it, so
 // every floor it holds rests on a floor the database holds and on rows. A lane with no stored floor
-// starts from position 1 once the reader has folded every row of the chain from genesis
-// (FromGenesis). Only a lane the index starts without either, as an index built block by block does,
+// starts from position 1 once the reader has folded every row of the chain from genesis, or has
+// proved at its start that the lane has no row at or below the anchor (FromGenesis). Only a lane the index starts without either, as an index built block by block does,
 // gets a floor of what it saw: below the first row it folded, where it saw nothing settle, no
 // position counts as settled unless a later block that took it folds, so the index never calls a
 // position settled that it did not see settle (BeforeStart).
@@ -1020,7 +1020,7 @@ func (s *IndexSnapshot) takerWhere(pos uint64, skip func(uint32) bool) (id, heig
 // its lane, so it cannot say whether a block took it: the lane has no row or floor in the index, or
 // pos is below both the lane's first folded row and its lowest held row, and no later block that
 // folded took it. A lane started from a stored floor has nothing before its start, and an index
-// that holds the chain from genesis has nothing before its start in any lane.
+// that holds every lane from position 1 (FromGenesis) has nothing before its start in any lane.
 func (s *IndexSnapshot) BeforeStart(pos uint64) bool {
 	if s.fromGenesis {
 		return false
@@ -1090,9 +1090,10 @@ type Index struct {
 	anchored bool
 	anchorID uint32
 	anchorH  uint32
-	// fromGenesis is set once every row of the chain up to the anchor has been folded from genesis:
-	// a lane with no floor then has no row at or below the anchor, so its floor starts at position 1
-	// rather than at the first row it folds.
+	// fromGenesis is set once the index holds every lane from position 1: every row of the chain up
+	// to the anchor has been folded from genesis, or a start from stored floors proved that a lane with
+	// no floor has no row at or below the anchor. A lane with no floor then has no row at or below the
+	// anchor, so its floor starts at position 1 rather than at the first row it folds.
 	fromGenesis bool
 	// over is the byte budget for held rows' hole data and the cache that reads spilled rows back;
 	// nil holds every row's hole data.
@@ -1375,8 +1376,8 @@ func loadRow(blockID uint32, r MapRow) (*indexRow, error) {
 }
 
 // floorToFold returns a copy of lane l's floor to fold into. A lane with no floor gets a new one: at
-// position 1 once the index holds the chain from genesis, otherwise one that starts at the first row
-// it folds.
+// position 1 once the index holds every lane from position 1 (FromGenesis), otherwise one that starts
+// at the first row it folds.
 func (x *Index) floorToFold(l uint8) *laneFloor {
 	var old *laneFloor
 	if ls := x.lanes[l]; ls != nil {
@@ -1450,7 +1451,7 @@ func (x *Index) StartFloor(f Floor) error {
 	return nil
 }
 
-// StartFrom gives the index base's floors to fold on, and whether base holds the chain from genesis,
+// StartFrom gives the index base's floors to fold on, and whether base holds every lane from position 1,
 // for an index that loads base's chain on from base's anchor, which it returns (ok false when base
 // has folded nothing). base's rows are not taken: the caller loads the blocks above the anchor
 // again. base's folded blocks below the anchor are taken, so one with no rows yet still takes its
@@ -1561,10 +1562,12 @@ func (x *Index) FoldSettled(blocks []IndexBlock, rows [][]MapRow, keepFrom uint3
 	return nil
 }
 
-// FromGenesis records that every row of the chain from genesis up to the anchor has been folded, so
-// each floor holds the lane from position 1: a floor that started at the first row it folded lists
-// every position below that row no folded row took, and a lane with no floor starts at position 1
-// when its first row folds.
+// FromGenesis records that the index holds every lane from position 1: every row of the chain from
+// genesis up to the anchor has been folded, or the caller started each lane with a stored floor from
+// it (StartFloor) and proved that every other lane has no row at or below the anchor. Each floor then
+// holds its lane from position 1: a floor that started at the first row it folded lists every
+// position below that row no folded row took, and a lane with no floor starts at position 1 when its
+// first row folds.
 func (x *Index) FromGenesis() {
 	x.mu.Lock()
 	defer x.mu.Unlock()

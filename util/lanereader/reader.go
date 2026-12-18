@@ -683,8 +683,10 @@ var errAnchorOffChain = errors.NewProcessingError("a lane floor's anchor is not 
 // row twice or in any order with the same result, so a block below a lane's anchor changes nothing
 // in that lane's floor. With no stored floor, a stored floor gone before it was read, or a row of a
 // lane with no floor, the walk goes to genesis and every floor then holds its lane from position 1.
-// A lane met with no floor while building from base starts at its first row, as it would have had
-// the index followed the chain there.
+// A start from stored floors with no base holds every lane from position 1 too, since it proved that
+// every lane with no floor has no row at or below the anchor. An index built from base keeps base's
+// claim: a lane met with no floor later starts at position 1 when base holds every lane from
+// position 1, and at its first row otherwise (lane.Index.floorToFold).
 func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index) (*lane.Index, map[uint32]chainhash.Hash, buildStats, error) {
 	st := buildStats{from: "stored floors"}
 
@@ -904,7 +906,16 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 		return nil, nil, st, errors.NewProcessingError("the walk down from %s did not pass %d floor anchors", tip.String(), len(prove), errAnchorOffChain)
 	}
 
-	if next < 0 {
+	// A start from stored floors that did not walk to genesis holds every lane from position 1 too:
+	// each stored floor settles its lane below it, and the start proved that every lane with no floor
+	// has no row at or below the anchor (unflooredLaneHasRows; a walked row of one sends the walk to
+	// genesis), while the walk loaded every block above. Every block below the walk had finished its
+	// mined step when the floor was written (floorCalc.walk refuses one that had not). A block whose
+	// finished mined step wrote no rows and that gets its first rows later is not seen until the next
+	// build, as on a genesis-built index (bsv-blockchain/teranode#2518). A position no row of such a
+	// lane took is then not mined, not unjudged (BeforeStart). An index started from base keeps
+	// base's claim.
+	if next < 0 || (hasAnchor && base == nil) {
 		idx.FromGenesis()
 	}
 
