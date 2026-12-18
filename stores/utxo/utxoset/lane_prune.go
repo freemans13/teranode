@@ -640,11 +640,11 @@ func laneIdentsCall(leaf int16, after []byte, bound uint32) (string, []any) {
 
 // laneRetireSQL deletes the identity rows of leaf $1 that the lane rule retired, each restated as it
 // was judged: the txid ($2) at the position ($3), still waiting, and not locked ($4 is FlagLocked).
-// A row that changed since the read is not deleted and is carried as a survivor. A locked row stays
-// because only its identity row lets the later release find and unlock its outputs; the outer
-// conditions are the ones PostgreSQL checks again on a row whose lock the delete waited for. Each
-// key is a fenced probe of the identity primary key, the shape every by-txid read here has, and the
-// delete names the rows found by key.
+// A row whose position, waiting marker or lock no longer matches is not deleted and is carried as a
+// survivor. A locked row stays because only its identity row lets the later release find and unlock
+// its outputs; the outer conditions are the ones PostgreSQL checks again on a row whose lock the
+// delete waited for. Each key is a fenced probe of the identity primary key, the shape every by-txid
+// read here has, and the delete names the rows found by key.
 const laneRetireSQL = `
 DELETE FROM tx_ident i
  WHERE i.leaf = $1::smallint
@@ -866,9 +866,9 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 }
 
 // retireBatch judges one batch of identity rows, deletes the retired ones leaf by leaf, each leaf's
-// delete its own commit, and carries the bodies of the rest. A delete that fails is logged and its
-// rows are carried as survivors, so the next pass judges them again; only a failed carry fails the
-// batch, as a failed carry fails the pass today.
+// delete its own commit, and carries the bodies of the rest. A delete that reports an error is logged
+// and its rows are carried as survivors; only a failed carry fails the batch, as a failed carry fails
+// the pass today.
 //
 // A settled row is retired only once every spend of it is a full retention below height
 // (youngSpenders), the journal's recorded height being the clock. Aerospike and Sql count from the
@@ -950,7 +950,7 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 
 		gone, err := s.retireLeaf(ctx, int16(leaf), k.txids, k.pos) //nolint:gosec // leaf is 0 to 7
 		if err != nil {
-			s.logger.Warnf("[utxoset] lane rule: retire %d identity rows of leaf %d: %v; they stay and their bodies are carried", len(k.txids), leaf, err)
+			s.logger.Warnf("[utxoset] lane rule: retire %d identity rows of leaf %d: %v; carrying them as survivors", len(k.txids), leaf, err)
 		}
 
 		for _, i := range k.rows {
