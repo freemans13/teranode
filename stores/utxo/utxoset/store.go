@@ -302,12 +302,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		if err := settings.CheckLaneMigration(tSettings.UtxoStore.LaneMigration); err != nil {
 			return nil, err
 		}
-
-		// utxoset's tx_mined stamp, its lookups and its copy-forward still need the mined write,
-		// which lanes stops, so utxoset has no lanes stage yet.
-		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
-			return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes is not supported on the utxoset store yet; run it at off or shadow")
-		}
 	}
 
 	cfg, seeding, err := poolConfig(storeURL)
@@ -477,6 +471,17 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if s.laneParentColumn, s.laneCoinColumn, err = openLaneCopyColumns(ctx, pool, laneColumn); err != nil {
 		pool.Close()
 		return nil, errors.NewStorageError("[utxoset] lane copy columns", err)
+	}
+
+	// Lane input is strict at lanes: without lane_position on utxo and spend_journal, every spend of a
+	// stored output would be refused, and without parent_lane_positions new records would keep no copy
+	// of their parents' positions. So the store refuses to open, after openLaneColumns has added the
+	// identity columns, as shadow would.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && (!s.laneParentColumn || !s.laneCoinColumn) {
+		pool.Close()
+
+		return nil, errors.NewConfigurationError("[utxoset] utxostore_laneMigration=%s needs the lane schema (parent_lane_positions %t, utxo and spend_journal lane_position %t); run teranode-cli prepare-lane-schema with the node stopped",
+			tSettings.UtxoStore.LaneMigration, s.laneParentColumn, s.laneCoinColumn)
 	}
 
 	if s.laneShadow && (!s.laneParentColumn || !s.laneCoinColumn) {
