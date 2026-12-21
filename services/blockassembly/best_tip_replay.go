@@ -244,7 +244,10 @@ func (b *BlockAssembler) followBestTipChanges(ctx context.Context) bool {
 // It marks the transactions of recent fork blocks that no block of the best chain contains
 // (branchOnlyTxs) and that are marked mined as not on the longest chain, as the replay's restamp
 // does (markOffLongestChain). Which fork block was the best tip does not matter: one still
-// stamped unmined is left as it is. When one it marked is not in the pool and is not conflicting,
+// stamped unmined is left as it is. At utxostore_laneMigration lanes that stamp says nothing, since
+// no mined write clears unmined_since there, so every record branchOnlyMeta kept is marked, and
+// judged by the lane rows alone, except one still being created, which keeps its stamp for the
+// creating sweep. When one it marked is not in the pool and is not conflicting,
 // which the pool never loads, the pool needs a reload (skippedForkReloadPending), which it runs
 // unless beforeReload. beforeReload says a load of the unmined transactions follows anyway, at
 // start-up or in the reset that comes next, and the need stays recorded until that load is done;
@@ -258,8 +261,15 @@ func (b *BlockAssembler) followBestTipChanges(ctx context.Context) bool {
 // is not set yet is left for a later run, so a setTxMined still writing it cannot clear
 // unmined_since again after the mark. A block is recorded as soon as its transactions are marked,
 // and is not read again; the pool reload it may need is kept apart (skippedForkReloadPending).
+// At lanes a block with a transaction the lane index could not judge yet, although its lane
+// position is valid, is not recorded: the run counts it, marks and pools the transactions it
+// could judge, and keeps the others (skippedForkUnjudged). A later run looks up only those, once
+// the index holds the best block and its rows, without reading the block's subtrees again.
+// Before a load of the unmined transactions (beforeReload) the block is recorded, since that load
+// judges every record by the rows itself.
 //
-// It returns an error when the run did not finish, for example on a fork block it cannot read.
+// It returns an error when the run did not finish, for example on a fork block it cannot read or
+// at lanes one with a transaction the lane index could not judge yet.
 // The run then stays pending, in memory and under SkippedForkMarkStateKey: every later pass runs
 // it again, the idle reconcile wakes one after a back-off (noteSkippedForkMarkFailure), and the
 // next start finishes it before it loads the unmined transactions, or fails. A fork block whose
@@ -331,6 +341,19 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		b.skippedForkBlocksMarked = make(map[chainhash.Hash]uint32)
 	}
 
+	// A block that is not a fork block this run, such as one that joined the best chain or fell
+	// below the floor, has to be read in full if it is one again.
+	inRun := make(map[chainhash.Hash]struct{}, len(forkBlocks))
+	for _, fb := range forkBlocks {
+		inRun[*fb.header.Hash()] = struct{}{}
+	}
+
+	for hash := range b.skippedForkUnjudged {
+		if _, listed := inRun[hash]; !listed {
+			delete(b.skippedForkUnjudged, hash)
+		}
+	}
+
 	// The held transactions of fork blocks whose subtree is gone are repaired, or at least
 	// recorded, before any other step of the run can fail: a restart in between would find an
 	// empty pool and could not find them again (repairHeldTxsOfGoneBlocks).
@@ -355,7 +378,8 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	}
 
 	txMap := b.subtreeProcessor.GetCurrentTxMap()
-	unread, unprocessed := 0, 0
+	unread, unprocessed, unjudged := 0, 0, 0
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 
 	var lateGone []blockHeaderWithMeta
 
@@ -386,7 +410,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			}
 		}
 
-		hashes, err := b.blockTxHashes(ctx, fb.header, nil)
+		// A block kept for the lane index is looked up again by its unjudged transactions alone.
+		hashes, kept := b.skippedForkUnjudged[hash]
+
+		var err error
+		if !kept {
+			hashes, err = b.blockTxHashes(ctx, fb.header, nil)
+		}
+
 		if err != nil {
 			// Its files went after goneForkBlocks found them. The subtree read reports any
 			// failure of its fallback read as not found too, so the store is asked directly; a
@@ -412,7 +443,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			continue
 		}
 
-		branchOnly, _, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, fields.UnminedSince, fields.Conflicting)
+		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, fields.UnminedSince, fields.Conflicting, fields.Creating)
 		if err != nil {
 			return errors.NewProcessingError("[markSkippedForkTxs] error finding the transactions of fork block %s off the best chain", hash, err)
 		}
@@ -420,10 +451,16 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		toMark := make([]chainhash.Hash, 0, len(branchOnly))
 		poolable := make(map[chainhash.Hash]struct{})
 
+		var onBest []chainhash.Hash
+
 		for _, u := range branchOnly {
 			// Still stamped unmined: no block marked it mined on the longest chain, as for one
-			// only a fork block that never was the best tip has.
-			if u.Data == nil || u.Data.UnminedSince != 0 {
+			// only a fork block that never was the best tip has. At lanes no write clears the
+			// stamp, so branchOnlyMeta's judgement by the lane rows has already decided. A record
+			// still being created keeps its stamp at lanes, as unmined_since keeps it out below
+			// lanes: the creating sweep owns it, and block validation may stamp it markOwed after
+			// the judgement.
+			if u.Data == nil || (!atLanes && u.Data.UnminedSince != 0) || (atLanes && u.Data.Creating) {
 				continue
 			}
 
@@ -444,9 +481,9 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 			b.heartbeat.BeatIfStarted()
 
-			onBest, err := b.markOffLongestChain(ctx, toMark)
-			if err != nil {
-				return errors.NewProcessingError("[markSkippedForkTxs] error marking %d transactions of fork block %s as not on the longest chain", len(toMark), hash, err)
+			var markErr error
+			if onBest, markErr = b.markOffLongestChain(ctx, toMark); markErr != nil {
+				return errors.NewProcessingError("[markSkippedForkTxs] error marking %d transactions of fork block %s as not on the longest chain", len(toMark), hash, markErr)
 			}
 
 			b.heartbeat.BeatIfStarted()
@@ -460,14 +497,48 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			b.skippedForkReloadPending = reloadOwed || len(poolable) > 0
 
 			b.logger.Warnf("[BlockAssembler] followed the best header without the replay: marked %d transactions of fork block %s as not on the longest chain", len(toMark)-len(onBest), hash)
+		}
 
-			// The block may have joined the best chain during the run and could leave it again
-			// without block assembly moving onto it, so it is read again on a later run.
-			if len(onBest) > 0 {
-				continue
+		// A load of the unmined transactions follows and judges the unjudged ones by the rows, but
+		// it does not run if the reset that comes next fails first: the reload stays owed until a
+		// load succeeds, for those the pool lacks.
+		if beforeReload {
+			for _, txHash := range unjudgedHashes {
+				if !txMap.Exists(txHash) {
+					b.skippedForkReloadPending = true
+					break
+				}
 			}
 		}
 
+		waiting := len(unjudgedHashes) > 0 && !beforeReload
+
+		switch {
+		case len(onBest) > 0:
+			// The block may have joined the best chain during the run and could leave it again
+			// without block assembly moving onto it, so it is read in full on a later run.
+			delete(b.skippedForkUnjudged, hash)
+
+			if waiting {
+				unjudged++
+			}
+
+			continue
+		case waiting:
+			// The transactions it could judge are marked above; the others wait for the lane index.
+			b.logger.Infof("[BlockAssembler] the lane index cannot judge %d transactions of fork block %s yet, looking them up again on a later run", len(unjudgedHashes), hash)
+
+			if b.skippedForkUnjudged == nil {
+				b.skippedForkUnjudged = make(map[chainhash.Hash][]chainhash.Hash)
+			}
+
+			b.skippedForkUnjudged[hash] = unjudgedHashes
+			unjudged++
+
+			continue
+		}
+
+		delete(b.skippedForkUnjudged, hash)
 		b.skippedForkBlocksMarked[hash] = fb.meta.Height
 	}
 
@@ -495,6 +566,10 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 	if unread > 0 {
 		return errors.NewProcessingError("[markSkippedForkTxs] %d of %d fork blocks could not be read", unread, len(forkBlocks))
+	}
+
+	if unjudged > 0 {
+		return errors.NewProcessingError("[markSkippedForkTxs] %d of %d fork blocks have transactions the lane index cannot judge yet", unjudged, len(forkBlocks))
 	}
 
 	if unprocessed > 0 {
@@ -578,7 +653,7 @@ func (b *BlockAssembler) judgeBeforeMarkOff(ctx context.Context, hashes []chainh
 		return nil, nil, errors.NewProcessingError("[markOffLongestChain] error getting the best block header", err)
 	}
 
-	kept, onBest, err := b.branchOnlyMeta(ctx, hashes, nil, best)
+	kept, onBest, _, err := b.branchOnlyMeta(ctx, hashes, nil, best)
 	if err != nil {
 		b.addSkippedForkRecheck(hashes)
 		return nil, nil, err
@@ -607,7 +682,7 @@ func (b *BlockAssembler) remarkOnBestChain(ctx context.Context, hashes []chainha
 		return nil, errors.NewProcessingError("[remarkOnBestChain] error getting the best block header", err)
 	}
 
-	_, onBest, err := b.branchOnlyMeta(ctx, hashes, nil, best)
+	_, onBest, _, err := b.branchOnlyMeta(ctx, hashes, nil, best)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,7 +1096,8 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 // of the whole pool first (GetTransactionHashes, 32 bytes a transaction: about 12 GB at 380
 // million), as the reorg's whole-pool mark did on every reorg and the reset's still does; it
 // runs only when a fork block's subtree is gone. Their metadata it reads a chunk at a time, so
-// it keeps the metadata of one chunk.
+// it keeps the metadata of one chunk. At utxostore_laneMigration lanes it finds only records mined
+// before the switch, since a later one always has unmined_since set.
 func (b *BlockAssembler) heldTxsOfGoneBlocks(ctx context.Context, gone []blockHeaderWithMeta, best *model.BlockHeader) ([]chainhash.Hash, error) {
 	goneIDs := make(map[uint32]struct{}, len(gone))
 	for _, fb := range gone {
@@ -1036,7 +1112,7 @@ func (b *BlockAssembler) heldTxsOfGoneBlocks(ctx context.Context, gone []blockHe
 	var repair []chainhash.Hash
 
 	for start := 0; start < len(held); start += resetExistenceChunkSize {
-		offBest, _, err := b.branchOnlyMeta(ctx, held[start:min(start+resetExistenceChunkSize, len(held))], nil, best, fields.UnminedSince)
+		offBest, _, _, err := b.branchOnlyMeta(ctx, held[start:min(start+resetExistenceChunkSize, len(held))], nil, best, fields.UnminedSince)
 		if err != nil {
 			return nil, err
 		}
@@ -1081,7 +1157,7 @@ func (b *BlockAssembler) applyHeldRepair(ctx context.Context, best *model.BlockH
 		return nil, nil
 	}
 
-	offBest, _, err := b.branchOnlyMeta(ctx, b.skippedForkHeldRepair, nil, best, fields.UnminedSince)
+	offBest, _, _, err := b.branchOnlyMeta(ctx, b.skippedForkHeldRepair, nil, best, fields.UnminedSince)
 	if err != nil {
 		return nil, err
 	}
@@ -1959,7 +2035,7 @@ func (b *BlockAssembler) restampStaleBranch(ctx context.Context, branch []blockH
 // branchOnlyTxs returns the hashes, in order, whose transaction no block of the best chain
 // contains. A hash the UTXO store has no record of (pruned) is left out.
 func (b *BlockAssembler) branchOnlyTxs(ctx context.Context, hashes []chainhash.Hash, staleIDs map[uint32]struct{}, best *model.BlockHeader) ([]chainhash.Hash, error) {
-	kept, _, err := b.branchOnlyMeta(ctx, hashes, staleIDs, best)
+	kept, _, _, err := b.branchOnlyMeta(ctx, hashes, staleIDs, best)
 	if err != nil {
 		return nil, err
 	}
@@ -1978,11 +2054,17 @@ func (b *BlockAssembler) branchOnlyTxs(ctx context.Context, hashes []chainhash.H
 //
 // At utxostore_laneMigration lanes no mined write fills block ids, so a transaction is also on the
 // best chain when a lane row of that chain takes its lane position. One the lane index cannot judge,
-// or one stamped markOwed with no lane position, is in neither result: it goes to skippedForkRecheck, whose recheck marks it on the longest chain
-// once the index finds it there, and nothing marks it off meanwhile.
-func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.Hash, staleIDs map[uint32]struct{}, best *model.BlockHeader, extra ...fields.FieldName) ([]*utxo.UnresolvedMetaData, []chainhash.Hash, error) {
+// or one stamped markOwed with no lane position, is in none of the first two results: it goes to
+// skippedForkRecheck, whose recheck marks it on the longest chain once the index finds it there,
+// and nothing marks it off meanwhile.
+//
+// The third result lists those the index could not judge although their lane position is valid, as
+// it cannot until it holds the best block and its rows: a later call judges them. One stamped
+// markOwed with no lane position is not in it, since it is still being created and would never
+// become judgeable.
+func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.Hash, staleIDs map[uint32]struct{}, best *model.BlockHeader, extra ...fields.FieldName) ([]*utxo.UnresolvedMetaData, []chainhash.Hash, []chainhash.Hash, error) {
 	kept := make([]*utxo.UnresolvedMetaData, 0, len(hashes))
-	var mined, undecided []chainhash.Hash
+	var mined, undecided, unjudged []chainhash.Hash
 	requested := append([]fields.FieldName{fields.BlockIDs}, extra...)
 	onBest := make(map[uint32]bool)
 
@@ -2011,7 +2093,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 		}
 
 		if err := b.utxoStore.BatchDecorate(ctx, unresolved, requested...); err != nil {
-			return nil, nil, errors.NewProcessingError("[branchOnlyMeta] error reading block ids", err)
+			return nil, nil, nil, errors.NewProcessingError("[branchOnlyMeta] error reading block ids", err)
 		}
 
 	next:
@@ -2020,7 +2102,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 			case errors.Is(u.Err, errors.ErrTxNotFound):
 				continue
 			case u.Err != nil:
-				return nil, nil, errors.NewProcessingError("[branchOnlyMeta] error reading block ids of %s", chunk[i], u.Err)
+				return nil, nil, nil, errors.NewProcessingError("[branchOnlyMeta] error reading block ids of %s", chunk[i], u.Err)
 			}
 
 			if u.Data != nil {
@@ -2033,7 +2115,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 					if !known {
 						var err error
 						if on, err = b.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, []uint32{id}, best.Hash()); err != nil {
-							return nil, nil, errors.NewProcessingError("[branchOnlyMeta] error checking whether block %d is on the best chain", id, err)
+							return nil, nil, nil, errors.NewProcessingError("[branchOnlyMeta] error checking whether block %d is on the best chain", id, err)
 						}
 
 						onBest[id] = on
@@ -2050,7 +2132,9 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 				// A record with no lane position has only its block IDs to go by, which lanes does not
 				// write: one stamped markOwed is not marked off on them, as one the index cannot judge.
 				taken, judged := false, !u.Data.MarkOwed
-				if lane.Valid(u.Data.LanePosition) {
+
+				positioned := lane.Valid(u.Data.LanePosition)
+				if positioned {
 					taken, judged = lanereader.JudgeTaken(laneSnap, laneView, u.Data.LanePosition)
 				}
 
@@ -2060,6 +2144,11 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 					continue next
 				case !judged:
 					undecided = append(undecided, chunk[i])
+
+					if positioned {
+						unjudged = append(unjudged, chunk[i])
+					}
+
 					continue next
 				}
 			}
@@ -2074,7 +2163,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 		_ = b.saveLaneRecheck(ctx) // markSkippedForkTxs and SetState write it again
 	}
 
-	return kept, mined, nil
+	return kept, mined, unjudged, nil
 }
 
 // bestBlockKey returns the best block and its place in the best-tip order. The place is read from
