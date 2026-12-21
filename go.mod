@@ -480,3 +480,5 @@ require (
 	modernc.org/sqlite v1.60.1
 	pgregory.net/rapid v1.3.0
 )
+
+replace github.com/bsv-blockchain/go-p2p-message-bus => github.com/freemans13/go-p2p-message-bus v0.1.2-0.20261221185953-93900e80e9af
