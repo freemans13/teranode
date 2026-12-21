@@ -2262,13 +2262,15 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 }
 
 // loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
-// lanes, a saved tip at or below the lane index's floor anchor (block assembly was down while the
-// chain moved past the settle depth) can never be judged, so the start leaves the load to a reset onto
-// the current tip, as a reset whose reload failed is retried (retryFailedUnminedReload), at the first
-// heartbeat tick. Start also asks for a first reconcile, which moves block assembly over the blocks it
-// missed, their coinbases included, when it succeeds; if it has not, the reset does. Until the reset's
-// reload succeeds the old pool is in no template, but new transactions are still taken in, as after a
-// failed reset reload. With blockassembly_maxTransactionsInMemory at 0 the failed-reload hold refuses
+// lanes, a saved tip not worth waiting for leaves the load to a reset onto the current tip. That
+// is a saved tip at or below the lane index's floor anchor (block assembly was down while the chain
+// moved past the lane depth), or one the index does not hold that is no longer on the best chain (the
+// node stopped after a new tip was stored, or its own tip refused, before block assembly saved its
+// move; the index is built from the best chain only). The reset is queued as a reset whose reload
+// failed is retried (retryFailedUnminedReload), at the first heartbeat tick. Start also asks for a
+// first reconcile, which moves block assembly over the blocks it missed, their coinbases included,
+// when it succeeds; if it has not, the reset does. Until the reset's reload succeeds the old pool is
+// in no template, but new transactions are still taken in, as after a failed reset reload. With blockassembly_maxTransactionsInMemory at 0 the failed-reload hold refuses
 // nothing and mining candidates are not held back, so until then a candidate can take a child of an
 // unloaded transaction without its parent (bsv-blockchain/teranode#2609).
 func (b *BlockAssembler) loadUnminedAtStart(ctx context.Context) error {
@@ -2277,7 +2279,7 @@ func (b *BlockAssembler) loadUnminedAtStart(ctx context.Context) error {
 	switch {
 	case err == nil:
 		return nil
-	case laneReloadBelowAnchor(err):
+	case laneReloadNeedsNewTarget(err):
 		b.logger.Warnf("[BlockAssembler] the lane index cannot judge block assembly's saved tip, so the unmined transactions are loaded by a reset onto the current tip: %v", err)
 		b.noteFailedUnminedReload(false)
 		b.unminedReloadFailedAt.Store(0)
@@ -6097,7 +6099,12 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
-	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), 1000)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	headerCount := uint64(1000)
+	if atLanes {
+		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+	}
+	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
 		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
 	}
@@ -6114,7 +6121,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	var laneSnap *lane.IndexSnapshot
 	var laneView *lane.ChainView
 	laneReader := lanereader.Current()
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
 		laneSnap = laneReader.Snapshot()
 		if laneSnap != nil {
