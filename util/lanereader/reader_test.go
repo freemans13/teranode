@@ -975,6 +975,11 @@ func TestReaderFloorAnswersBelowIt(t *testing.T) {
 		require.Equal(t, uint32(2), s.AnchorHeight())
 		require.Equal(t, 0, s.Stats().Rows)
 
+		deeper := newReader(ulogger.TestLogger{}, store, 2)
+		deeper.foldDepth = 3 // as StartConnecting sets it from a retention above the settle depth
+		follow(t, deeper)
+		require.Equal(t, uint32(1), deeper.Snapshot().AnchorHeight(), "the build anchors at the fold depth, not the settle depth")
+
 		v := r.MainView()
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(2, 11)))
 		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(2, 12)), "a hole stays listed")
@@ -2882,7 +2887,8 @@ func TestReaderWalkEndsAtGenesisInAFullBatch(t *testing.T) {
 }
 
 // While the source connects, the Reader is already the process's, and its parent checks count
-// not_ready; a failed connect is retried, and once one succeeds the Reader follows the chain.
+// not_ready; a failed connect is retried, and once one succeeds the Reader follows the chain, folding
+// at the UTXO store retention with its adjustment.
 func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
@@ -2891,6 +2897,7 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 	tSettings.UtxoStore.LaneReaderHoleBudget = 0
+	tSettings.GlobalBlockHeightRetention, tSettings.UtxoStore.BlockHeightRetentionAdjustment = 200, 88
 
 	t.Cleanup(func() { Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
@@ -2924,6 +2931,7 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	close(release)
 
 	require.Eventually(t, func() bool { return r.Snapshot() != nil }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, uint32(288), r.idx.Load().FoldDepth(), "the index folds at global_blockHeightRetention plus the adjustment")
 
 	requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
