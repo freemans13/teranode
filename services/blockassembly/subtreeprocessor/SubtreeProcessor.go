@@ -1077,7 +1077,8 @@ func NewSubtreeProcessor(_ context.Context, logger ulogger.Logger, tSettings *se
 		stp.currentTxMapShadow = NewSplitTxInpointsMap(splitBuckets)
 	}
 
-	// The in-memory limit counts what the queue holds plus what has reached a subtree.
+	// The in-memory limit counts what the queue holds, what has reached a subtree, and what the running
+	// cap keeps dropped (heldBase).
 	queue.setHeldLimit(maxTransactionsInMemory, stp.heldBase)
 
 	// Goroutine does not start automatically - Start(ctx) must be called explicitly
@@ -4156,7 +4157,9 @@ func (stp *SubtreeProcessor) UnminedLoading() bool {
 }
 
 // HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
-// in subtrees, and kept dropped by the running cap. It reads atomics only, so a monitoring goroutine can call it.
+// in subtrees, and kept dropped by the running cap. It reads atomics, and waits only while the running
+// cap records a move between the pool and its dropped set (heldBase), never on the main loop or a
+// store call, so a monitoring goroutine can call it.
 //
 // Returns:
 //   - int64: Transactions held in memory
