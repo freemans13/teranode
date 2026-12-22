@@ -69,7 +69,8 @@ const (
 
 	// banSweepInterval is how often connected peers are re-checked against the
 	// IP ban list. Without a libp2p connection gater banned peers can redial at
-	// will, so the sweep re-disconnects them at the application layer.
+	// will, so the sweep closes their connections again and drops them from the
+	// registry.
 	banSweepInterval = 1 * time.Minute
 
 	// Default values for peer map cleanup (reduced to prevent memory exhaustion)
@@ -3233,8 +3234,8 @@ func (s *Server) ConnectPeer(ctx context.Context, req *p2p_api.ConnectPeerReques
 
 // DisconnectPeer disconnects a peer by ID: it is removed from the peer
 // registry and sync coordinator, and the libp2p connection is closed when the
-// P2P client supports it (go-p2p-message-bus does not yet expose a network
-// disconnect; see networkDisconnector).
+// P2P client supports it (the p2pMessageBus client does; see
+// networkDisconnector).
 func (s *Server) DisconnectPeer(ctx context.Context, req *p2p_api.DisconnectPeerRequest) (*p2p_api.DisconnectPeerResponse, error) {
 	pid, err := peer.Decode(req.PeerId)
 	if err != nil {
