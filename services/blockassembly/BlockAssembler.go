@@ -1996,14 +1996,16 @@ func (b *BlockAssembler) currentTxEra() txEraRange {
 
 // filterReloadByTxEra keeps out of a reload the transactions validated under other rules
 // than the next block's, and their descendants (subtreeprocessor.FilterUnminedTxEra).
-// blockHeights caches block id to height across the calls of one reload.
-func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]*utxo.UnminedTransaction, error) {
+// blockHeights caches block id to height across the calls of one reload. targetRows is the reload
+// target's chain in the lane index at lanes (laneWindowLoad.parentRows), nil below it.
+func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32,
+	targetRows *lane.ChainView) ([]*utxo.UnminedTransaction, error) {
 	// Without an era the heights are not needed, but the recorded drops still apply.
 	if _, _, ok := b.subtreeProcessor.TxEra(); !ok {
 		return b.subtreeProcessor.FilterUnminedTxEra(txs, nil), nil
 	}
 
-	heights, err := b.reloadValidatedHeights(ctx, txs, blockHeights)
+	heights, err := b.reloadValidatedHeights(ctx, txs, blockHeights, targetRows)
 	if err != nil {
 		return nil, err
 	}
@@ -2018,14 +2020,17 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 // invalidation moved it back: then unmined_since is backdated to the tip less the unmined
 // retention, or 1 (utxo.BackdatedUnminedSince), and says nothing about the rules it was
 // validated under. Such a value, 1 or at least the retention below the tip, is unknown; a
-// transaction created that long ago is due for pruning anyway.
-func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]uint32, error) {
+// transaction created that long ago is due for pruning anyway. At lanes unmined_since does not say
+// what is mined, and one in no block is dated by its lane position instead (newLaneEraDates).
+func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32,
+	targetRows *lane.ChainView) ([]uint32, error) {
 	heights := make([]uint32, len(txs))
 
 	_, tip := b.CurrentBlock()
+	dates := b.newLaneEraDates(tip, targetRows)
 
 	for i, tx := range txs {
-		height, err := b.reloadValidatedHeight(ctx, tx, tip, blockHeights)
+		height, err := b.reloadValidatedHeight(ctx, tx, tip, blockHeights, dates)
 		if err != nil {
 			return nil, err
 		}
@@ -2036,10 +2041,48 @@ func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo
 	return heights, nil
 }
 
+// newLaneEraDates returns, at lanes with a transaction era set, the dater of one reload's records
+// in no block (subtreeprocessor.LaneEraDates), and nil otherwise. It dates them against targetRows,
+// the reload target's chain, waiting for a spilled row; with no view it can judge none of them.
+func (b *BlockAssembler) newLaneEraDates(tip uint32, targetRows *lane.ChainView) *subtreeprocessor.LaneEraDates {
+	if !b.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
+	lo, hi, ok := b.subtreeProcessor.TxEra()
+	if !ok {
+		return nil
+	}
+
+	offChain := func(ctx context.Context, pos uint64) (uint32, bool, bool) {
+		if targetRows == nil {
+			return 0, false, false
+		}
+
+		return b.laneOffChainHeightWait(ctx, targetRows, pos)
+	}
+
+	return subtreeprocessor.NewLaneEraDates(lo, hi, tip, b.settings.UtxoStore.UnminedTxRetention, offChain, b.blockchainClient.LaneCap)
+}
+
 // reloadValidatedHeight is reloadValidatedHeights for one transaction, with the tip read once
-// by the caller.
-func (b *BlockAssembler) reloadValidatedHeight(ctx context.Context, tx *utxo.UnminedTransaction, tip uint32, blockHeights map[uint32]uint32) (uint32, error) {
+// and the lanes dater made once (newLaneEraDates) by the caller.
+func (b *BlockAssembler) reloadValidatedHeight(ctx context.Context, tx *utxo.UnminedTransaction, tip uint32, blockHeights map[uint32]uint32,
+	dates *subtreeprocessor.LaneEraDates) (uint32, error) {
 	if len(tx.BlockIDs) == 0 {
+		if dates != nil {
+			height, judged, err := dates.ValidatedHeight(ctx, tx.LanePosition)
+			if err != nil {
+				return 0, errors.NewProcessingError("[loadUnminedTransactions] dating %s for the transaction era", tx.Node.Hash, err)
+			}
+
+			if !judged {
+				return 0, errors.NewProcessingError("[loadUnminedTransactions] dating %s for the transaction era: the lane index cannot read a row that may take position %d", tx.Node.Hash, tx.LanePosition)
+			}
+
+			return height, nil
+		}
+
 		unminedSince := uint32(max(tx.UnminedSince, 0)) //nolint:gosec // a block height
 
 		return utxo.UnminedValidatedHeight(unminedSince, tip, b.settings.UtxoStore.UnminedTxRetention), nil
@@ -4046,6 +4089,19 @@ func (b *BlockAssembler) laneLookupWait(ctx context.Context, view *lane.ChainVie
 	return a
 }
 
+// laneOffChainHeightWait is view.OffChainHeight, waiting for a spilled row the look queued as
+// laneLookupWait does, and beating the heartbeat when that wait ends.
+func (b *BlockAssembler) laneOffChainHeightWait(ctx context.Context, view *lane.ChainView, pos uint64) (uint32, bool, bool) {
+	if height, taken, judged := view.OffChainHeight(pos); judged {
+		return height, taken, judged
+	}
+
+	height, taken, judged := view.OffChainHeightWait(ctx, pos)
+	b.heartbeat.BeatIfStarted()
+
+	return height, taken, judged
+}
+
 // parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
 // TxInpoints.ParentTxHashes, by the lane position tx carries for it. It waits for a spilled row the
 // lookup queued (laneLookupWait), so an empty overflow cache is read back.
@@ -4814,8 +4870,8 @@ func (b *BlockAssembler) fixUnminedSinceInconsistencies(ctx context.Context) err
 		return errors.NewServiceError("[BlockAssembler] no utxostore")
 	}
 
-	// At utxostore_laneMigration lanes nothing clears unminedSince and the lane rows say what is
-	// mined, so there is nothing to make consistent.
+	// At utxostore_laneMigration lanes unminedSince does not say what is mined, the lane rows do, so
+	// there is nothing to make consistent.
 	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
 		b.logger.Infof("[fixUnminedSinceInconsistencies] not run at utxostore_laneMigration=lanes")
 
@@ -5461,7 +5517,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	addStart := time.Now()
 	addTxs := float64(0)
 
-	if unminedTransactions, err = b.filterReloadByTxEra(ctx, unminedTransactions, map[uint32]uint32{}); err != nil {
+	if unminedTransactions, err = b.filterReloadByTxEra(ctx, unminedTransactions, map[uint32]uint32{}, parentRows); err != nil {
 		return err
 	}
 
@@ -6148,20 +6204,48 @@ func (b *BlockAssembler) laneViewOfBestChain(txHash chainhash.Hash, parentHash *
 	return snap.ViewOfIDs(bestBlockIDsMap), nil
 }
 
+// inputCheckIterator opens what the input check lists: the unmined scan, or at
+// utxostore_laneMigration lanes the lane window for the chain ids ending at header and height, loaded
+// without acting on the running cap. A missing external file fails it, as it fails the scan.
+func (b *BlockAssembler) inputCheckIterator(ctx context.Context, header *model.BlockHeader, height uint32, ids map[uint32]bool) (utxo.UnminedTxIterator, error) {
+	if b.settings == nil || b.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
+		return b.utxoStore.GetUnminedTxIterator()
+	}
+
+	rc, err := b.newReloadCap(ctx, header, height)
+	if err != nil {
+		return nil, err
+	}
+
+	if rc != nil {
+		rc.acts, rc.dryRun = false, true
+	}
+
+	it, err := b.openLaneWindowLoad(ctx, rc, ids, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return it, nil
+}
+
 // CheckInputValidation iterates all unmined transactions and checks whether their inputs
 // are still validly spent by those transactions, without modifying any state.
-// Unlike ResetWithInputValidation, this method is read-only — it does not mark
+// Unlike ResetWithInputValidation, this method is read-only: it does not mark
 // any transactions as conflicting. Returns the count of unmined transactions
 // found to have invalid inputs, or an error if the check cannot be performed.
+// The list is the store's unmined marker scan. At utxostore_laneMigration lanes, where
+// no block clears the marker or sets it again, it is the lane window judged by the rows.
 func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) {
-	bestBlockHeader, _ := b.CurrentBlock()
+	bestBlockHeader, bestBlockHeight := b.CurrentBlock()
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
 	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	headerCount := uint64(1000)
 	if atLanes {
-		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+		// the lane window's view needs the whole chain, as the reload's does
+		headerCount = uint64(bestBlockHeight) + 1
 	}
 	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
@@ -6172,6 +6256,13 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	for _, id := range bestBlockHeaderIDs {
 		bestBlockHeaderIDsMap[id] = true
 	}
+
+	// Opened before the lane snapshot below is taken: at lanes this waits for the index to hold the tip.
+	it, err := b.inputCheckIterator(ctx, bestBlockHeader, bestBlockHeight, bestBlockHeaderIDsMap)
+	if err != nil {
+		return 0, errors.NewProcessingError(errGettingUnminedTxIterator, err)
+	}
+	defer it.Close()
 
 	// At utxostore_laneMigration lanes no mined write fills block IDs or clears unmined_since, so a
 	// transaction's own mined state comes from the lane rows of the best chain. One the index cannot
@@ -6186,12 +6277,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 			laneView, _ = laneSnap.ViewFrom(*bestBlockHeader.Hash())
 		}
 	}
-
-	it, err := b.utxoStore.GetUnminedTxIterator()
-	if err != nil {
-		return 0, errors.NewProcessingError(errGettingUnminedTxIterator, err)
-	}
-	defer it.Close()
 
 	invalidCount := 0
 	for {
@@ -6400,6 +6485,14 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	_, tip := b.CurrentBlock()
 	blockHeights := map[uint32]uint32{}
 
+	// At lanes the reload target's chain in the lane index, the one the window judges by.
+	var targetRows *lane.ChainView
+	if window, ok := it.(*laneWindowLoad); ok {
+		targetRows = window.parentRows()
+	}
+
+	dates := b.newLaneEraDates(tip, targetRows)
+
 	lockedTransactions := make([]chainhash.Hash, 0, 1024)
 	markAsMinedOnLongestChain := make([]chainhash.Hash, 0, 1024)
 
@@ -6454,7 +6547,7 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 			// reads off unmined_since and the block ids is worked out here and sorted with it.
 			var validatedHeight uint32
 			if eraOn {
-				if validatedHeight, err = b.reloadValidatedHeight(ctx, unminedTx, tip, blockHeights); err != nil {
+				if validatedHeight, err = b.reloadValidatedHeight(ctx, unminedTx, tip, blockHeights, dates); err != nil {
 					return err
 				}
 			}

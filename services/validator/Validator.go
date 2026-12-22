@@ -1197,9 +1197,10 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,
 		// read with the parents at utxostore_laneMigration shadow; nil otherwise.
 		parentLanes []uint64
-		// unminedParentLanes is parentLanes for the parents still unmined on the longest chain, zero
-		// for the others, under strict lane input and when there is one; nil otherwise. Block
-		// assembly's running cap holds a child whose such parent is over it.
+		// unminedParentLanes is parentLanes for the parents block assembly is to judge (those still
+		// unmined on the longest chain; at lanes mined ones too, see resolveParentOutputs), zero for
+		// the others, under strict lane input and when there is one; nil otherwise. Block assembly's
+		// running cap holds a child whose such parent is over it.
 		unminedParentLanes []uint64
 		// createdAfter is the latest createdAt among the parents read, for the create; see
 		// utxo.WithCreatedAfter.
@@ -2335,8 +2336,9 @@ func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID st
 // with lane positions on (utxostore_laneMigration shadow), the lane position of each distinct
 // parent in TxInpoints parent order, taken from the same parent reads. A parent the reads give no
 // position for is zero there. Under strict lane input it also returns those positions for the
-// parents still unmined on the longest chain, zero for the others, or nil when there is none. It
-// also returns the latest createdAt among the parents, zero when the store reads none.
+// parents block assembly is to judge, zero for the others, or nil when there is none: those still
+// unmined on the longest chain, and at lanes mined ones too (resolveParentOutputs). It also returns
+// the latest createdAt among the parents, zero when the store reads none.
 func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, []uint64, int64, bool, error) {
 	ctx, span, endSpan := tracing.Tracer("validator").Start(ctx, "getTransactionInputBlockHeightsAndExtendTx",
 		tracing.WithHistogram(getTransactionInputBlockHeights),
@@ -2906,7 +2908,10 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 // inputLanes, when not nil, has one entry per input and receives each input's
 // parent's lane position from the same answers. No read is added for it.
 // unminedLanes, set only with inputLanes, receives the position of each input's
-// parent the store reports unmined on the longest chain (ParentOutput.Unmined).
+// parent block assembly is to judge: below lanes one the store reports unmined on the
+// longest chain (ParentOutput.Unmined). At lanes that marker does not say, and block
+// assembly can be behind the main chain, so it is every parent but a coinbase outside
+// the coinbase lane, whose position no row takes.
 func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64, candidate *chainhash.Hash, createdAfter *int64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
@@ -2999,6 +3004,8 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
+		toJudge := answer.Unmined
+
 		if atLanes {
 			height, err := v.laneParentHeight(txID, parentTxHash, answer, judge)
 			if err != nil && laneUnjudged == nil {
@@ -3006,6 +3013,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			}
 
 			utxoHeights[inputIdx] = height
+			toJudge = !lanereader.UnjudgedCoinbase(answer.IsCoinbase, answer.LanePosition)
 		}
 
 		input.PreviousTxSatoshis = answer.Satoshis
@@ -3022,7 +3030,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 
 			inputLanes[inputIdx] = answer.LanePosition
 
-			if unminedLanes != nil && answer.Unmined {
+			if unminedLanes != nil && toJudge {
 				unminedLanes[inputIdx] = answer.LanePosition
 			}
 

@@ -335,6 +335,7 @@ func TestLaneCap(t *testing.T) {
 
 		_, err = s.LaneCap(context.Background(), chain[5].Hash(), 6)
 		require.ErrorContains(t, err, "no block is stored at or above the cap height 6")
+		require.ErrorIs(t, err, errors.ErrNotFound, "a height nothing was stored at is told apart from a failed read")
 
 		_, err = s.LaneCap(context.Background(), &chainhash.Hash{0xAB}, capHeight)
 		require.ErrorContains(t, err, "is not stored")

@@ -2093,9 +2093,41 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	}
 }
 
-// Under strict lane input the sweep's announce tells block assembly, as the validator does, the lane
-// position of each parent still marked unmined, in parent order and zero for the others, so the
-// running cap can hold a child of a capped parent. A parent read that fails leaves the record owed.
+// installSweepLaneIndex makes the process's lane index one block that took position 1 of every lane,
+// so each lane is known to it, and the positions mined.
+func installSweepLaneIndex(t *testing.T, mined ...uint64) {
+	t.Helper()
+
+	taken := map[uint8]*roaring64.Bitmap{}
+	for laneNum := range int(lane.MaxLane) + 1 {
+		taken[uint8(laneNum)] = roaring64.BitmapOf(1) //nolint:gosec // laneNum is at most lane.MaxLane
+	}
+
+	for _, pos := range mined {
+		laneNum, position := lane.Unpack(pos)
+		taken[laneNum].Add(position)
+	}
+
+	var rows []lane.MapRow
+
+	for laneNum, positions := range taken {
+		laneRows, err := lane.BuildMapRows(laneNum, positions)
+		require.NoError(t, err)
+
+		rows = append(rows, laneRows...)
+	}
+
+	idx := lane.NewIndex(lanetest.Depth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 0, Hash: chainhash.Hash{0x1d}}, rows))
+	require.NoError(t, idx.SetTip(chainhash.Hash{0x1d}))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+}
+
+// Under strict lane input the announce gives block assembly, for its running cap, the lane position of
+// each parent marked unmined below lanes, and of each parent with a record at lanes, mined or not,
+// but a coinbase outside its lane. A parent that cannot be read or has no valid position leaves it owed.
 func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
@@ -2110,22 +2142,33 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
+	// at lanes the unmined mark does not say what is mined (a mined record may still carry an older one),
+	// so every record is named: p2 too, though the index calls it mined
+	atLanes := map[chainhash.Hash]*meta.Data{
+		p1: {LanePosition: posA},
+		p2: {LanePosition: posB, UnminedSince: 90},
+		p3: {LanePosition: posC},
+	}
+
 	cases := map[string]struct {
 		migration   settings.LaneMigration
 		reads       map[chainhash.Hash]*meta.Data
 		readErrs    map[chainhash.Hash]error
 		decorateErr error
+		noIndex     bool
 		want        []uint64
 		announced   bool
 	}{
-		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
-		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
-		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
-		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
-		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
-		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
+		"at lanes":                             {migration: settings.LaneMigrationLanes, reads: atLanes, want: []uint64{posA, posB, posC, 0}, announced: true},
+		"at rows":                              {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"a mined parent alone at lanes":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, want: []uint64{0, posB, 0, 0}, announced: true},
+		"a coinbase outside the coinbase lane": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {IsCoinbase: true, LanePosition: posA}}, announced: true},
+		"lane input not strict":                {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
+		"a parent cannot be read":              {migration: settings.LaneMigrationLanes, reads: atLanes, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
+		"the parents cannot be read":           {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
+		"at lanes with no lane index":          {migration: settings.LaneMigrationLanes, reads: atLanes, noIndex: true, want: []uint64{posA, posB, posC, 0}, announced: true},
+		"a parent has no lane position":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {}}},
+		"a parent read returns no record":      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
 	}
 
 	// The record itself is mined by no block, so at lanes its announce is owed.
@@ -2133,6 +2176,10 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if !tc.noIndex {
+				installSweepLaneIndex(t, posB)
+			}
+
 			store := &fakeSweepStore{NullStore: ns, parentReads: tc.reads, parentReadErrs: tc.readErrs, decorateErr: tc.decorateErr}
 			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: 1}
 
@@ -2160,6 +2207,27 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			}
 		})
 	}
+
+	// the whole pass, through the creating window: the index calls p2 mined and it is sent all the same
+	t.Run("a sweep pass at lanes sends a parent already mined", func(t *testing.T) {
+		installSweepLaneIndex(t, posB)
+
+		child := oneOutputTx(7)
+		hash := *child.TxIDChainHash()
+
+		w := newWindowStore(t)
+		w.filed[hash] = 495
+		w.getResp[hash] = &meta.Data{Tx: child, Creating: true, Attempt: sweepToken, UnminedSince: 495, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p2}}}
+		w.getResp[p2] = &meta.Data{LanePosition: posB}
+
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+		s := newWindowServer(t, w)
+		s.blockAssemblyClient = ba
+		s.sweepCreatingTxs(context.Background(), 500)
+
+		require.Equal(t, [][]uint64{{posB}}, ba.parents)
+	})
 
 	t.Run("more parents than one batch read takes", func(t *testing.T) {
 		parents := make([]chainhash.Hash, 2*creatingListReadBatch+5)
@@ -3457,6 +3525,7 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 				md := &meta.Data{}
 				require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
 				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
+				require.False(t, md.Locked, "tx %d is spendable once block assembly has it", i+1)
 			}
 
 			ba.AssertNumberOfCalls(t, "Store", len(tentative))
