@@ -423,13 +423,21 @@ func laneWindowUnminedSince(t *testing.T, store utxo.Store, hash chainhash.Hash)
 // and is inside the cap, unlocked; it leaves out, and locks where capped, everything else. At lanes
 // it also unlocks a record the rows call mined that it read locked.
 func TestLaneWindowReloadLoadsByRows(t *testing.T) {
+	const single, batched, oneByOne = 1, 1024 * 1024 * 10, 0 // blockassembly_unminedLoadingBatchSize: its default is batched
+
 	for _, tc := range []struct {
-		step     settings.LaneMigration
-		diskSort bool
-	}{{settings.LaneMigrationRows, false}, {settings.LaneMigrationRows, true}, {settings.LaneMigrationLanes, false}, {settings.LaneMigrationLanes, true}} {
+		step      settings.LaneMigration
+		diskSort  bool
+		batchSize int
+	}{
+		{settings.LaneMigrationRows, false, single}, {settings.LaneMigrationRows, true, single},
+		{settings.LaneMigrationLanes, false, single}, {settings.LaneMigrationLanes, true, single},
+		{settings.LaneMigrationLanes, false, batched}, {settings.LaneMigrationLanes, true, batched},
+		{settings.LaneMigrationLanes, false, oneByOne}, {settings.LaneMigrationLanes, true, oneByOne},
+	} {
 		diskSort := tc.diskSort
 
-		t.Run(string(tc.step)+"/"+map[bool]string{false: "in memory", true: "disk sort"}[diskSort], func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%s/batch %d", tc.step, map[bool]string{false: "in memory", true: "disk sort"}[diskSort], tc.batchSize), func(t *testing.T) {
 			// Lane 1: 1 to 10 in block 905, folded into the floor; 20 in 1003; 61 in 1004; 60 in 1008,
 			// above the target. Lane 2: 300 in block 2004, a fork off 1003 the reorg left.
 			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{
@@ -438,9 +446,9 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 
 			ba, store := setupLaneWindowReload(t, diskSort, idx, 1005, laneWindowIDs(900, 1005))
 			ba.settings.UtxoStore.LaneMigration = tc.step
-			// One record a drained batch, and a sort that spills, so a descendant stamped before its
-			// parent is drained in an earlier batch than the parent.
-			ba.settings.BlockAssembly.UnminedLoadingBatchSize = 1
+			ba.settings.BlockAssembly.UnminedLoadingBatchSize = tc.batchSize
+			// A sort that spills, so at batch 1 a descendant stamped before its parent is drained in an
+			// earlier batch than the parent.
 			ba.settings.BlockAssembly.UnminedTxSortBufferRecords = 2
 			p := chainhash.HashH([]byte("window-parent"))
 
@@ -493,6 +501,8 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			// onto the block, before its queued unlock. At lanes no block unlocks it, so the reload does.
 			minedLocked := store.add(t, p, 15, lane.Pack(1, 62), true, nil)
 			floorLocked := store.add(t, p, 16, lane.Pack(1, 3), true, nil)
+			// The store returns the lost handoff twice, as when its body partition drops during the read.
+			store.records = append(store.records, store.records[0])
 
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
@@ -508,6 +518,16 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild} {
 				require.True(t, pool.Exists(h), "%s is loaded", h)
 			}
+
+			copies := map[chainhash.Hash]int{}
+			for _, st := range append(ba.subtreeProcessor.GetChainedSubtrees(), ba.subtreeProcessor.GetCurrentSubtree()) {
+				for _, node := range st.Nodes {
+					copies[node.Hash]++
+				}
+			}
+
+			require.Equal(t, map[chainhash.Hash]int{subtree.CoinbasePlaceholderHashValue: 1, lost: 1, above: 1, quiet: 1, minedParentChild: 1}, copies,
+				"each loaded transaction is in the subtrees once")
 
 			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip, creating, wide, minedLocked, floorLocked} {
 				require.False(t, pool.Exists(h), "%s is not loaded", h)
@@ -1323,7 +1343,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 }
 
 // The rows a reload waits for reach down to the lane depth, stop above a floor anchor that answers for
-// the blocks below it, and never start above the cap.
+// the blocks below it, even when the cap is lower, and never start above the target.
 func TestLaneRowsFrom(t *testing.T) {
 	viewFrom := func(low uint32) *lane.ChainView {
 		ids := map[uint32]bool{}
@@ -1345,13 +1365,39 @@ func TestLaneRowsFrom(t *testing.T) {
 	}{
 		{"the lane depth", anchored, 995, 1005, 20, 985},
 		{"the floor anchor above the lane depth", anchored, 995, 1005, 288, 911},
-		{"a cap below the floor anchor", anchored, 905, 1005, 288, 905},
+		{"a cap below the floor anchor", anchored, 905, 1005, 288, 911},
+		{"the target at the floor anchor", anchored, 900, 910, 288, 910},
 		{"a cap below the lane depth", anchored, 950, 1005, 20, 950},
 		{"floors the chain does not hold", fork, 995, 1005, 288, 717},
 		{"a chain shorter than the lane depth", fork, 60, 100, 288, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.wantRowsFrom, laneRowsFrom(tc.view, tc.capFrom, tc.target, tc.depth))
+		})
+	}
+}
+
+// An index built from stored floors never loads the blocks well below its anchor, so a reload whose
+// cap starts below it takes the floors' word for them instead of waiting for rows that never come.
+func TestLaneWindowReloadWithACapBelowTheFloorAnchor(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		target, scanHeight uint32
+	}{
+		{"a target above the anchor", 1005, 905},
+		{"a target at the anchor", 910, 900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := laneWindowIndex(t, 909, nil) // blocks 909 to 1010, the floor anchor at 910
+			ba, store := setupLaneWindowReload(t, false, idx, tc.target, laneWindowIDs(900, tc.target))
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			ba.settings.GlobalBlockHeightRetention = 288
+			ba.blockchainClient.(laneWindowClient).cap.ScanHeight = tc.scanHeight
+
+			waiting := store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(waiting))
 		})
 	}
 }
