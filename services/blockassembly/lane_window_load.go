@@ -26,13 +26,13 @@ import (
 // (running_cap.go), which acts at rows and lanes, then skips, locked, one below its lane's cap grant
 // and one whose carried parent position is such a record. At lanes a record a row takes that reads
 // locked is unlocked (minedLocked). A record outside the window (on Aerospike, last updated before
-// its start; on utxoset, created below the cap's scan height and not carried) is not read, so the
+// its start; on utxoset, one whose body is no longer on disk) is not read, so the
 // reload neither loads, locks nor unlocks it (bsv-blockchain/teranode#2593). A conflict loser and a coinbase no row takes are not loaded. The window
 // is read through the reload's existing seam, as an UnminedTxIterator, so the sort, the parent check,
 // the unlock and the conflict handling are today's.
 //
 // Before it reads, the reload waits, bounded by laneRestartViewWait, for the lane index to hold the
-// target and the rows of every block from the cap's scan height to the target. A target the index
+// target and the rows of every block of the chain from laneRowsFrom to the target. A target the index
 // folded into floors its chain does not hold, below the floor anchor, fails at once, since no wait
 // gives those rows back (laneReloadBelowAnchorError). Each record is judged by one lookup of its
 // lane position: where the store asked whether to read its parents, the answer it read them by is
@@ -261,12 +261,14 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		return nil, errors.NewProcessingError("[loadUnminedTransactions] no reload target to read the lane window for")
 	}
 
-	// A target within the cap caps nothing, and its window is every record.
+	// A target within the cap caps nothing, and its window is every record. FromHeight stays 0: a
+	// record created below the cap's scan height at a position its cap grant does not cap can still be
+	// waiting, and it is in tx_body_carry only once its partition is about to drop.
 	window := utxo.LaneWindow{SkipMissingExternal: skipMissingExternal}
 	fromHeight := uint32(0)
 
 	if rc.laneCap != nil {
-		window.From, window.FromHeight = laneWindowStart(rc.laneCap), rc.laneCap.ScanHeight
+		window.From = laneWindowStart(rc.laneCap)
 		fromHeight = min(rc.laneCap.Height, rc.laneCap.ScanHeight)
 	}
 
@@ -334,8 +336,8 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		l.stats, l.err = reader.ReadLaneWindow(readCtx, window, judge)
 
 		// The window does not hold every record a skipped fork block's transactions may be in (on
-		// utxoset, one created below the scan height and not carried), so those it did not return are
-		// read by hash.
+		// Aerospike, one last updated before its start), so those it did not return are read by hash.
+		// On utxoset the window reads every body on disk, so this reads only what it did not return.
 		if unseen := l.unseenPoolable(); l.err == nil && len(unseen) > 0 {
 			b.logger.Infof("[loadUnminedTransactions] the lane window did not return %d transactions of skipped fork blocks, reading them by hash", len(unseen))
 
@@ -567,23 +569,48 @@ func (l *laneWindowLoad) Close() error {
 	return nil
 }
 
+// laneRowsFrom is the lowest block whose rows the reload needs on v's chain: the lane depth below the
+// target, since the window holds records mined that deep and one whose block has no rows reads as
+// waiting. It stops above the floor anchor when the floors hold on the chain, because they answer for
+// the blocks they folded and the index may not hold those, but it is never above fromHeight. A block
+// folded before its rows came is the exception: waitLaneWindowView waits for it at any depth.
+func laneRowsFrom(v *lane.ChainView, fromHeight, targetHeight, depth uint32) uint32 {
+	low := targetHeight - min(targetHeight, depth)
+	if v.FloorValid() {
+		low = max(low, v.Snapshot().AnchorHeight()+1)
+	}
+
+	return min(fromHeight, low)
+}
+
 // waitLaneWindowView waits, bounded by laneRestartViewWait, for the lane index to hold the target at
-// targetHeight on the chain ids and the rows of every block of that chain from fromHeight to the
-// target, and returns its view of the chain.
+// targetHeight on the chain ids and the rows of every block of that chain from laneRowsFrom to the
+// target and of any older one whose mined step has not finished, and returns its view of the chain.
 func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight uint32, ids map[uint32]bool, fromHeight uint32) (*lane.ChainView, error) {
 	deadline := time.Now().Add(laneRestartViewWait)
 
-	var blocks, withoutRows uint64
+	var (
+		blocks, withoutRows uint64
+		rowsFrom            uint32
+	)
 
 	for {
 		// a reset's reload holds block assembly, and this wait can be long
 		b.heartbeat.BeatIfStarted()
 
 		if view := laneReloadIndexView(targetHeight, ids); view != nil {
+			rowsFrom = laneRowsFrom(view, fromHeight, targetHeight, b.settings.LaneDepth())
+
 			var folded uint64
-			if blocks, withoutRows, folded = laneCapCoverage(view, ids, fromHeight, targetHeight); withoutRows == 0 {
+
+			blocks, withoutRows, folded = laneCapCoverage(view, ids, rowsFrom, targetHeight)
+
+			pending := view.RowsPendingBelow(rowsFrom)
+			if withoutRows += pending; withoutRows == 0 {
 				return view, nil
 			}
+
+			blocks += pending
 
 			// Folded on a chain the floors do not hold: the index will never give those blocks' rows
 			// back, so waiting cannot help.
@@ -599,7 +626,7 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index did not reach the reload target at %d within %s", targetHeight, laneRestartViewWait)
 			}
 
-			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index holds no rows of %d of the %d blocks from %d to the reload target at %d after %s", withoutRows, blocks, fromHeight, targetHeight, laneRestartViewWait)
+			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index holds no rows of %d of the %d blocks it needs (all from %d, and any older one whose mined step has not finished) for the reload target at %d after %s", withoutRows, blocks, rowsFrom, targetHeight, laneRestartViewWait)
 		}
 
 		t := time.NewTimer(laneReloadPoll)
