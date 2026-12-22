@@ -302,8 +302,22 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 
 	// A plain run over a store that shows an earlier import is refused here, before the header pass
 	// has run for minutes. processUTXOs makes the same checks again, where it decides whether to skip the import.
+	importSkipped := false
+
 	if !skipUTXOs && !force && !recoverCheckpoint {
-		if err := refuseBeforeHeaders(ctx, logger, appSettings, blockchainStore); err != nil {
+		var err error
+
+		if importSkipped, err = refuseBeforeHeaders(ctx, logger, appSettings, blockchainStore); err != nil {
+			return err
+		}
+	}
+
+	// A run that will import at a step that stamps lane positions has the UTXO pass's setting
+	// refusals made here too, before the header pass has run for minutes. processUTXOs makes them
+	// again: the stores can change during the header pass. At off the two passes start together
+	// as before.
+	if !skipUTXOs && !recoverCheckpoint && !importSkipped && appSettings.UtxoStore.LaneMigration.Stamps() {
+		if err := refuseSeedBeforeHeaders(ctx, logger, appSettings); err != nil {
 			return err
 		}
 	}
@@ -482,7 +496,7 @@ func storeHeaders(ctx context.Context, blockchainStore blockchain.Store, blocks 
 
 		switch {
 		case timedOut:
-			return errors.NewProcessingError("storing the headers at heights %d to %d ran out of time after %s, so none of them is stored", blocks[0].Height, blocks[len(blocks)-1].Height, seederDBTimeout, err)
+			return errors.NewProcessingError("storing the headers at heights %d to %d ran out of time after %s; a re-run skips the ones that are stored", blocks[0].Height, blocks[len(blocks)-1].Height, seederDBTimeout, err)
 		case err != nil && !errors.Is(err, errors.ErrBlockExists):
 			// An error that says a block exists leaves nothing written: the blocks go through
 			// StoreBlock, which skips what is stored.
@@ -513,8 +527,8 @@ func storeHeaders(ctx context.Context, blockchainStore blockchain.Store, blocks 
 	return nil
 }
 
-// runBounded is withDBTimeout that also reports whether the bound ended the call: its context
-// finished with its deadline, whatever error the call gave back.
+// runBounded is withDBTimeout that also reports timedOut: true when the call returns an error and
+// its context's Err is context.DeadlineExceeded at that moment, whatever the error itself is.
 func runBounded(ctx context.Context, fn func(ctx context.Context) error) (timedOut bool, err error) {
 	err = withDBTimeout(ctx, func(ctx context.Context) error {
 		callErr := fn(ctx)
@@ -700,21 +714,148 @@ func openSeedBlockStore(logger ulogger.Logger, appSettings *settings.Settings) (
 }
 
 // refuseBeforeHeaders refuses a plain run over a store that shows an earlier import, as the UTXO
-// pass would, so the refusal comes before the header pass starts. It ignores whether the import
-// would be skipped: a completed seed goes on, headers included.
-func refuseBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store) error {
+// pass would, so the refusal comes before the header pass starts. It returns whether the import
+// would be skipped; a completed seed goes on, headers included.
+func refuseBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store) (bool, error) {
 	blockStore, err := openSeedBlockStore(logger, appSettings)
+	if err != nil {
+		return false, err
+	}
+
+	if err = refuseAfterIncompleteImport(ctx, blockStore); err != nil {
+		return false, err
+	}
+
+	return checkSkipUTXOImport(ctx, blockStore, blockchainStore)
+}
+
+// refuseSeedBeforeHeaders makes the refusals the UTXO pass would make for a run that will import
+// at a step that stamps lane positions, before the header pass: a UTXO store that cannot be opened
+// for the seed, one without its lane columns, skipStore, and worker counts out of range. The caller
+// leaves it out for a run that will not import.
+//
+// It opens the store from a copy of appSettings, so the run's own settings are tuned in one place,
+// processUTXOs. It writes nothing beyond what opening the store does, and closes the store before the
+// header pass starts. processUTXOs makes every check again.
+func refuseSeedBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
+	if err := refuseSkipStoreAtShadow(); err != nil {
+		return err
+	}
+
+	if err := checkWorkerCounts(seedWorkerCounts(seedExternalStoreConcurrency())); err != nil {
+		return err
+	}
+
+	probe := *appSettings
+
+	utxoStore, _, err := openSeedUTXOStore(ctx, logger, &probe)
 	if err != nil {
 		return err
 	}
 
-	if err = refuseAfterIncompleteImport(ctx, blockStore); err != nil {
-		return err
+	defer func() {
+		if closeErr := utxoStore.Close(ctx); closeErr != nil {
+			logger.Warnf("closing the UTXO store opened to check the seed's settings failed: %v", closeErr)
+		}
+	}()
+
+	return checkLaneSchema(ctx, utxoStore)
+}
+
+// refuseSkipStoreAtShadow refuses skipStore at a step that stamps lane positions: it writes
+// nothing, and the import would then be recorded as done and its rows written for records that
+// were never stored.
+func refuseSkipStoreAtShadow() error {
+	if gocore.Config().GetBool("skipStore", false) {
+		return errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
 	}
 
-	_, err = checkSkipUTXOImport(ctx, blockStore, blockchainStore)
+	return nil
+}
 
-	return err
+// seedExternalStoreConcurrency is the concurrency limit of the UTXO store's external blob store
+// during a seed.
+func seedExternalStoreConcurrency() int {
+	concurrency, _ := gocore.Config().GetInt("seeder_externalStoreConcurrency", 256)
+
+	return concurrency
+}
+
+// seedWorkerCounts reads the worker counts of the import's two passes.
+func seedWorkerCounts(externalStoreConcurrency int) (workerCount, multiRecordWorkerCount int) {
+	// Multi-record txs go through a much slower create path, so they get their
+	// own pass (see importUTXOSet). Their workers only wait on the external
+	// store semaphore beyond its size, so the default matches it.
+	defaultMultiRecordWorkers := externalStoreConcurrency
+	if defaultMultiRecordWorkers <= 0 {
+		defaultMultiRecordWorkers = 1024
+	}
+
+	// Each worker blocks until its create has been written, so workerCount is
+	// the number of txs in flight. It must comfortably exceed the store batch
+	// size (utxostore_storeBatcherSize) for batches to fill instead of flushing
+	// on the batch timer; 16384 was the measured knee against Aerospike.
+	workerCount, _ = gocore.Config().GetInt("workerCount", 16384)
+	multiRecordWorkerCount, _ = gocore.Config().GetInt("multiRecordWorkerCount", defaultMultiRecordWorkers)
+
+	return workerCount, multiRecordWorkerCount
+}
+
+// checkWorkerCounts refuses worker counts importUTXOSet cannot run with.
+func checkWorkerCounts(workerCount, multiRecordWorkerCount int) error {
+	if workerCount < 1 || multiRecordWorkerCount < 1 || workerCount > maxWorkerCount || multiRecordWorkerCount > maxWorkerCount {
+		return errors.NewConfigurationError("workerCount (%d) and multiRecordWorkerCount (%d) must both be between 1 and %d", workerCount, multiRecordWorkerCount, maxWorkerCount)
+	}
+
+	return nil
+}
+
+// openSeedUTXOStore tunes appSettings for a seed (the UTXO store URL and its external store
+// concurrency), opens the UTXO store and probes the final filesystem sync. It returns the store and
+// the directory to sync after the import, "" when none is needed. It changes appSettings, so a check
+// that only opens the store passes a copy.
+func openSeedUTXOStore(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (utxo.Store, string, error) {
+	// Seeding-only store tuning. The default "data" still fsyncs each external
+	// blob's content but skips the per-blob directory fsync: after a host crash
+	// a blob is either complete or its name is gone, and a re-run rewrites the
+	// missing ones. One syncfs of the external store before lastProcessed.dat is
+	// written makes the directory entries of the completed seed durable. See
+	// seedingExternalStoreURL for what is (not) changed.
+	fsyncMode, _ := gocore.Config().Get("seeder_externalStoreFsyncMode", "data")
+
+	storeURL, syncPath, err := seedingExternalStoreURL(appSettings.UtxoStore.UtxoStore, fsyncMode)
+	if err != nil {
+		return nil, "", err
+	}
+
+	appSettings.UtxoStore.UtxoStore = storeURL
+
+	if resumeUnsafeAfterHostCrash(storeURL) {
+		logger.Warnf("External store fsyncMode is none: if the host crashes during this seed, wipe the UTXO store and re-run with -force; a plain re-run can keep partially written blobs")
+	}
+
+	externalStoreConcurrency := seedExternalStoreConcurrency()
+	appSettings.UtxoStore.ExternalStoreConcurrency = externalStoreConcurrency
+
+	logger.Infof("Using utxostore at %s with external store concurrency %d", urlutil.Redact(appSettings.UtxoStore.UtxoStore), externalStoreConcurrency)
+
+	utxoStore, err := utxofactory.NewStore(ctx, logger, appSettings, "seeder", false)
+	if err != nil {
+		return nil, "", errors.NewStorageError("failed to create utxostore", err)
+	}
+
+	// Probe the final sync now (the store has created its directory), so an
+	// unsupported platform or an unusable path fails before hours of import
+	// rather than just before lastProcessed.dat.
+	if syncPath != "" {
+		if err = syncExternalStore(syncPath); err != nil {
+			_ = utxoStore.Close(ctx)
+
+			return nil, "", errors.NewStorageError("cannot sync the external store filesystem at %s", syncPath, err)
+		}
+	}
+
+	return utxoStore, syncPath, nil
 }
 
 // processUTXOs reads the UTXO set from a file and stores it in the UTXO store.
@@ -783,7 +924,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 
 		// The earlier run imported with these positions but stopped before its rows, which go
 		// with the checkpoint, so they are written now.
-		if tip.lanes, err = recordedSeedLanes(ctx, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
+		if tip.lanes, err = recordedSeedLanes(ctx, logger, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
 			return nil, err
 		}
 
@@ -834,45 +975,12 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		}
 	}
 
-	// Seeding-only store tuning. The default "data" still fsyncs each external
-	// blob's content but skips the per-blob directory fsync: after a host crash
-	// a blob is either complete or its name is gone, and a re-run rewrites the
-	// missing ones. One syncfs of the external store before lastProcessed.dat is
-	// written makes the directory entries of the completed seed durable. See
-	// seedingExternalStoreURL for what is (not) changed.
-	fsyncMode, _ := gocore.Config().Get("seeder_externalStoreFsyncMode", "data")
-
-	storeURL, syncPath, err := seedingExternalStoreURL(appSettings.UtxoStore.UtxoStore, fsyncMode)
+	utxoStore, syncPath, err := openSeedUTXOStore(ctx, logger, appSettings)
 	if err != nil {
 		return nil, err
 	}
 
-	appSettings.UtxoStore.UtxoStore = storeURL
-
-	if resumeUnsafeAfterHostCrash(storeURL) {
-		logger.Warnf("External store fsyncMode is none: if the host crashes during this seed, wipe the UTXO store and re-run with -force; a plain re-run can keep partially written blobs")
-	}
-
-	externalStoreConcurrency, _ := gocore.Config().GetInt("seeder_externalStoreConcurrency", 256)
-	appSettings.UtxoStore.ExternalStoreConcurrency = externalStoreConcurrency
-
-	logger.Infof("Using utxostore at %s with external store concurrency %d", urlutil.Redact(appSettings.UtxoStore.UtxoStore), externalStoreConcurrency)
-
-	var utxoStore utxo.Store
-
-	utxoStore, err = utxofactory.NewStore(ctx, logger, appSettings, "seeder", false)
-	if err != nil {
-		return nil, errors.NewStorageError("failed to create utxostore", err)
-	}
-
-	// Probe the final sync now (the store has created its directory), so an
-	// unsupported platform or an unusable path fails before hours of import
-	// rather than just before lastProcessed.dat.
-	if syncPath != "" {
-		if err = syncExternalStore(syncPath); err != nil {
-			return nil, errors.NewStorageError("cannot sync the external store filesystem at %s", syncPath, err)
-		}
-	}
+	externalStoreConcurrency := appSettings.UtxoStore.ExternalStoreConcurrency
 
 	// Recover the authoritative coinbase transactions from the V2 utxo-headers
 	// file. The UTXO set only records outputs, so a coinbase rebuilt from it
@@ -910,8 +1018,8 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	if appSettings.UtxoStore.LaneMigration.Stamps() {
 		// skipStore writes nothing, and at shadow the import would then be recorded as done and
 		// its rows written for records that were never stored.
-		if gocore.Config().GetBool("skipStore", false) {
-			return nil, errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
+		if err = refuseSkipStoreAtShadow(); err != nil {
+			return nil, err
 		}
 
 		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
@@ -919,21 +1027,8 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		}
 	}
 
-	// Multi-record txs go through a much slower create path, so they get their
-	// own pass (see importUTXOSet). Their workers only wait on the external
-	// store semaphore beyond its size, so the default matches it.
-	defaultMultiRecordWorkers := externalStoreConcurrency
-	if defaultMultiRecordWorkers <= 0 {
-		defaultMultiRecordWorkers = 1024
-	}
-
 	channelSize, _ := gocore.Config().GetInt("channelSize", 1000)
-	// Each worker blocks until its create has been written, so workerCount is
-	// the number of txs in flight. It must comfortably exceed the store batch
-	// size (utxostore_storeBatcherSize) for batches to fill instead of flushing
-	// on the batch timer; 16384 was the measured knee against Aerospike.
-	workerCount, _ := gocore.Config().GetInt("workerCount", 16384)
-	multiRecordWorkerCount, _ := gocore.Config().GetInt("multiRecordWorkerCount", defaultMultiRecordWorkers)
+	workerCount, multiRecordWorkerCount := seedWorkerCounts(externalStoreConcurrency)
 
 	opts := importOptions{
 		workerCount:            workerCount,
@@ -1286,8 +1381,8 @@ type seedFrame struct {
 // fails after its last record when the hash does not match. Each pass opens
 // the files itself, so each must prove it read the bytes the sidecar names.
 func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store, utxoFile string, opts importOptions) error {
-	if opts.workerCount < 1 || opts.multiRecordWorkerCount < 1 || opts.workerCount > maxWorkerCount || opts.multiRecordWorkerCount > maxWorkerCount {
-		return errors.NewConfigurationError("workerCount (%d) and multiRecordWorkerCount (%d) must both be between 1 and %d", opts.workerCount, opts.multiRecordWorkerCount, maxWorkerCount)
+	if err := checkWorkerCounts(opts.workerCount, opts.multiRecordWorkerCount); err != nil {
+		return err
 	}
 
 	// A named pipe delivers each byte to one reader only, so two passes would
@@ -1451,27 +1546,37 @@ func openUTXOSetFile(utxoFile string, hashIt bool) (*utxoSetStream, chainhash.Ha
 		return nil, hash, 0, err
 	}
 
-	reader := s.reader
+	hash, height, err = readUTXOSetHeader(s.reader)
+	if err != nil {
+		return fail(err)
+	}
+
+	return s, hash, height, nil
+}
+
+// readUTXOSetHeader reads the file header, tip hash, tip height and previous block hash from the
+// start of a UTXO set, and returns the tip's hash and height, leaving reader at the first record.
+func readUTXOSetHeader(reader io.Reader) (chainhash.Hash, uint32, error) {
+	var hash chainhash.Hash
 
 	header, err := fileformat.ReadHeader(reader)
 	if err != nil {
-		return fail(errors.NewProcessingError(errMsgFailedToReadUTXO, err))
+		return hash, 0, errors.NewProcessingError(errMsgFailedToReadUTXO, err)
 	}
 
 	if header.FileType() != fileformat.FileTypeUtxoSet {
-		return fail(errors.NewProcessingError("invalid file type: %s", header.FileType()))
+		return hash, 0, errors.NewProcessingError("invalid file type: %s", header.FileType())
 	}
 
 	// block hash (32) + height (4) + previous block hash (32)
 	var preamble [68]byte
 	if _, err = io.ReadFull(reader, preamble[:]); err != nil {
-		return fail(errors.NewProcessingError(errMsgFailedToReadUTXO, err))
+		return hash, 0, errors.NewProcessingError(errMsgFailedToReadUTXO, err)
 	}
 
 	copy(hash[:], preamble[:32])
-	height = binary.LittleEndian.Uint32(preamble[32:36])
 
-	return s, hash, height, nil
+	return hash, binary.LittleEndian.Uint32(preamble[32:36]), nil
 }
 
 // syncExternalStore is syncFilesystem, held in a variable so a test can make the

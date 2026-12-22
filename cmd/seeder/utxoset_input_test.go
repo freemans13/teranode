@@ -1,9 +1,11 @@
 package seeder
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -17,7 +19,9 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
@@ -191,12 +195,9 @@ func requireReadAheadsFull(t *testing.T, want int) {
 	}
 }
 
-// Close must stop the stream: a decoder left open would go on opening and
-// decompressing the remaining pieces for whoever still holds the reader, and a
-// read-ahead goroutine left running would go on reading the decoder. Each case
-// closes the stream at one point, hashed or not, and nothing may be left running.
-// The large set holds more than the blocks can, so closing part-way through it
-// finds every goroutine waiting with full blocks.
+// Close must stop the stream: a decoder or a read-ahead goroutine left running would go on reading
+// the pieces for whoever holds the reader. Each case closes the stream at one point, hashed or not,
+// and nothing may be left running.
 func TestUTXOSetStream_CloseStopsReading(t *testing.T) {
 	plain := writeCompleteSnapshotFile(t, benchWrappers("close", 3000, 0))
 	zstFile, _ := compressedSnapshot(t, plain, 0)
@@ -325,6 +326,144 @@ func TestUTXOSetStream_VerifyNeedsTheEnd(t *testing.T) {
 			require.ErrorContains(t, s.verify(hex.EncodeToString(make([]byte, sha256.Size)), path), "checksum mismatch")
 		})
 	}
+
+	// A read error is no end: the checksum of what was read is not looked at, even when it matches.
+	failed := &utxoSetStream{reader: bufio.NewReader(iotest.ErrReader(errors.NewProcessingError("the read failed"))), sum: sha256.New()}
+	require.ErrorContains(t, failed.verify(hex.EncodeToString(failed.sum.Sum(nil)), "a failing file"), "did not end cleanly")
+}
+
+// scanRecord measures a record whole, and with strict refuses what no record of the set looks like.
+func TestScanRecord(t *testing.T) {
+	const tip = 100
+
+	record := func(height uint32, utxos ...*utxopersister.UTXO) []byte {
+		return (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte("scan")), Height: height, UTXOs: utxos}).Bytes()
+	}
+
+	output := func(index uint32) *utxopersister.UTXO {
+		return &utxopersister.UTXO{Index: index, Value: 1, Script: []byte{0x51, 0x52}}
+	}
+
+	whole := record(5, output(0), output(1))
+
+	cases := []struct {
+		name       string
+		b          []byte
+		size       int
+		strictSize int // 0 when strict refuses it
+	}{
+		{"a record", whole, len(whole), len(whole)},
+		{"a record and the bytes after it", append(bytes.Clone(whole), 1, 2, 3), len(whole), len(whole)},
+		{"no outputs", record(5), recordHeaderBytes, 0},
+		{"a height above the tip", record(tip+1, output(0)), len(record(tip+1, output(0))), 0},
+		{"an output index above the most", record(5, output(utxopersister.MaxOutputIndex+1)), len(record(5, output(0))), 0},
+		{"the highest output index", record(5, output(utxopersister.MaxOutputIndex)), len(record(5, output(0))), len(record(5, output(0)))},
+		{"cut inside the header", whole[:recordHeaderBytes-1], 0, 0},
+		{"cut inside an output", whole[:len(whole)-3], 0, 0},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			budget := 100
+
+			size, ok := scanRecord(c.b, tip, false, &budget)
+			require.Equal(t, c.size > 0, ok)
+			require.Equal(t, c.size, size)
+
+			size, ok = scanRecord(c.b, tip, true, &budget)
+			require.Equal(t, c.strictSize > 0, ok)
+			require.Equal(t, c.strictSize, size)
+		})
+	}
+
+	t.Run("a budget used up", func(t *testing.T) {
+		two := record(5, output(0), output(1))
+
+		budget := 2
+		size, ok := scanRecord(two, tip, true, &budget)
+		require.True(t, ok, "a step for each of the two outputs")
+		require.Equal(t, len(two), size)
+		require.Zero(t, budget)
+
+		budget = 1
+		_, ok = scanRecord(two, tip, true, &budget)
+		require.False(t, ok, "the second output has no step left")
+		require.Negative(t, budget)
+	})
+}
+
+// hostileOutputs is a record header that claims claimed outputs, and outputs of 24 bytes each whose
+// script holds the height and output count of such a header, so that every 24th offset from the first
+// looks like the start of a record that claims claimed outputs. The value of an output is all ones, which
+// makes the record after claimed outputs claim too many to be one.
+func hostileOutputs(claimed, outputs int) []byte {
+	b := make([]byte, recordHeaderBytes+outputs*24)
+	binary.LittleEndian.PutUint32(b[36:40], uint32(claimed)) //nolint:gosec // a test count
+
+	for off := recordHeaderBytes; off+24 <= len(b); off += 24 {
+		binary.LittleEndian.PutUint64(b[off+4:], ^uint64(0))
+		binary.LittleEndian.PutUint32(b[off+12:], 8)
+		binary.LittleEndian.PutUint32(b[off+20:], uint32(claimed)) //nolint:gosec // a test count
+	}
+
+	return b
+}
+
+// findRecordStart takes a step for each offset and each output, finds the start of whole records, and
+// gives up, with a budget below zero, on bytes that look like a record at every 24th offset.
+func TestFindRecordStartBudget(t *testing.T) {
+	s := newPieceSnapshot(t, pieceSnapshotRecords(60))
+	cut := s.starts[3] + 17
+
+	budget := 1 << 20
+	start, ok := findRecordStart(s.data[cut:], 200, &budget)
+	require.True(t, ok)
+	require.Equal(t, s.starts[4]-cut, start)
+	require.Positive(t, budget)
+	require.Less(t, budget, 1<<20, "the steps were taken")
+
+	// With nothing to walk, each offset takes one step.
+	budget = 5000
+	_, ok = findRecordStart(make([]byte, 1000), 200, &budget)
+	require.False(t, ok)
+	require.Equal(t, 4000, budget)
+
+	hostile := hostileOutputs(1000, 4000)
+
+	budget = 1 << 20
+	_, ok = findRecordStart(hostile, 200, &budget)
+	require.False(t, ok)
+	require.Negative(t, budget, "gave up: the budget is used up")
+	require.Greater(t, budget, -3, "and stopped at once")
+
+	budget = 1 << 30
+	_, ok = findRecordStart(hostile, 200, &budget)
+	require.False(t, ok, "no start in it")
+	require.Positive(t, budget, "with enough steps it ends having found none")
+}
+
+// A recordTracker keeps what is read since mark up to its limit, and fails the read that passes it.
+func TestRecordTracker(t *testing.T) {
+	tracker := &recordTracker{r: bytes.NewReader(make([]byte, 30)), limit: 10}
+
+	n, err := tracker.Read(make([]byte, 10))
+	require.NoError(t, err)
+	require.Equal(t, 10, n)
+	require.Len(t, tracker.kept, 10)
+	require.False(t, tracker.tooLong)
+
+	n, err = tracker.Read(make([]byte, 1))
+	require.ErrorIs(t, err, errRecordTooLong)
+	require.Zero(t, n)
+	require.True(t, tracker.tooLong)
+	require.Len(t, tracker.kept, 10, "what was kept does not grow")
+
+	tracker.mark()
+
+	n, err = tracker.Read(make([]byte, 10))
+	require.NoError(t, err)
+	require.Equal(t, 10, n)
+	require.Len(t, tracker.kept, 10)
 }
 
 // within runs fn and fails the test, naming what, when it has not returned in five seconds.
@@ -465,6 +604,27 @@ func (s *stutter) Read(p []byte) (int, error) {
 	return 0, s.tail
 }
 
+// trickle returns an empty read, then one byte, until its data ends with io.EOF.
+type trickle struct {
+	data  []byte
+	empty bool
+}
+
+func (s *trickle) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		return 0, io.EOF
+	}
+
+	s.empty = !s.empty
+	if s.empty {
+		return 0, nil
+	}
+
+	p[0], s.data = s.data[0], s.data[1:]
+
+	return 1, nil
+}
+
 // endless fills every Read, and counts them.
 type endless struct {
 	calls atomic.Int64
@@ -559,12 +719,13 @@ func TestReadAhead_ErrorComesAfterTheBytesAndStays(t *testing.T) {
 func TestReadAhead_NoProgress(t *testing.T) {
 	cases := []struct {
 		name string
-		src  *stutter
+		src  io.Reader
 		want error
 		data string
 	}{
 		{"for ever from the start", &stutter{}, io.ErrNoProgress, ""},
 		{"for ever after some bytes", &stutter{data: []byte("abc")}, io.ErrNoProgress, "abc"},
+		{"empty reads that are not in a row", &trickle{data: bytes.Repeat([]byte("x"), 3*readAheadMaxEmptyReads)}, io.EOF, strings.Repeat("x", 3*readAheadMaxEmptyReads)},
 		{"a few times, then the set", &stutter{empties: readAheadMaxEmptyReads - 1, data: []byte("abc"), tail: io.EOF}, io.EOF, "abc"},
 	}
 

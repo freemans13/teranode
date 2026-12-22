@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -25,6 +26,7 @@ import (
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
@@ -32,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/klauspost/compress/zstd"
+	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -219,11 +222,9 @@ func (s *passGateStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, _ uint32,
 	return nil, nil, nil
 }
 
-// Each pass opens the pieces itself, so each must check its own bytes. One pass is held
-// while the other reads the set to its end; then the last piece changes in a way that
-// keeps every count, and the held pass must fail its checksum. Each pass is held once.
-// The set is larger than the read-ahead blocks hold, so the held pass cannot have opened
-// the last piece before it changes.
+// Each pass opens the pieces itself, so each must check its own bytes: a pass held while the
+// other reads the set to its end must fail its checksum when the last piece changes with every
+// count kept. The set is larger than the read-ahead blocks hold, so the held pass has not opened that piece.
 func TestImportUTXOSet_EveryPassChecksItsOwnBytes(t *testing.T) {
 	for _, gateMulti := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held multi-record pass=%t", gateMulti), func(t *testing.T) {
@@ -1065,14 +1066,21 @@ func TestSeederWritesNoCheckpointWhenItsRowsFail(t *testing.T) {
 	require.True(t, held)
 }
 
-// requireNothingSeeded checks that a refused run stored no block above genesis and none of the
-// snapshot's records.
-func requireNothingSeeded(t *testing.T, f *seedFixture) {
+// requireNoHeaderStored checks that a refused run stored no block above genesis.
+func requireNoHeaderStored(t *testing.T, f *seedFixture) {
 	t.Helper()
 
 	_, metas, err := f.blockchainStore().GetBlockHeadersByHeight(context.Background(), 0, f.tipH)
 	require.NoError(t, err)
 	require.Len(t, metas, 1, "no header was stored above genesis")
+}
+
+// requireNothingSeeded checks that a refused run stored no block above genesis and none of the
+// snapshot's records.
+func requireNothingSeeded(t *testing.T, f *seedFixture) {
+	t.Helper()
+
+	requireNoHeaderStored(t, f)
 
 	for _, w := range f.records {
 		require.False(t, utxoStoreHasRecord(t, f, &w.TxID), "no record of the snapshot was imported")
@@ -1158,6 +1166,286 @@ func TestSeederRefusesAnEarlierImportBeforeTheHeaderPass(t *testing.T) {
 	}
 }
 
+// setSeederConfig sets a seeder setting for one test and puts back what it replaced.
+func setSeederConfig(t *testing.T, key, value string) {
+	t.Helper()
+
+	old := gocore.Config().Set(key, value)
+
+	t.Cleanup(func() {
+		if old == "" {
+			gocore.Config().Unset(key)
+		} else {
+			gocore.Config().Set(key, old)
+		}
+	})
+}
+
+// blockStoreSeedRecords reads the block-store records a seed writes and clears, by name, "" for one
+// that is absent.
+func blockStoreSeedRecords(t *testing.T, f *seedFixture) map[string]string {
+	t.Helper()
+
+	blockStore := openTestBlockStore(t, f.settings)
+	records := map[string]string{}
+
+	for _, name := range []string{"lastProcessed", importedTipFilename, incompleteImportFilename} {
+		content, err := blockStore.Get(context.Background(), nil, fileformat.FileTypeDat, bloboptions.WithFilename(name), bloboptions.WithNoHashPrefix())
+		if err != nil {
+			require.ErrorIs(t, err, errors.ErrNotFound)
+		}
+
+		records[name] = string(content)
+	}
+
+	return records
+}
+
+// seedWorkerCounts takes the multi-record default from the external store's concurrency, 1,024 when
+// that is not positive, and either count from its setting.
+func TestSeedWorkerCounts(t *testing.T) {
+	workers, multi := seedWorkerCounts(256)
+	require.Equal(t, []int{16384, 256}, []int{workers, multi})
+
+	workers, multi = seedWorkerCounts(0)
+	require.Equal(t, []int{16384, 1024}, []int{workers, multi})
+
+	setSeederConfig(t, "workerCount", "7")
+	setSeederConfig(t, "multiRecordWorkerCount", "9")
+
+	workers, multi = seedWorkerCounts(256)
+	require.Equal(t, []int{7, 9}, []int{workers, multi})
+}
+
+// runBounded reports timedOut when the call returns an error and its context's Err is
+// context.DeadlineExceeded, whatever the error says, and not otherwise.
+func TestRunBounded(t *testing.T) {
+	saved := seederDBTimeout
+	seederDBTimeout = 50 * time.Millisecond
+
+	t.Cleanup(func() { seederDBTimeout = saved })
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := []struct {
+		name         string
+		ctx          context.Context
+		fn           func(ctx context.Context) error
+		wantTimedOut bool
+		wantErr      bool
+	}{
+		{"a call that finishes", context.Background(), func(context.Context) error { return nil }, false, false},
+		{"a call that fails", context.Background(), func(context.Context) error { return errors.NewStorageError("failed") }, false, true},
+		{"a call that runs out of time", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, true, true},
+		{"a call that fails on its own after the time limit", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return errors.NewStorageError("failed") }, true, true},
+		{"a call that finishes after the time limit", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return nil }, false, false},
+		{"a call its caller cancelled", cancelled, func(ctx context.Context) error { return ctx.Err() }, false, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			timedOut, err := runBounded(c.ctx, c.fn)
+			require.Equal(t, c.wantTimedOut, timedOut)
+			require.Equal(t, c.wantErr, err != nil)
+		})
+	}
+}
+
+// At a step that stamps lane positions, a setting the UTXO pass would refuse is refused before the
+// header pass, on fresh stores and over an earlier seed (-force, new blockchain database): no header
+// is stored, and the block store's and the UTXO store's records are as they were.
+func TestSeederRefusesAnUnusableSeedBeforeTheHeaderPass(t *testing.T) {
+	const canary = "canary-store-name"
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, f *seedFixture)
+		want  string
+	}{
+		{
+			name: "a store lanes does not run on",
+			setup: func(t *testing.T, f *seedFixture) {
+				f.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			},
+			want: "runs on the Aerospike UTXO store only",
+		},
+		{
+			name: "create-first order at lanes",
+			setup: func(t *testing.T, f *seedFixture) {
+				f.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				f.settings.UtxoStore.UseCreateFirstOrder = true
+				f.settings.UtxoStore.UtxoStore = mustURL(t, "aerospike://"+canary+":3000/test/utxo")
+			},
+			want: "utxostore_useCreateFirstOrder",
+		},
+		{
+			name: "a store that cannot be reached",
+			setup: func(t *testing.T, f *seedFixture) {
+				// Nothing listens on port 1.
+				f.settings.UtxoStore.UtxoStore = mustURL(t, "postgres://user:"+canary+"@127.0.0.1:1/utxo?sslmode=disable")
+			},
+			want: "failed to create utxostore",
+		},
+		{
+			name: "skipStore",
+			setup: func(t *testing.T, f *seedFixture) {
+				setSeederConfig(t, "skipStore", "true")
+			},
+			want: "skipStore cannot be used",
+		},
+		{
+			name: "an external store fsync mode that is not one",
+			setup: func(t *testing.T, f *seedFixture) {
+				setSeederConfig(t, "seeder_externalStoreFsyncMode", "sometimes")
+			},
+			want: "invalid seeder_externalStoreFsyncMode",
+		},
+		{
+			name: "an external store directory that cannot be synced",
+			setup: func(t *testing.T, f *seedFixture) {
+				f.settings.UtxoStore.UtxoStore = mustURL(t, f.settings.UtxoStore.UtxoStore.String()+"?externalStore=file://"+t.TempDir())
+
+				syncExternalStore = func(string) error { return errors.NewStorageError("injected sync failure") }
+				t.Cleanup(func() { syncExternalStore = syncFilesystem })
+			},
+			want: "cannot sync the external store filesystem",
+		},
+		{
+			name: "worker counts out of range",
+			setup: func(t *testing.T, f *seedFixture) {
+				setSeederConfig(t, "workerCount", "0")
+			},
+			want: "must both be between 1 and",
+		},
+	}
+
+	for _, earlier := range []bool{false, true} {
+		for _, c := range cases {
+			name := c.name
+			if earlier {
+				name += ", over an earlier seed"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+
+				if earlier {
+					require.NoError(t, f.seed(false))
+
+					f.settings.BlockChain.StoreURL = mustURL(t, "sqlite:///"+filepath.Join(t.TempDir(), "blockchain"))
+				}
+
+				// The handles are opened before the setting changes, so they read the stores as they were.
+				utxoStore := f.utxoStore()
+				recordsBefore := blockStoreSeedRecords(t, f)
+				positionsBefore := map[chainhash.Hash]uint64{}
+
+				for _, w := range f.records {
+					md, err := utxoStore.Get(context.Background(), &w.TxID, fields.LanePosition)
+					if earlier {
+						require.NoError(t, err)
+
+						positionsBefore[w.TxID] = md.LanePosition
+					} else {
+						require.ErrorIs(t, err, errors.ErrTxNotFound)
+					}
+				}
+
+				c.setup(t, f)
+
+				err := f.seed(earlier)
+				require.Error(t, err)
+
+				requireNoHeaderStored(t, f)
+				require.Equal(t, recordsBefore, blockStoreSeedRecords(t, f), "the block store's records are as they were")
+
+				for _, w := range f.records {
+					md, err := utxoStore.Get(context.Background(), &w.TxID, fields.LanePosition)
+					if earlier {
+						require.NoError(t, err)
+						require.Equal(t, positionsBefore[w.TxID], md.LanePosition, "the earlier seed's record is as it was")
+					} else {
+						require.ErrorIs(t, err, errors.ErrTxNotFound, "no record was imported")
+					}
+				}
+
+				require.ErrorContains(t, err, c.want)
+				require.NotContains(t, err.Error(), canary, "no part of the store URL is quoted")
+			})
+		}
+	}
+
+	// Runs that never import make none of these refusals.
+	t.Run("-skipUTXOs", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		setSeederConfig(t, "workerCount", "0")
+
+		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, true, false, false, true))
+
+		best, _, err := f.blockchainStore().GetBestBlockHeader(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, f.tip, *best.Hash())
+	})
+
+	t.Run("-recover-checkpoint", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		ctx := context.Background()
+
+		bc := f.blockchainStore()
+		require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+		_, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
+		require.NoError(t, err)
+
+		setSeederConfig(t, "workerCount", "0")
+		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+	})
+
+	// A re-run that skips the import because the seed completed has no use for those settings.
+	t.Run("a completed seed run again", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		require.NoError(t, f.seed(false))
+
+		setSeederConfig(t, "skipStore", "true")
+		require.NoError(t, f.seed(false))
+	})
+
+	// At off nothing moves: the header pass and the UTXO pass start together, so the refusal comes
+	// with the headers stored.
+	t.Run("at off the header pass still runs", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationOff, 8, fixtureHeights)
+		setSeederConfig(t, "seeder_externalStoreFsyncMode", "sometimes")
+
+		require.ErrorContains(t, f.seed(false), "invalid seeder_externalStoreFsyncMode")
+
+		best, _, err := f.blockchainStore().GetBestBlockHeader(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, f.tip, *best.Hash(), "the header pass ran to its end")
+	})
+}
+
+// The preflight tunes a copy of the settings, so the UTXO pass still tunes the real ones and
+// probes the final sync, then syncs before it marks the seed complete.
+func TestSeederSyncsTheExternalStoreAfterThePreflight(t *testing.T) {
+	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+	externalDir := t.TempDir()
+	f.settings.UtxoStore.UtxoStore = mustURL(t, f.settings.UtxoStore.UtxoStore.String()+"?externalStore=file://"+externalDir)
+
+	var syncs []string
+
+	syncExternalStore = func(path string) error {
+		syncs = append(syncs, path)
+
+		return nil
+	}
+
+	t.Cleanup(func() { syncExternalStore = syncFilesystem })
+
+	require.NoError(t, f.seed(false))
+	require.Equal(t, []string{externalDir, externalDir, externalDir}, syncs, "the preflight's probe, the UTXO pass's probe and the final sync")
+	f.requireStamped(f.recordedGrant())
+}
+
 // After a completed seed, wiping the UTXO store and the blockchain database leaves the block
 // store's record of the import: a plain run is refused before any header is stored and -force
 // completes, while a wipe of the block store too lets a plain run complete.
@@ -1176,6 +1464,9 @@ func TestSeederReseedAfterAWipe(t *testing.T) {
 
 		require.ErrorContains(t, f.seed(false), "lastProcessed.dat exists but no BlockAssembler checkpoint")
 		requireNothingSeeded(t, f)
+
+		// A run that imports nothing is not refused for a missing checkpoint.
+		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, true, false, false, true))
 
 		require.NoError(t, f.seed(true))
 		f.requireStamped(f.recordedGrant())

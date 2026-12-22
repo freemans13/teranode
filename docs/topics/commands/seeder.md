@@ -51,7 +51,7 @@ If header processing is not skipped:
 
     - A `model.Block` object is created.
     - The block is added to a batch of 1,000. A full batch, and the last partial one, is stored in one transaction by the SQL blockchain store, which skips the leading blocks that are already stored, so a run again over a stopped one continues where it stopped. A store without that call, or a batch the SQL store cannot store that way, is stored block by block.
-    - Each batch, and each block stored on its own, has a 2 minute limit. A batch that runs out of time leaves none of itself stored, and the error names its first and last height.
+    - Each batch, and each block stored on its own, has a 2 minute limit on its database calls. A batch that runs out of time is an error that names its first and last height, and a run again skips the headers that are stored.
 4. The command keeps track of the number of headers processed and total transaction count.
 
 ### 2.3 Processing UTXOs
@@ -89,7 +89,17 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
 2. Reads the UTXO file once more to count its records by block height. A
    snapshot is sorted by transaction ID, so this lets each block's records
    take one run of positions. A second coinbase record at one height is
-   refused.
+   refused. A compressed set in a directory of two or more pieces is counted
+   piece by piece, up to 8 pieces (or `GOMAXPROCS`, if lower) at once. A record
+   can run from one piece into the next, so a worker finds the first place in
+   its piece where 16 whole records in a row parse, keeps the bytes before it
+   and the bytes of the last record the piece cuts short, and the seeder checks
+   that each piece's end and the next piece's start make whole records, and
+   that the footer matches the totals. When any of that fails, or a piece
+   cannot be read, the seeder logs a warning with the reason and counts the
+   whole set in one pass, which gives the answer or the error. A plain file or
+   one compressed file is counted in one pass. The import and its checksum are
+   unchanged: the import still hashes every byte it reads, in its own passes.
 3. Creates the blocks height index (`idx_height`) if the blockchain store is
    Postgres opened in seeder mode, which skips the indexes, then reads the ID
    of the main chain's block at each height. It refuses a main chain that does
@@ -239,6 +249,18 @@ A full re-seed wipes all three stores, because the block store holds the record 
 If the snapshot files are kept in the block store, move them out before the wipe.
 After a full wipe a plain run is the right one, and it is better than `-force`, because `-force` skips the check for an import that stopped partway.
 Use `-force` when the UTXO store was wiped and the block store was kept.
+
+### Settings the import would refuse
+
+A run that will import at `shadow` or `lanes` makes these refusals before the header pass, so an operator with a wrong setting does not wait for the headers first:
+
+- A UTXO store that cannot be opened for the seed: one that `lanes` does not run on, `utxostore_useCreateFirstOrder` at `lanes`, a store that cannot write lane positions, or one that cannot be reached.
+- A utxoset store without its lane columns (run `teranode-cli prepare-lane-schema` first).
+- `skipStore`.
+- A `seeder_externalStoreFsyncMode` that is not `full`, `data` or `none`, and an external store directory whose filesystem cannot be synced.
+- A `workerCount` or `multiRecordWorkerCount` outside 1 to 1,048,576.
+
+The check opens the UTXO store as the import would, and closes it again. Opening creates an empty schema on PostgreSQL. On Aerospike it writes and removes a few test records, creates the store's indexes, and, in an empty namespace, records `utxostore_utxoBatchSize`. A later run with another value is then refused, so if that setting was the mistake, wipe the UTXO store before the next run. The import makes the same checks again, because the stores can change while the headers are stored. A run that does not import (`-skipUTXOs`, `-recover-checkpoint`, a plain re-run of a completed seed) makes none of them. At `off` nothing changes: the headers and the UTXO set start together, so these refusals come with the headers being stored.
 
 ### Finishing a seed that was killed
 
