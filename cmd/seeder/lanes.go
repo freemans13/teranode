@@ -1,12 +1,18 @@
 package seeder
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -17,28 +23,34 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	sqlstore "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
-	"golang.org/x/sync/errgroup"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Lane positions for a seed, at utxostore_laneMigration shadow.
 //
-// The seeder gives every record it imports a lane position (util/lane) from one grant, and writes
-// one map row per block for the records of that block. A .utxo-set file is sorted by txid, so a
-// block's records are spread over the whole file. Positions are therefore handed out by height,
-// not in file order: a first pass counts the records of each height, and each record then takes
-// the next position of its height's stretch. Take a file of five records: A and C at height 7, B
-// at height 9, coinbase D at height 7 and E at height 8, in that order, with a grant from 100. The
+// The seeder gives every record it imports a lane position (util/lane), and writes map rows for
+// every block of the snapshot's main chain. A .utxo-set file is sorted by txid, so a block's records
+// are spread over the whole file. A record that is not a coinbase takes its position from one grant,
+// handed out by height, not in file order: a first pass counts those records of each height, and
+// each record then takes the next position of its height's stretch. A coinbase takes no position
+// from the grant: it takes lane.CoinbaseLane at the ID of its block (lane.CoinbasePosition), the
+// position the mined step gives a coinbase. Take a file of five records: A and C at height 7, B at
+// height 9, coinbase D at height 7 and E at height 8, in that order, with a grant from 100. The
 // stretches are height 7 at 100 to 101, height 8 at 102 and height 9 at 103, so A takes 100, B
-// 103, C 101 and E 102. Coinbases come after every height, in file order: D takes 104. Each block
-// then has one range row, 100 to 101 for height 7, and no row lists a seeded coinbase: its
-// position is in the seed's lane, not the coinbase lane, so readers count it as a coinbase they
-// cannot judge. A position follows from the grant and the file alone, so a seed run again over the same
-// file gives each record the position it already has.
+// 103, C 101 and E 102. D takes lane 254 at the ID of block 7, so block 7's rows are 100 to 101 in
+// the seed's lane and D's position in lane 254. Each block above genesis has its row in lane 254,
+// whether the snapshot holds its coinbase or not, and each block that holds a record other than a
+// coinbase has its range row in the seed's lane. The genesis block, whose ID 0 has no coinbase
+// position, has no row. A position follows from the grant, the file and the blockchain store's
+// block IDs alone, so a seed run again over the same file gives each record the position it
+// already has.
 
 // The blockchain store state keys of one snapshot's seed, each the prefix and the first 14 bytes of
 // the snapshot's tip hash in hex, under the state table's 32-character key limit. The grant key
@@ -75,7 +87,7 @@ func withDBTimeout(ctx context.Context, fn func(ctx context.Context) error) erro
 }
 
 // seederGrantRecordBytes is the size of the grant record: a version byte, the snapshot's tip hash,
-// its record count, the lane, and the grant's first and last positions.
+// the number of positions the grant holds, the lane, and the grant's first and last positions.
 const seederGrantRecordBytes = 1 + 32 + 8 + 1 + 8 + 8
 
 // seedLayout is where each height's records go in a seed's grant.
@@ -84,22 +96,31 @@ type seedLayout struct {
 	// height's stretch starts, as an offset from the grant's first position.
 	counts []uint32
 	base   []uint64
-	// nonCoinbase and coinbase count the file's records of each kind; coinbases take the
-	// positions from offset nonCoinbase on.
+	// coinbaseAt is set for each height that holds a coinbase record.
+	coinbaseAt []bool
+	// nonCoinbase and coinbase count the file's records of each kind.
 	nonCoinbase uint64
 	coinbase    uint64
 }
 
-// total is the number of records, and so of positions the seed takes.
+// total is the number of records in the file.
 func (l *seedLayout) total() uint64 {
 	return l.nonCoinbase + l.coinbase
 }
 
+// grantRecords is the number of positions the seed's grant holds: one for each record that is not a
+// coinbase, and at least one, so that a file of only coinbases still takes a grant.
+func (l *seedLayout) grantRecords() uint64 {
+	return max(l.nonCoinbase, 1)
+}
+
 // seededLanes is what a seed at shadow hands from the UTXO pass to the rows it writes after both
-// passes: the layout and the grant.
+// passes: the layout, the grant and the block ID of each height.
 type seededLanes struct {
 	layout *seedLayout
 	grant  lane.Grant
+	// blockIDs is the ID of the main chain's block at each height, 0 to the snapshot's tip.
+	blockIDs []uint32
 }
 
 // maxSeedTipHeight bounds the tip height countSeedLayout sizes its arrays from: 2^24 heights, about
@@ -107,14 +128,37 @@ type seededLanes struct {
 const maxSeedTipHeight = 1 << 24
 
 // countSeedLayout reads every record of utxoFile and counts the records of each height, refusing a
-// height above the file's tip or a file whose footer does not match what it read.
-func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) {
+// height above the file's tip, a second coinbase at one height, or a file whose footer does not
+// match what it read. A compressed set in two or more pieces is first counted piece by piece side
+// by side (countSeedLayoutParallel); when that cannot give the answer for any reason but a
+// cancelled context, it warns why and counts the whole set in one pass (countSeedLayoutSerial),
+// which gives the answer or the error.
+func countSeedLayout(ctx context.Context, logger ulogger.Logger, utxoFile string) (*seedLayout, error) {
 	// A pipe can be read once, and a seed at shadow reads the file to count it, again to check the
 	// store, and again to import it.
 	if info, statErr := os.Stat(utxoFile); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
 		return nil, errors.NewConfigurationError("%s is a named pipe, but a seed at utxostore_laneMigration shadow reads the snapshot more than once: unpack it to disk", utxoFile)
 	}
 
+	layout, taken, err := countSeedLayoutParallel(ctx, logger, utxoFile)
+	if taken {
+		return layout, nil
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	if err != nil {
+		logger.Warnf("[seeder lanes] counting the pieces of %s side by side did not give the answer, counting it in one pass instead: %v", utxoFile, err)
+	}
+
+	return countSeedLayoutSerial(ctx, utxoFile)
+}
+
+// countSeedLayoutSerial counts utxoFile's records in one pass over its stream, as countSeedLayout
+// describes.
+func countSeedLayoutSerial(ctx context.Context, utxoFile string) (*seedLayout, error) {
 	s, _, tipHeight, err := openUTXOSetFile(utxoFile, false)
 	if err != nil {
 		return nil, err
@@ -131,7 +175,7 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 		return nil, errors.NewProcessingError("%s names tip height %d, above the %d a seed at shadow counts", utxoFile, tipHeight, maxSeedTipHeight)
 	}
 
-	l := &seedLayout{counts: make([]uint32, uint64(tipHeight)+1)}
+	l := &seedLayout{counts: make([]uint32, uint64(tipHeight)+1), coinbaseAt: make([]bool, uint64(tipHeight)+1)}
 
 	var (
 		scratch []byte
@@ -169,6 +213,12 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 		}
 
 		if coinbase {
+			// Both would take the one coinbase lane position of the block.
+			if l.coinbaseAt[height] {
+				return nil, errors.NewProcessingError("%s holds a second coinbase at height %d", utxoFile, height)
+			}
+
+			l.coinbaseAt[height] = true
 			l.coinbase++
 
 			continue
@@ -182,6 +232,13 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 		return nil, errors.NewProcessingError("counting the records of %s", utxoFile, err)
 	}
 
+	l.setBases()
+
+	return l, nil
+}
+
+// setBases sets where each height's stretch starts, from the counts.
+func (l *seedLayout) setBases() {
 	l.base = make([]uint64, len(l.counts))
 
 	var next uint64
@@ -190,8 +247,436 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 		l.base[h] = next
 		next += uint64(n)
 	}
+}
 
-	return l, nil
+// countWorkers is how many pieces of a compressed set countSeedLayoutParallel reads at once. With
+// fewer than two, the count is made in one pass.
+var countWorkers = min(8, runtime.GOMAXPROCS(0))
+
+// countReadBuffer is the size of the buffer a worker reads a piece through.
+const countReadBuffer = 1 << 20
+
+// countStartSteps is the steps one piece's search for its first record start may take (see
+// findRecordStart): above the about 127 million offsets a piece whose cut falls in a script of 64 MiB
+// of random bytes tries over all its buffer sizes, and a few seconds of work when used up. A variable
+// so that a test can lower it.
+var countStartSteps = 1 << 29
+
+// countSeedLayoutParallel counts the records of a compressed set that comes as two or more pieces,
+// side by side, and returns the layout countSeedLayoutSerial gives. It is a fast path that may fail
+// where the count in one pass would not, and so reports whether it was taken: when it was not, err
+// says why, or is nil when the set is not one it applies to (a plain file, one piece, or a tip
+// height above maxSeedTipHeight), and the caller counts in one pass.
+//
+// Each piece is a stretch of the set compressed on its own, so pieces can be read at once, but a
+// record may run from one piece into the next. Piece 0 starts with the file header, so its first
+// record starts where the header ends. For any other piece, a worker looks for the first offset from
+// which countStartRecords whole records in a row parse and look right (findRecordStart) and counts
+// from there, keeping the bytes before it (the piece's head) and, at the end of the piece, the bytes
+// of the last record that the piece cuts short (its tail). Once every piece is read, the tail of
+// piece i-1 followed by the head of piece i must parse as whole records exactly, and those records
+// are counted too. A start found in piece i is a true record start when that holds, given that the
+// last record start in piece i-1 was one, and piece 0's is, so a wrong guess at a start is always
+// caught. Any other trouble, a footer that does not match or a search for a start that uses up its
+// steps (countStartSteps) included, also stops the count: the caller then reads the whole set in one
+// pass, which gives the answer or its own error.
+func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFile string) (*seedLayout, bool, error) {
+	pieces := piecesForParallelCount(utxoFile)
+	if pieces == nil {
+		return nil, false, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	tipHeight, err := readPieceTip(pieces[0])
+	if err != nil {
+		return nil, false, errors.NewProcessingError("counting the pieces of %s side by side", utxoFile, err)
+	}
+
+	if tipHeight > maxSeedTipHeight {
+		return nil, false, nil
+	}
+
+	workers := min(countWorkers, len(pieces))
+	started := time.Now()
+
+	total, footer, err := countSeedPieces(ctx, pieces, tipHeight, workers)
+	if err == nil {
+		err = checkCountedFooter(nil, footer, total.layout.total(), total.utxos)
+	}
+
+	if err != nil {
+		return nil, false, errors.NewProcessingError("counting the pieces of %s side by side", utxoFile, err)
+	}
+
+	total.layout.setBases()
+
+	logger.Infof("[seeder lanes] counted %d records of %s in %d pieces with %d workers in %.1f seconds", total.layout.total(), utxoFile, len(pieces), workers, time.Since(started).Seconds())
+
+	return total.layout, true, nil
+}
+
+// piecesForParallelCount returns the pieces of utxoFile when it is a compressed set in a directory
+// of two or more, and there are workers enough to read them side by side, and nil otherwise. A
+// directory that cannot be listed is left for the count in one pass to report.
+func piecesForParallelCount(utxoFile string) []string {
+	if countWorkers < 2 || !isCompressedUTXOSet(utxoFile) {
+		return nil
+	}
+
+	if info, err := os.Stat(utxoFile); err != nil || !info.IsDir() {
+		return nil
+	}
+
+	pieces, err := utxoSetPieces(utxoFile)
+	if err != nil || len(pieces) < 2 {
+		return nil
+	}
+
+	return pieces
+}
+
+// readPieceTip reads the tip height from the header at the start of piece 0.
+func readPieceTip(path string) (uint32, error) {
+	f, err := openRegularFile(path)
+	if err != nil {
+		return 0, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return 0, errors.NewProcessingError("failed to start the zstd decoder for %s", path, err)
+	}
+
+	defer dec.Close()
+
+	_, height, err := readUTXOSetHeader(bufio.NewReader(dec))
+
+	return height, err
+}
+
+// seedCounter counts records by height: one worker's, or the sum of several.
+type seedCounter struct {
+	layout    *seedLayout
+	utxos     uint64
+	tipHeight uint32
+}
+
+func newSeedCounter(tipHeight uint32) *seedCounter {
+	return &seedCounter{
+		layout:    &seedLayout{counts: make([]uint32, uint64(tipHeight)+1), coinbaseAt: make([]bool, uint64(tipHeight)+1)},
+		tipHeight: tipHeight,
+	}
+}
+
+// add counts one whole record, refusing a height above the tip or a second coinbase at one height.
+func (c *seedCounter) add(frame []byte) error {
+	height, coinbase := frameHeight(frame)
+	if height > c.tipHeight {
+		return errors.NewProcessingError("a record is at height %d, above the tip %d", height, c.tipHeight)
+	}
+
+	c.utxos += uint64(utxopersister.FrameUTXOCount(frame))
+
+	if coinbase {
+		if c.layout.coinbaseAt[height] {
+			return errors.NewProcessingError("a second coinbase at height %d", height)
+		}
+
+		c.layout.coinbaseAt[height] = true
+		c.layout.coinbase++
+
+		return nil
+	}
+
+	c.layout.counts[height]++
+	c.layout.nonCoinbase++
+
+	return nil
+}
+
+// merge adds the counts of other, refusing a coinbase at a height where c has one.
+func (c *seedCounter) merge(other *seedCounter) error {
+	for height, n := range other.layout.counts {
+		c.layout.counts[height] += n
+	}
+
+	for height, has := range other.layout.coinbaseAt {
+		if !has {
+			continue
+		}
+
+		if c.layout.coinbaseAt[height] {
+			return errors.NewProcessingError("a second coinbase at height %d, in another piece", height)
+		}
+
+		c.layout.coinbaseAt[height] = true
+	}
+
+	c.layout.nonCoinbase += other.layout.nonCoinbase
+	c.layout.coinbase += other.layout.coinbase
+	c.utxos += other.utxos
+
+	return nil
+}
+
+// pieceEdges are the bytes of a piece the worker that read it did not count: the head, before its
+// first record start, and the tail, a last record the piece cuts short. Each holds at most
+// countHeadMax bytes.
+type pieceEdges struct {
+	head, tail []byte
+}
+
+// countSeedPieces counts the records of the pieces of a compressed set by height, on workers
+// goroutines that each take the next piece, and returns the sum, and the footer: the 16 bytes the
+// last piece ends in, or nil when it ends after a whole record. It checks the joins between pieces,
+// but not the footer, which only the caller needs to hold to what it counted.
+//
+// What a call holds is bounded. Each worker has one counter, 5 bytes per height up to the tip (about
+// 5 MB at a tip near one million, 80 MiB at maxSeedTipHeight), one zstd decoder, whose window is that
+// of the frames it reads (at most 512 MiB, as for the import), a 1 MiB read buffer and the frame
+// scratch, with at most countHeadMax bytes for a piece's head buffer or a record. The edges of
+// all pieces wait for the joins, each at most countHeadMax bytes but in practice a record's size. No
+// worker reads a piece whole. The workers all stop when one fails or ctx is cancelled, and none
+// outlives the call.
+func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, workers int) (*seedCounter, []byte, error) {
+	stop, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		next     atomic.Int64
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+		counters = make([]*seedCounter, workers)
+		edges    = make([]pieceEdges, len(pieces))
+	)
+
+	fail := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if firstErr == nil {
+			firstErr = err
+		}
+
+		cancel()
+	}
+
+	for w := range workers {
+		wg.Go(func() {
+			dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				fail(errors.NewProcessingError("failed to start a zstd decoder", err))
+
+				return
+			}
+
+			defer dec.Close()
+
+			worker := &countWorker{dec: dec, counter: newSeedCounter(tipHeight)}
+			counters[w] = worker.counter
+
+			for stop.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= len(pieces) {
+					return
+				}
+
+				if edges[i], err = worker.countPiece(stop, i, pieces[i]); err != nil {
+					fail(errors.NewProcessingError("piece %s", filepath.Base(pieces[i]), err))
+
+					return
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	// The caller's own cancellation first, so that it is reported as such, whichever worker saw it.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+
+	return joinPieces(tipHeight, counters, edges)
+}
+
+// joinPieces adds the workers' counts, counts the records the pieces' tails and heads make up where
+// the pieces meet, and takes the footer from the last piece's tail.
+func joinPieces(tipHeight uint32, counters []*seedCounter, edges []pieceEdges) (*seedCounter, []byte, error) {
+	// Every piece's tail is joined to the next piece's head before anything is counted from them,
+	// so that a wrong start is reported as that.
+	joins := newSeedCounter(tipHeight)
+
+	for i := 1; i < len(edges); i++ {
+		for rest := slices.Concat(edges[i-1].tail, edges[i].head); len(rest) > 0; {
+			// A scan of rest walks at most len(rest) / 16 outputs, so this budget is never used up.
+			budget := len(rest)
+
+			n, ok := scanRecord(rest, tipHeight, false, &budget)
+			if !ok {
+				return nil, nil, errors.NewProcessingError("the end of piece %d and the start of piece %d do not make whole records: the first record start found in piece %d was wrong, or a piece is damaged", i-1, i, i)
+			}
+
+			if err := joins.add(rest[:n]); err != nil {
+				return nil, nil, err
+			}
+
+			rest = rest[n:]
+		}
+
+		edges[i-1].tail, edges[i].head = nil, nil
+	}
+
+	total := joins
+
+	for _, c := range counters {
+		if c == nil {
+			continue
+		}
+
+		if err := total.merge(c); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var footer []byte
+
+	switch last := edges[len(edges)-1].tail; len(last) {
+	case 0:
+	case utxopersister.FooterSize:
+		footer = last
+	default:
+		return nil, nil, errors.NewProcessingError("the last piece ends %d bytes into a record, not at its footer", len(last))
+	}
+
+	return total, footer, nil
+}
+
+// countWorker reads pieces for countSeedPieces and counts their records into one counter.
+type countWorker struct {
+	dec     *zstd.Decoder
+	counter *seedCounter
+	scratch []byte
+}
+
+// countPiece counts the whole records of the piece at path, from its first record start (see
+// countSeedLayoutParallel), and returns the bytes it left out.
+func (w *countWorker) countPiece(ctx context.Context, index int, path string) (pieceEdges, error) {
+	var edges pieceEdges
+
+	f, err := openRegularFile(path)
+	if err != nil {
+		return edges, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	if err = w.dec.Reset(f); err != nil {
+		return edges, errors.NewProcessingError("failed to start the zstd decoder", err)
+	}
+
+	src := &utxoSetDecoder{decoder: w.dec}
+	reader := bufio.NewReaderSize(src, countReadBuffer)
+
+	var records io.Reader = reader
+
+	if index == 0 {
+		if _, _, err = readUTXOSetHeader(reader); err != nil {
+			return edges, err
+		}
+	} else if edges.head, records, err = w.findStart(ctx, src, reader); err != nil {
+		return edges, err
+	}
+
+	tracker := &recordTracker{r: records, limit: countHeadMax}
+
+	for n := 0; ; n++ {
+		if n%256 == 0 {
+			if err = ctx.Err(); err != nil {
+				return edges, err
+			}
+		}
+
+		frame, _, readErr := utxopersister.ReadUTXOWrapperFrame(tracker, w.scratch)
+		if readErr == nil {
+			w.scratch = frame
+			tracker.mark()
+
+			if err = w.counter.add(frame); err != nil {
+				return edges, err
+			}
+
+			continue
+		}
+
+		// A read that fails after the decoder reached its clean end is the end of the piece, and
+		// the bytes of a record it cut short, up to the 16 a footer holds or more, are its tail.
+		// ReadUTXOWrapperFrame returns none of them, so the tracker kept them. Any other failure
+		// is not the end of the piece: a truncated frame ends the decoder with
+		// io.ErrUnexpectedEOF, and a damaged one with its own error.
+		if tracker.tooLong || src.err != io.EOF {
+			return edges, errors.NewProcessingError("reading the records", readErr)
+		}
+
+		edges.tail = bytes.Clone(tracker.kept)
+
+		return edges, nil
+	}
+}
+
+// findStart reads the start of a piece other than the first into a buffer that starts at
+// countHeadStart bytes and doubles to countHeadMax, until findRecordStart finds a first record start
+// in it. It returns the bytes before the start, and a reader of the records from the start on. The
+// search for a start takes at most countStartSteps steps (see findRecordStart) over all the buffer
+// sizes together, so that a piece built to look like records at every offset ends the search with an
+// error, which sends the count to the pass over the whole set, and does not keep the worker busy.
+func (w *countWorker) findStart(ctx context.Context, src *utxoSetDecoder, reader *bufio.Reader) ([]byte, io.Reader, error) {
+	buf := make([]byte, 0, countHeadStart)
+	budget := countStartSteps
+
+	for {
+		n, err := io.ReadFull(reader, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		ended := err != nil
+
+		if ended && src.err != io.EOF {
+			return nil, nil, errors.NewProcessingError("reading the start of the piece", err)
+		}
+
+		if err = ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+
+		if off, ok := findRecordStart(buf, w.counter.tipHeight, &budget); ok {
+			return bytes.Clone(buf[:off]), io.MultiReader(bytes.NewReader(buf[off:]), reader), nil
+		}
+
+		if budget < 0 {
+			return nil, nil, errors.NewProcessingError("no record start found within %d steps", countStartSteps)
+		}
+
+		if ended {
+			return nil, nil, errors.NewProcessingError("no record start found: the piece ends after %d bytes without %d whole records in a row", len(buf), countStartRecords)
+		}
+
+		if cap(buf) >= countHeadMax {
+			return nil, nil, errors.NewProcessingError("no record start found in the first %d bytes of the piece", len(buf))
+		}
+
+		grown := make([]byte, len(buf), 2*cap(buf))
+		copy(grown, buf)
+		buf = grown
+	}
 }
 
 // checkCountedFooter compares the counts read with the file's footer: the bytes the records ended
@@ -235,17 +720,19 @@ func frameHeight(frame []byte) (uint32, bool) {
 type seedPositioner struct {
 	layout       *seedLayout
 	grant        lane.Grant
+	blockIDs     []uint32
 	seen         []uint32
-	coinbaseSeen uint64
+	coinbaseSeen []bool
 }
 
 func (s *seededLanes) positioner() *seedPositioner {
-	return &seedPositioner{layout: s.layout, grant: s.grant, seen: make([]uint32, len(s.layout.counts))}
+	return &seedPositioner{layout: s.layout, grant: s.grant, blockIDs: s.blockIDs, seen: make([]uint32, len(s.layout.counts)), coinbaseSeen: make([]bool, len(s.layout.coinbaseAt))}
 }
 
-// next returns the packed lane position of the record in frame, the next one read. A record the
-// count did not see, as a file changed since, is refused rather than given a position outside its
-// height's stretch.
+// next returns the packed lane position of the record in frame, the next one read: a coinbase takes
+// its block's coinbase lane position, any other record the next position of its height's stretch.
+// A record the count did not see, as a file changed since, is refused rather than given a position
+// outside its height's stretch, and so is a coinbase of a block with no coinbase lane position.
 func (p *seedPositioner) next(frame []byte) (uint64, error) {
 	height, coinbase := frameHeight(frame)
 
@@ -253,12 +740,27 @@ func (p *seedPositioner) next(frame []byte) (uint64, error) {
 
 	switch {
 	case coinbase:
-		if p.coinbaseSeen >= p.layout.coinbase {
-			return lane.None, errors.NewProcessingError("the file holds more coinbases than the %d counted", p.layout.coinbase)
+		if uint64(height) >= uint64(len(p.layout.coinbaseAt)) || !p.layout.coinbaseAt[height] {
+			return lane.None, errors.NewProcessingError("the file holds a coinbase at height %d that was not counted", height)
 		}
 
-		offset = p.layout.nonCoinbase + p.coinbaseSeen
-		p.coinbaseSeen++
+		// Both would take the one coinbase lane position of the block.
+		if p.coinbaseSeen[height] {
+			return lane.None, errors.NewProcessingError("the file holds a second coinbase at height %d", height)
+		}
+
+		if uint64(height) >= uint64(len(p.blockIDs)) {
+			return lane.None, errors.NewProcessingError("the coinbase at height %d has no block ID to take its position from", height)
+		}
+
+		position := lane.CoinbasePosition(p.blockIDs[height])
+		if position == lane.None {
+			return lane.None, errors.NewProcessingError("the coinbase at height %d is of block ID 0, which has no coinbase lane position", height)
+		}
+
+		p.coinbaseSeen[height] = true
+
+		return position, nil
 	case uint64(height) >= uint64(len(p.seen)) || p.seen[height] >= p.layout.counts[height]:
 		return lane.None, errors.NewProcessingError("the file holds more records at height %d than were counted", height)
 	default:
@@ -270,8 +772,9 @@ func (p *seedPositioner) next(frame []byte) (uint64, error) {
 }
 
 // prepareSeedLanes readies a seed at shadow: it checks the UTXO store can hold every lane column,
-// counts the file's records by height, takes the grant, and refuses a store already holding this
-// file's records at other positions.
+// counts the file's records by height, reads the block ID of each height, takes the grant, and
+// refuses a store already holding this file's records at other positions. The block IDs are read
+// before the grant, so a main chain it cannot read leaves nothing recorded.
 func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, bcStore blockchain.Store,
 	utxoStore utxo.Store, utxoFile string, tip chainhash.Hash) (*seededLanes, error) {
 	if err := checkLaneSchema(ctx, utxoStore); err != nil {
@@ -280,7 +783,7 @@ func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *set
 
 	logger.Infof("[seeder lanes] counting the records of %s by height", utxoFile)
 
-	layout, err := countSeedLayout(ctx, utxoFile)
+	layout, err := countSeedLayout(ctx, logger, utxoFile)
 	if err != nil {
 		return nil, err
 	}
@@ -289,12 +792,17 @@ func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *set
 		return nil, errors.NewProcessingError("%s holds no record to give a lane position", utxoFile)
 	}
 
-	grant, err := takeSeederGrant(ctx, logger, bcStore, tSettings, tip, layout.total())
+	blockIDs, err := seedBlockIDs(ctx, bcStore, tip, layout)
 	if err != nil {
 		return nil, err
 	}
 
-	lanes := &seededLanes{layout: layout, grant: grant}
+	grant, err := takeSeederGrant(ctx, logger, bcStore, tSettings, tip, layout.grantRecords())
+	if err != nil {
+		return nil, err
+	}
+
+	lanes := &seededLanes{layout: layout, grant: grant, blockIDs: blockIDs}
 
 	if err = checkExistingPositions(ctx, utxoStore, utxoFile, lanes, missingPass); err != nil {
 		return nil, err
@@ -323,7 +831,8 @@ func checkRecordedPositions(ctx context.Context, logger ulogger.Logger, tSetting
 
 // checkRecordsHavePositions refuses a UTXO store holding any of the file's first records at a position
 // outside grant, as an import at off or a store seeded from another grant leaves; grants never
-// overlap, so a position inside it is this seed's. A record it does not hold, such as one spent and
+// overlap, so a position inside it is this seed's. A coinbase record must hold a position in the
+// coinbase lane instead, which no grant covers. A record it does not hold, such as one spent and
 // pruned since, passes.
 func checkRecordsHavePositions(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, utxoFile string, grant lane.Grant) error {
 	store, err := utxofactory.NewStore(ctx, logger, tSettings, "seeder", false)
@@ -370,6 +879,17 @@ func checkRecordsHavePositions(ctx context.Context, logger ulogger.Logger, tSett
 			}
 
 			return errors.NewStorageError("could not read the lane position of %s", txid.String(), getErr)
+		}
+
+		_, coinbase := frameHeight(frame)
+		if coinbase {
+			if !lane.InCoinbaseLane(md.LanePosition) {
+				l, p := lane.Unpack(md.LanePosition)
+
+				return errors.NewProcessingError("the UTXO store holds the coinbase %s at lane %d position %d, outside the coinbase lane %d: it was imported again at off, or from another grant, since. Wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", txid.String(), l, p, lane.CoinbaseLane)
+			}
+
+			continue
 		}
 
 		if l, p := lane.Unpack(md.LanePosition); !lane.Valid(md.LanePosition) || l != grant.Lane || p < grant.First || p > grant.Last {
@@ -427,7 +947,7 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 		return nil, errors.NewProcessingError("the seed of %s has its rows not all written, but the block store's imported-tip record does not name it (the warning above says whether it is missing, unreadable or names another snapshot): if it is missing or unreadable and no node has run on these stores since the import, re-run with -force over them; otherwise wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", tip.hash.String())
 	}
 
-	if tip.lanes, err = recordedSeedLanes(ctx, store, utxoFile, tip.hash, recorded); err != nil {
+	if tip.lanes, err = recordedSeedLanes(ctx, logger, store, utxoFile, tip.hash, recorded); err != nil {
 		return nil, err
 	}
 
@@ -521,8 +1041,9 @@ func seederHolder() string {
 
 // takeSeederGrant returns the grant a seed of the snapshot at tip takes its positions from: the one
 // an earlier run of this seed recorded, or a new one. A new grant is one lease's first grant, sized
-// to every record of the file, so the seed needs no renewals; a file of more than
-// settings.MaxLaneGrant records, 2^40, is refused; the lease is released at once, which
+// to records, one position for each record of the file that is not a coinbase (and at least one),
+// so the seed needs no renewals; a file of more than
+// settings.MaxLaneGrant such records, 2^40, is refused; the lease is released at once, which
 // leaves the grant the seeder's, since every later grant in the lane starts above it. It is
 // recorded at height 0, because every record it numbers is mined below the snapshot's tip.
 func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchain.Store, tSettings *settings.Settings,
@@ -539,7 +1060,7 @@ func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchai
 	}
 
 	if ok {
-		return lane.Grant{}, errors.NewProcessingError("the blockchain store records a grant for %d records of the seed of %s, and this file of that tip holds %d: seed it into a blockchain database and UTXO store that are both empty", recorded.records, tip.String(), records)
+		return lane.Grant{}, errors.NewProcessingError("the blockchain store records a grant of %d positions for the seed of %s, and this file of that tip needs %d: seed it into a blockchain database and UTXO store that are both empty", recorded.records, tip.String(), records)
 	}
 
 	// Rows are insert-only, so a block that already has rows, from another seed or from live
@@ -625,12 +1146,17 @@ func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchai
 		return lane.Grant{}, errors.NewStorageError("could not clear the seeder's pending lane grant", err)
 	}
 
-	logger.Infof("[seeder lanes] took lane %d positions %d to %d for %d records", g.Lane, g.First, g.Last, records)
+	logger.Infof("[seeder lanes] took lane %d positions %d to %d", g.Lane, g.First, g.Last)
 
 	return g, nil
 }
 
-// seederGrant is the grant record an earlier run left.
+// seederGrantVersion is the version of the grant record. Version 1 was written by a build that gave
+// each coinbase a position in the seed's grant, after every height.
+const seederGrantVersion = 2
+
+// seederGrant is the grant record an earlier run left; records is the number of positions the grant
+// holds (seedLayout.grantRecords).
 type seederGrant struct {
 	tip     chainhash.Hash
 	records uint64
@@ -639,7 +1165,7 @@ type seederGrant struct {
 
 func encodeSeederGrant(tip chainhash.Hash, records uint64, g lane.Grant) []byte {
 	b := make([]byte, seederGrantRecordBytes)
-	b[0] = 1
+	b[0] = seederGrantVersion
 	copy(b[1:33], tip[:])
 	binary.LittleEndian.PutUint64(b[33:41], records)
 	b[41] = g.Lane
@@ -678,8 +1204,12 @@ func readSeederGrant(ctx context.Context, store blockchain.Store, tip chainhash.
 		return seederGrant{}, false, err
 	}
 
-	if len(b) != seederGrantRecordBytes || b[0] != 1 {
-		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record is %d bytes of version %d, not %d bytes of version 1", len(b), b[0], seederGrantRecordBytes)
+	if b[0] == 1 {
+		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record of the seed of %s is version 1, from a build that gave coinbase records other positions than this build does: wipe the UTXO store, the blockchain database AND the block store, then run the seeder again without -force", tip.String())
+	}
+
+	if len(b) != seederGrantRecordBytes || b[0] != seederGrantVersion {
+		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record is %d bytes of version %d, not %d bytes of version %d", len(b), b[0], seederGrantRecordBytes, seederGrantVersion)
 	}
 
 	var r seederGrant
@@ -812,9 +1342,9 @@ func setSeededRowsWritten(ctx context.Context, store blockchain.Store, tip chain
 }
 
 // recordedSeedLanes rebuilds what a completed seed of the snapshot at tip used, for a run that does
-// not import: from the grant an earlier run recorded, once an import with it ran to its end, and
-// the file counted again.
-func recordedSeedLanes(ctx context.Context, store blockchain.Store, utxoFile string, tip chainhash.Hash, recorded seederGrant) (*seededLanes, error) {
+// not import: from the grant an earlier run recorded, once an import with it ran to its end, the
+// file counted again and the block IDs read again.
+func recordedSeedLanes(ctx context.Context, logger ulogger.Logger, store blockchain.Store, utxoFile string, tip chainhash.Hash, recorded seederGrant) (*seededLanes, error) {
 	imported, err := seedImported(ctx, store, tip)
 	if err != nil {
 		return nil, err
@@ -824,16 +1354,21 @@ func recordedSeedLanes(ctx context.Context, store blockchain.Store, utxoFile str
 		return nil, errors.NewProcessingError("the blockchain store records a lane grant for the seed of %s but no import with it that ran to its end, so its records may lack positions: re-run with -force", tip.String())
 	}
 
-	layout, err := countSeedLayout(ctx, utxoFile)
+	layout, err := countSeedLayout(ctx, logger, utxoFile)
 	if err != nil {
 		return nil, err
 	}
 
-	if layout.total() != recorded.records {
-		return nil, errors.NewProcessingError("%s holds %d records, the recorded grant was taken for %d", utxoFile, layout.total(), recorded.records)
+	if layout.grantRecords() != recorded.records {
+		return nil, errors.NewProcessingError("%s holds %d records that take a position from the grant, the recorded grant was taken for %d", utxoFile, layout.grantRecords(), recorded.records)
 	}
 
-	return &seededLanes{layout: layout, grant: recorded.grant}, nil
+	blockIDs, err := seedBlockIDs(ctx, store, tip, layout)
+	if err != nil {
+		return nil, err
+	}
+
+	return &seededLanes{layout: layout, grant: recorded.grant, blockIDs: blockIDs}, nil
 }
 
 // probedRecords is how many of the file's first records checkExistingPositions looks up.
@@ -971,20 +1506,24 @@ func checkLaneSchema(ctx context.Context, store utxo.Store) error {
 	return nil
 }
 
-// seededRowsConcurrency bounds the row inserts in flight.
-const seededRowsConcurrency = 16
+// seededRowsBatch is how many blocks one WriteLaneMapBatch call of writeSeededRows takes. A variable so
+// the benchmark can set it; it must not pass lane.MaxRowsBatch.
+var seededRowsBatch = 1000
 
 // seededHeadersBatch is how many heights of headers one read fetches.
 const seededHeadersBatch = 10_000
 
-// recentSeededBlocks is how many blocks, up to and including the tip, writeSeededRows reports when
-// they have no row: the lane index loads that many blocks when a process starts (util/lanereader).
-const recentSeededBlocks = 288
+// readSeededBlockIDs returns the ID of the main chain's block at each height, 0 to tipHeight, read
+// once in batches of seededHeadersBatch. It first creates the blocks height index, which the
+// seeder's store skips on Postgres and every row insert reads through. It refuses a main chain that
+// does not hold the snapshot's tip at tipHeight, a height with no block, and a block above height 0
+// with ID 0, which a coinbase lane position cannot name. The calls take the bound of the seed's
+// other lane calls, and the index build its own (sqlstore.CreateHeightIndex).
+func readSeededBlockIDs(ctx context.Context, store blockchain.Store, tip chainhash.Hash, tipHeight uint32) ([]uint32, error) {
+	if err := sqlstore.CreateHeightIndex(ctx, store.GetDB(), store.GetDBEngine()); err != nil {
+		return nil, errors.NewStorageError("could not create the blocks height index the seeded rows are written through", err)
+	}
 
-// writeSeededRows writes one RowTagSeededRange row for each block of the snapshot's main chain that
-// holds a record other than a coinbase. Rows are insert-only and a retry with the same rows writes
-// nothing, so it is safe to run again.
-func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip) error {
 	var (
 		tipHeaders []*model.BlockHeader
 		tipMetas   []*model.BlockHeaderMeta
@@ -993,104 +1532,252 @@ func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchai
 	err := withDBTimeout(ctx, func(ctx context.Context) error {
 		var readErr error
 
-		tipHeaders, tipMetas, readErr = store.GetBlockHeadersByHeight(ctx, tip.height, tip.height)
+		tipHeaders, tipMetas, readErr = store.GetBlockHeadersByHeight(ctx, tipHeight, tipHeight)
 
 		return readErr
 	})
 	if err != nil {
-		return errors.NewStorageError("could not read the main chain at the snapshot's tip height %d", tip.height, err)
+		return nil, errors.NewStorageError("could not read the main chain at the snapshot's tip height %d", tipHeight, err)
 	}
 
-	if len(tipHeaders) != 1 || *tipHeaders[0].Hash() != tip.hash || tipMetas[0].Height != tip.height {
-		return errors.NewProcessingError("the blockchain store's main chain does not hold the snapshot's tip %s at height %d, so the seeded rows cannot name its blocks", tip.hash.String(), tip.height)
+	if len(tipHeaders) != 1 || *tipHeaders[0].Hash() != tip || tipMetas[0].Height != tipHeight {
+		return nil, errors.NewProcessingError("the blockchain store's main chain does not hold the snapshot's tip %s at height %d, so the seeded rows cannot name its blocks", tip.String(), tipHeight)
 	}
 
-	var (
-		rows, emptyRecent int
-		heights           = uint32(len(lanes.layout.counts)) //nolint:gosec // one per height up to the tip
-	)
+	ids := make([]uint32, uint64(tipHeight)+1)
 
-	for lo := uint32(0); lo < heights; lo += seededHeadersBatch {
-		hi := min(lo+seededHeadersBatch-1, heights-1)
+	for lo := uint64(0); lo <= uint64(tipHeight); lo += seededHeadersBatch {
+		hi := min(lo+seededHeadersBatch-1, uint64(tipHeight))
 
 		var metas []*model.BlockHeaderMeta
 
 		if err = withDBTimeout(ctx, func(ctx context.Context) error {
 			var readErr error
 
-			_, metas, readErr = store.GetBlockHeadersByHeight(ctx, lo, hi)
+			_, metas, readErr = store.GetBlockHeadersByHeight(ctx, uint32(lo), uint32(hi)) //nolint:gosec // both are at most tipHeight
 
 			return readErr
 		}); err != nil {
-			return errors.NewStorageError("could not read the main chain at heights %d to %d", lo, hi, err)
+			return nil, errors.NewStorageError("could not read the main chain at heights %d to %d", lo, hi, err)
 		}
 
-		byHeight := make(map[uint32]*blockchainMeta, len(metas))
+		found := make([]bool, hi-lo+1)
+
 		for _, m := range metas {
-			byHeight[m.Height] = &blockchainMeta{id: m.ID, txCount: m.TxCount}
-		}
-
-		// Every block of the batch first, so no insert starts for a batch that cannot finish.
-		for h := lo; h <= hi; h++ {
-			if _, ok := byHeight[h]; !ok {
-				return errors.NewProcessingError("the blockchain store's main chain has no block at height %d", h)
-			}
-		}
-
-		g, gCtx := errgroup.WithContext(ctx)
-		g.SetLimit(seededRowsConcurrency)
-
-		for h := lo; h <= hi; h++ {
-			m := byHeight[h]
-			n := lanes.layout.counts[h]
-			if n == 0 {
-				if m.txCount > 1 && h+recentSeededBlocks > tip.height {
-					emptyRecent++
-				}
-
+			if uint64(m.Height) < lo || uint64(m.Height) > hi {
 				continue
 			}
 
-			row := lane.MapRow{
-				Lane:  lanes.grant.Lane,
-				First: lanes.grant.First + lanes.layout.base[h],
-				Last:  lanes.grant.First + lanes.layout.base[h] + uint64(n) - 1,
-				Tag:   lane.RowTagSeededRange,
-			}
-			id := m.id
-			rows++
-
-			g.Go(func() error {
-				if err := withDBTimeout(gCtx, func(ctx context.Context) error {
-					return store.InsertLaneMapRows(ctx, id, []lane.MapRow{row})
-				}); err != nil {
-					return errors.NewStorageError("could not write the seeded lane row of block %d", id, err)
-				}
-
-				return nil
-			})
+			ids[m.Height] = m.ID
+			found[uint64(m.Height)-lo] = true
 		}
 
-		if err = g.Wait(); err != nil {
-			return err
+		for i, ok := range found {
+			h := lo + uint64(i) //nolint:gosec // an index of the batch
+
+			switch {
+			case !ok:
+				return nil, errors.NewProcessingError("the blockchain store's main chain has no block at height %d", h)
+			case h > 0 && ids[h] == 0:
+				return nil, errors.NewProcessingError("the blockchain store's main chain holds block ID 0 at height %d, above genesis, which a coinbase lane position cannot name", h)
+			}
 		}
 	}
 
-	if err = setSeededRowsWritten(ctx, store, tip.hash, true); err != nil {
+	return ids, nil
+}
+
+// seedBlockIDs reads the block IDs of the seed of tip (readSeededBlockIDs) and checks each coinbase
+// of the layout is of a block with a coinbase lane position, so a refusal comes before the seed
+// records anything.
+func seedBlockIDs(ctx context.Context, store blockchain.Store, tip chainhash.Hash, layout *seedLayout) ([]uint32, error) {
+	ids, err := readSeededBlockIDs(ctx, store, tip, uint32(len(layout.counts)-1)) //nolint:gosec // one per height up to the tip
+	if err != nil {
+		return nil, err
+	}
+
+	for h, has := range layout.coinbaseAt {
+		if has && ids[h] == 0 {
+			return nil, errors.NewProcessingError("the file holds a coinbase at height %d, whose block has ID 0 and no coinbase lane position", h)
+		}
+	}
+
+	return ids, nil
+}
+
+// writeSeededRows writes the rows of every block of the snapshot's main chain, seededRowsBatch blocks
+// to each WriteLaneMapBatch call, one call at a time in height order: a RowTagSeededRange row in the
+// seed's lane when the block holds a record other than a coinbase, and for each block with an ID other
+// than 0 a RowTagSeededRange row for its coinbase in lane.CoinbaseLane. The seeded tag lets the lane
+// reader take the seeded coinbase record's stand-in block ID 0 for its block. A call is one
+// transaction, rows are insert-only and a retry with the same rows writes nothing, so a run stopped
+// between calls leaves whole batches and is safe to run again. After the last batch it stores the
+// first lane floors (storeFirstLaneFloors), then records the rows as written.
+func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip, depth uint32) error {
+	if len(lanes.blockIDs) != len(lanes.layout.counts) {
+		return errors.NewProcessingError("the seed holds %d block IDs for %d heights", len(lanes.blockIDs), len(lanes.layout.counts))
+	}
+
+	if seededRowsBatch < 1 || seededRowsBatch > lane.MaxRowsBatch {
+		return errors.NewConfigurationError("the seeded rows batch is %d blocks, outside 1 to %d", seededRowsBatch, lane.MaxRowsBatch)
+	}
+
+	var seedRows, coinbaseRows int
+
+	batch := make([]lane.BlockRowSet, 0, seededRowsBatch)
+
+	write := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if err := withDBTimeout(ctx, func(ctx context.Context) error {
+			_, err := store.WriteLaneMapBatch(ctx, lane.RowsInsert, batch)
+
+			return err
+		}); err != nil {
+			return errors.NewStorageError("could not write the seeded lane rows of %d blocks from block %d", len(batch), batch[0].BlockID, err)
+		}
+
+		batch = make([]lane.BlockRowSet, 0, seededRowsBatch)
+
+		return nil
+	}
+
+	for h, id := range lanes.blockIDs {
+		var rows []lane.MapRow
+
+		if n := lanes.layout.counts[h]; n > 0 {
+			first := lanes.grant.First + lanes.layout.base[h]
+			rows = append(rows, lane.MapRow{Lane: lanes.grant.Lane, First: first, Last: first + uint64(n) - 1, Tag: lane.RowTagSeededRange})
+			seedRows++
+		}
+
+		if id != 0 {
+			rows = append(rows, lane.MapRow{Lane: lane.CoinbaseLane, First: uint64(id), Last: uint64(id), Tag: lane.RowTagSeededRange})
+			coinbaseRows++
+		}
+
+		if len(rows) == 0 {
+			continue
+		}
+
+		slices.SortFunc(rows, func(a, b lane.MapRow) int { return int(a.Lane) - int(b.Lane) })
+
+		batch = append(batch, lane.BlockRowSet{BlockID: id, Rows: rows})
+
+		if len(batch) == seededRowsBatch {
+			if err := write(); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := write(); err != nil {
 		return err
 	}
 
-	logger.Infof("[seeder lanes] wrote %d seeded lane rows in lane %d", rows, lanes.grant.Lane)
-
-	if emptyRecent > 0 {
-		logger.Warnf("[seeder lanes] %d of the last %d blocks, the tip included, hold transactions besides their coinbase but no unspent record, so they have no row; while the lane index holds them it answers no_rows for positions no row takes", emptyRecent, recentSeededBlocks)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+
+	if err := storeFirstLaneFloors(ctx, logger, store, lanes, tip, depth); err != nil {
+		return err
+	}
+
+	if err := setSeededRowsWritten(ctx, store, tip.hash, true); err != nil {
+		return err
+	}
+
+	logger.Infof("[seeder lanes] wrote %d seeded lane rows in lane %d and %d coinbase rows in lane %d", seedRows, lanes.grant.Lane, coinbaseRows, lane.CoinbaseLane)
 
 	return nil
 }
 
-// blockchainMeta is what writeSeededRows needs of a block.
-type blockchainMeta struct {
-	id      uint32
-	txCount uint64
+// storeFirstLaneFloors stores each lane's floor at the anchor depth blocks below the snapshot's tip,
+// as the pruner does on every block (services/pruner), using the same calculator
+// (lanereader.ComputeFloors). A lane floor says up to which position a lane's positions are taken as
+// of the anchor, so a node's lane index starts from it instead of walking the chain from genesis,
+// which the node does at each start until the pruner stores its first floors. It stores nothing
+// when the tip is not above the anchor depth. A failed read, calculation or insert is logged and the
+// seed goes on, since the pruner stores the floors later; a cancelled context is returned, so the
+// seed is not recorded complete. Floors already stored by an earlier run are stored again as
+// nothing.
+func storeFirstLaneFloors(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip, depth uint32) error {
+	if tip.height <= depth || uint64(tip.height-depth) >= uint64(len(lanes.blockIDs)) {
+		return nil
+	}
+
+	start := time.Now()
+
+	// A failure other than the seed's own cancellation costs the node a walk from genesis at its
+	// starts until the pruner stores floors, which is not worth failing the seed for.
+	failed := func(what string, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+
+		logger.Warnf("[seeder lanes] could not %s, so the node's starts walk from genesis until the pruner stores lane floors: %v", what, err)
+
+		return nil
+	}
+
+	// Read before any floor or row of this call, so a late row insert after it changes the count.
+	var (
+		lateRows uint64
+		err      error
+	)
+
+	if err = withDBTimeout(ctx, func(ctx context.Context) error {
+		lateRows, err = store.LaneLateRows(ctx)
+
+		return err
+	}); err != nil {
+		return failed("read the late lane map rows count", err)
+	}
+
+	// Each read of the floor step gets seederDBTimeout, as every other call of the seed's lanes does.
+	bounded := lanereader.BoundedFloorSource{Source: store, Timeout: seederDBTimeout}
+
+	anchor, ok, err := lanereader.FloorAnchor(ctx, bounded, tip.hash, depth)
+	if err != nil {
+		return failed("find the lane floor anchor", err)
+	}
+
+	if !ok {
+		return nil
+	}
+
+	computed, err := lanereader.ComputeFloors(ctx, bounded, anchor, true)
+	if err != nil {
+		return failed("compute the lane floors", err)
+	}
+
+	floors := make([]lane.Floor, 0, len(computed))
+
+	for _, f := range computed {
+		if f.Err != nil {
+			logger.Warnf("[seeder lanes] lane %d gets no floor at anchor %s: %v", f.Lane, anchor.String(), f.Err)
+
+			continue
+		}
+
+		floors = append(floors, f.Floor)
+	}
+
+	anchorID := lanes.blockIDs[tip.height-depth]
+
+	if err = withDBTimeout(ctx, func(ctx context.Context) error {
+		return store.InsertLaneFloors(ctx, anchorID, lateRows, floors)
+	}); err != nil {
+		return failed("store the lane floors", err)
+	}
+
+	logger.Infof("[seeder lanes] stored %d lane floors at anchor height %d in %s", len(floors), tip.height-depth, time.Since(start))
+
+	return nil
 }
