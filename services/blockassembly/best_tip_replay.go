@@ -305,7 +305,9 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 		// A record left saying pending would only repeat a finished run at the next start, but
 		// the run stays pending until the record is right.
-		if saveErr := b.saveSkippedForkMark(ctx, b.skippedForkMarkPending); saveErr != nil && err == nil {
+		// While a load still has to read transactions by hash (skippedForkPoolable) the record stays
+		// pending too, so a restart marks the fork blocks again and its load reads them.
+		if saveErr := b.saveSkippedForkMark(ctx, b.skippedForkMarkPending || len(b.skippedForkPoolable) > 0); saveErr != nil && err == nil {
 			b.skippedForkMarkPending = true
 			err = saveErr
 		}
@@ -350,7 +352,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 	for hash := range b.skippedForkUnjudged {
 		if _, listed := inRun[hash]; !listed {
-			delete(b.skippedForkUnjudged, hash)
+			b.endSkippedForkRun(hash, 0, false)
 		}
 	}
 
@@ -443,7 +445,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			continue
 		}
 
-		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, fields.UnminedSince, fields.Conflicting, fields.Creating)
+		// Creating is read only at lanes: on Aerospike it also reads Hold, which changes what a
+		// rolled-back record looks like to the other migration steps.
+		lookup := []fields.FieldName{fields.UnminedSince, fields.Conflicting}
+		if atLanes {
+			lookup = append(lookup, fields.Creating)
+		}
+
+		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, lookup...)
 		if err != nil {
 			return errors.NewProcessingError("[markSkippedForkTxs] error finding the transactions of fork block %s off the best chain", hash, err)
 		}
@@ -451,7 +460,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		toMark := make([]chainhash.Hash, 0, len(branchOnly))
 		poolable := make(map[chainhash.Hash]struct{})
 
-		var onBest []chainhash.Hash
+		var onBest, byHash []chainhash.Hash
 
 		for _, u := range branchOnly {
 			// Still stamped unmined: no block marked it mined on the longest chain, as for one
@@ -466,8 +475,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 			toMark = append(toMark, u.Hash)
 
-			if !u.Data.Conflicting && !txMap.Exists(u.Hash) {
-				poolable[u.Hash] = struct{}{}
+			if !u.Data.Conflicting {
+				if !txMap.Exists(u.Hash) {
+					poolable[u.Hash] = struct{}{}
+				}
+
+				if atLanes {
+					byHash = append(byHash, u.Hash)
+				}
 			}
 		}
 
@@ -478,6 +493,11 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			if len(poolable) > 0 {
 				b.skippedForkReloadPending = true
 			}
+
+			// At lanes the next pool reload reads them by hash too, those the pool holds included: a
+			// reload rebuilds the pool from the lane window, which may not hold their records (a mark
+			// off writes nothing on utxoset).
+			b.addSkippedForkPoolable(byHash)
 
 			b.heartbeat.BeatIfStarted()
 
@@ -506,8 +526,13 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			for _, txHash := range unjudgedHashes {
 				if !txMap.Exists(txHash) {
 					b.skippedForkReloadPending = true
-					break
 				}
+			}
+
+			// The load reads them by hash too, those the pool holds included, and judges them by
+			// the rows.
+			if atLanes {
+				b.addSkippedForkPoolable(unjudgedHashes)
 			}
 		}
 
@@ -517,7 +542,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		case len(onBest) > 0:
 			// The block may have joined the best chain during the run and could leave it again
 			// without block assembly moving onto it, so it is read in full on a later run.
-			delete(b.skippedForkUnjudged, hash)
+			b.endSkippedForkRun(hash, 0, false)
 
 			if waiting {
 				unjudged++
@@ -538,8 +563,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			continue
 		}
 
-		delete(b.skippedForkUnjudged, hash)
-		b.skippedForkBlocksMarked[hash] = fb.meta.Height
+		b.endSkippedForkRun(hash, fb.meta.Height, true)
 	}
 
 	if len(lateGone) > 0 {
@@ -577,6 +601,57 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	}
 
 	return nil
+}
+
+// addSkippedForkPoolable adds hashes to skippedForkPoolable, the transactions the next pool reload
+// reads by hash.
+func (b *BlockAssembler) addSkippedForkPoolable(hashes []chainhash.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+
+	if b.skippedForkPoolable == nil {
+		b.skippedForkPoolable = make(map[chainhash.Hash]struct{}, len(hashes))
+	}
+
+	for _, txHash := range hashes {
+		b.skippedForkPoolable[txHash] = struct{}{}
+	}
+}
+
+// clearSkippedForkReload ends the pool reload a mark of skipped fork transactions owes, once a load
+// has succeeded. The transactions that load's lane window read by hash leave skippedForkPoolable;
+// those added since stay, and a failed load keeps them all. When that empties the set and no run is
+// owed, the mark's record is written as finished, so a restart does not mark the fork blocks again;
+// a write that fails only leaves that repeat.
+func (b *BlockAssembler) clearSkippedForkReload(ctx context.Context) {
+	b.skippedForkReloadPending = false
+
+	loaded := b.skippedForkPoolableLoaded.Swap(nil)
+	if loaded == nil {
+		return
+	}
+
+	for hash := range *loaded {
+		delete(b.skippedForkPoolable, hash)
+	}
+
+	if len(b.skippedForkPoolable) == 0 && !b.skippedForkMarkPending && len(b.skippedForkHeldRepair) == 0 {
+		if err := b.saveSkippedForkMark(ctx, false); err != nil {
+			b.logger.Warnf("[BlockAssembler] the pool reload read the skipped fork transactions, but the mark's record could not be written as finished, so a restart marks the fork blocks again: %v", err)
+		}
+	}
+}
+
+// endSkippedForkRun ends fork block hash's run of the mark. Its list of transactions waiting for the
+// lane index is dropped, so a later run that meets the block reads it in full; done also records the
+// block as marked (skippedForkBlocksMarked).
+func (b *BlockAssembler) endSkippedForkRun(hash chainhash.Hash, height uint32, done bool) {
+	delete(b.skippedForkUnjudged, hash)
+
+	if done {
+		b.skippedForkBlocksMarked[hash] = height
+	}
 }
 
 // errSkippedForkMarkOffTip is markSkippedForkTxs waiting for block assembly to reach the best tip.
@@ -1079,13 +1154,17 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 	// again without block assembly moving onto it, so the blocks are checked again on a later
 	// run, as a readable fork block is.
 	if len(onBest) > 0 {
+		for _, fb := range gone {
+			b.endSkippedForkRun(*fb.header.Hash(), 0, false)
+		}
+
 		return nil
 	}
 
 	for _, fb := range gone {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_subtree_lost").Inc()
 		b.logger.Errorf("[BlockAssembler] giving up the mark of the skipped transactions of fork block %s, whose subtree is gone, but those block assembly holds", fb.header.Hash())
-		b.skippedForkBlocksMarked[*fb.header.Hash()] = fb.meta.Height
+		b.endSkippedForkRun(*fb.header.Hash(), fb.meta.Height, true)
 	}
 
 	return nil
