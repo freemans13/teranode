@@ -246,6 +246,8 @@ type laneWindowLoad struct {
 	err    error
 	stats  utxo.LaneWindowStats
 	counts map[string]uint64
+	// passed holds the transactions judgeBatch has passed on. Only the read's goroutine uses it.
+	passed map[chainhash.Hash]struct{}
 
 	closeOnce sync.Once
 }
@@ -296,6 +298,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		batches:             make(chan []*utxo.UnminedTransaction, 4),
 		done:                make(chan struct{}),
 		counts:              map[string]uint64{},
+		passed:              map[chainhash.Hash]struct{}{},
 	}
 
 	window.Wants = l.judge.wants
@@ -378,7 +381,8 @@ func (l *laneWindowLoad) unseenPoolable() []chainhash.Hash {
 	return unseen
 }
 
-// judgeBatch judges one batch of the window read into what the reload loads.
+// judgeBatch judges one batch of the window read into what the reload loads. It skips a transaction it
+// already passed on: the store can return one twice, and the batch load would put both in a subtree.
 func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.UnminedTransaction, error) {
 	out := make([]*utxo.UnminedTransaction, 0, len(batch))
 
@@ -388,6 +392,12 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 		if _, ok := l.poolable[rec.Hash]; ok {
 			l.seen[rec.Hash] = struct{}{}
 		}
+
+		if _, repeat := l.passed[rec.Hash]; repeat {
+			continue
+		}
+
+		held := len(out)
 
 		var outcome string
 
@@ -477,6 +487,10 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 			rec.Tx.ParentOverCap = over
 			rec.Tx.ParentLanePositions = rec.ParentLanePositions
 			out = append(out, rec.Tx)
+		}
+
+		if len(out) > held {
+			l.passed[rec.Hash] = struct{}{}
 		}
 
 		l.counts[outcome]++
@@ -573,18 +587,19 @@ func (l *laneWindowLoad) Close() error {
 	return nil
 }
 
-// laneRowsFrom is the lowest block whose rows the reload needs on v's chain: the lane depth below the
-// target, since the window holds records mined that deep and one whose block has no rows reads as
-// waiting. It stops above the floor anchor when the floors hold on the chain, because they answer for
-// the blocks they folded and the index may not hold those, but it is never above fromHeight. A block
-// folded before its rows came is the exception: waitLaneWindowView waits for it at any depth.
+// laneRowsFrom is the lowest block whose rows the reload needs on v's chain: fromHeight, or the lane
+// depth below the target when that is lower, since the window holds records mined that deep and one
+// whose block has no rows reads as waiting. It stops above the floor anchor when the floors hold on
+// the chain, because they answer for the blocks they folded and an index built from stored floors
+// never loads most of those, but it is never above the target. A block folded before its rows came is
+// the exception: waitLaneWindowView waits for it at any depth.
 func laneRowsFrom(v *lane.ChainView, fromHeight, targetHeight, depth uint32) uint32 {
-	low := targetHeight - min(targetHeight, depth)
+	low := min(fromHeight, targetHeight-min(targetHeight, depth))
 	if v.FloorValid() {
 		low = max(low, v.Snapshot().AnchorHeight()+1)
 	}
 
-	return min(fromHeight, low)
+	return min(low, targetHeight)
 }
 
 // waitLaneWindowView waits, bounded by laneRestartViewWait, for the lane index to hold the target at
