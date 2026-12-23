@@ -304,7 +304,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 	verifyChildren := verifiesChildren(settings.Pruner.UTXODefensiveEnabled, settings.UtxoStore.LaneMigration)
 
 	if settings.Pruner.UTXODefensiveEnabled && !verifyChildren {
-		opts.Logger.Infof("[pruner] pruner_utxoDefensiveEnabled is set and the child check is off at utxostore_laneMigration=%s, where the lane rule decides instead; conflicting records still have their parent references cleared", settings.UtxoStore.LaneMigration)
+		opts.Logger.Infof("[pruner] pruner_utxoDefensiveEnabled is set and the child check is off at utxostore_laneMigration=%s, where the lane rule decides instead and conflicting records are kept", settings.UtxoStore.LaneMigration)
 	}
 
 	notifier := NewPrunerEventNotifier()

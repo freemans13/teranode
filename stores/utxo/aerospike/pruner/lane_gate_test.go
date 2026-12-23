@@ -469,26 +469,30 @@ func TestLaneGateLogsNoDisagreement(t *testing.T) {
 	}
 }
 
-// At lanes with defensive mode on a conflict loser's parent references are still cleared before it
-// goes, and kept when they cannot be; no child is read (the service has no client to read them with).
-func TestLaneGateClearsAConflictLosersParentRefsInDefensiveMode(t *testing.T) {
+// With defensive mode on, a conflict loser's parent references are cleared at rows before it goes, and
+// it is kept when they cannot be. At lanes it is kept, so they are left alone. No child is read (the
+// service has no client to read them with).
+func TestLaneGateClearsAConflictLosersParentRefsOnlyToDeleteIt(t *testing.T) {
 	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
 
 	for _, tc := range []struct {
-		name    string
-		clear   error
-		deleted bool
+		name      string
+		step      settings.LaneMigration
+		clear     error
+		clears    int
+		processed int
+		skipped   int
 	}{
-		{name: "cleared, deleted", deleted: true},
-		{name: "not cleared, kept", clear: errors.NewServiceError("boom")},
+		{name: "rows, cleared, deleted", step: settings.LaneMigrationRows, clears: 1, processed: 1},
+		{name: "rows, not cleared, kept", step: settings.LaneMigrationRows, clear: errors.NewServiceError("boom"), clears: 1, skipped: 1},
+		{name: "lanes, kept", step: settings.LaneMigrationLanes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			installLaneIndex(t, laneIndexForTests(t))
 
-			svc, rec := gateTestServiceAt(t, settings.LaneMigrationLanes)
+			svc, rec := gateTestServiceAt(t, tc.step)
 			svc.defensiveEnabled = true
-			svc.verifyChildren = verifiesChildren(true, settings.LaneMigrationLanes)
-			require.False(t, svc.verifyChildren)
+			svc.verifyChildren = false
 
 			var cleared []chainhash.Hash
 
@@ -503,14 +507,10 @@ func TestLaneGateClearsAConflictLosersParentRefsInDefensiveMode(t *testing.T) {
 
 			processed, skipped, err := svc.processRecordChunk(context.Background(), 300, []*aerospike.Result{loser})
 			require.NoError(t, err)
-			require.Len(t, cleared, 1)
-			require.Equal(t, tc.deleted, rec.deleted[string(loser.Record.Key.Digest())])
-
-			if tc.deleted {
-				require.Equal(t, 1, processed)
-			} else {
-				require.Equal(t, 1, skipped)
-			}
+			require.Len(t, cleared, tc.clears)
+			require.Equal(t, tc.processed == 1, rec.deleted[string(loser.Record.Key.Digest())])
+			require.Equal(t, tc.processed, processed)
+			require.Equal(t, tc.skipped, skipped)
 		})
 	}
 }
