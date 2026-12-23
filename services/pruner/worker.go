@@ -337,7 +337,7 @@ func (s *Server) runPrunePhases(ctx context.Context, blockHeight uint32, blockHa
 	// At utxostore_laneMigration lanes unminedSince does not say what is mined, so Phase 1,
 	// which finds old unmined transactions by it, does not run. The lane rule keeps parents instead: the Aerospike
 	// pruner deletes a parent only once its own lane position and every spender's are settled,
-	// except a conflicting parent, which goes at its current delete height whatever its spenders say.
+	// and keeps a conflicting parent, one that lost a double spend, for as long as it is conflicting.
 	phase1AtLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if s.utxoStore != nil && !s.settings.Pruner.SkipPreserveParents && !phase1AtLanes {
 		s.logger.Debugf("[pruner][%s:%d] phase 1: preserving parents", blockHashStr, blockHeight)
