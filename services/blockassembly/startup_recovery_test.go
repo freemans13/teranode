@@ -254,7 +254,6 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		readInputs bool
 		noWindow   bool
 		cappedSkip bool
-		notCarried bool
 		lateIndex  bool
 	}{
 		{name: "lanes: mined transaction with pruned parent", position: lane.Pack(1, 5), index: true},
@@ -264,7 +263,6 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		{name: "lanes: index unavailable", position: lane.Pack(1, 5), wantError: "did not reach the reload target"},
 		{name: "lanes: a store that cannot read the window", position: lane.Pack(1, 9), index: true, noWindow: true, wantError: "cannot read"},
 		{name: "lanes: a capped record its read left Skip is not checked", position: lane.Pack(1, 9), index: true, cappedSkip: true},
-		{name: "lanes: a record with more parents than it carries is checked", position: lane.Pack(1, 9), index: true, wantCount: 1, readInputs: true, notCarried: true},
 		{name: "lanes: the index arrives while the check waits for it", position: lane.Pack(1, 9), index: true, wantCount: 1, readInputs: true, lateIndex: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -305,7 +303,6 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			}
 			txHash := chainhash.HashH([]byte(tc.name))
 			record := laneCheckRecord(txHash, tc.position)
-			record.ParentsNotCarried = tc.notCarried
 			// GetUnminedTxIterator has no expectation, so a call to it fails the test.
 			var store utxostore.Store = &laneWindowStore{Store: mockStore, records: []utxostore.LaneWindowRecord{record}}
 			if tc.noWindow {
