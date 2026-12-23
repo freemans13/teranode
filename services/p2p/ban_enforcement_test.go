@@ -11,6 +11,7 @@ import (
 	"time"
 
 	p2pMessageBus "github.com/bsv-blockchain/go-p2p-message-bus"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/p2p/p2p_api"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -56,13 +57,14 @@ type disconnectCapableClient struct {
 	MockServerP2PClient
 	mu           sync.Mutex
 	disconnected []peer.ID
+	err          error
 }
 
 func (d *disconnectCapableClient) DisconnectPeer(_ context.Context, pid peer.ID) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.disconnected = append(d.disconnected, pid)
-	return nil
+	return d.err
 }
 
 func TestExtractIPFromMultiaddr(t *testing.T) {
@@ -315,6 +317,15 @@ func TestServer_DisconnectPeer_RemovesPeer(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.Success)
 	require.Equal(t, 0, reg.Count())
+
+	// A failed close is reported, and the peer still leaves the registry.
+	reg.Register(&blockchain.PeerInfo{ID: pid.String()})
+	s.P2PClient = &disconnectCapableClient{err: errors.NewServiceError("close failed")}
+	resp, err = s.DisconnectPeer(context.Background(), &p2p_api.DisconnectPeerRequest{PeerId: pid.String()})
+	require.NoError(t, err)
+	require.False(t, resp.Success)
+	require.Contains(t, resp.Error, "close failed")
+	require.Equal(t, 0, reg.Count())
 }
 
 func TestServer_DisconnectPeer_InvalidPeerID(t *testing.T) {
@@ -333,7 +344,7 @@ func TestDisconnectBannedPeerByID_UsesNetworkDisconnectWhenAvailable(t *testing.
 	client := &disconnectCapableClient{}
 	s.P2PClient = client
 
-	s.disconnectBannedPeerByID(context.Background(), pid, "test")
+	require.NoError(t, s.disconnectBannedPeerByID(context.Background(), pid, "test"))
 
 	require.Equal(t, []peer.ID{pid}, client.disconnected,
 		"ban path must sever the libp2p connection when the client supports it")
@@ -822,6 +833,11 @@ func (f *banFixture) connected(pid peer.ID) bool {
 func (f *banFixture) redial(t *testing.T) {
 	t.Helper()
 
+	// Connect returns at once, without dialling, while B still holds the
+	// connection A closed, so wait until B has seen the close.
+	require.Eventually(t, func() bool { return len(f.b.PeerAddrs(f.a.GetID())) == 0 }, busTestWait, busTestTick,
+		"B never saw A close the connection")
+
 	require.NoError(t, f.b.Connect(context.Background(), f.aAddrV6))
 	require.Eventually(t, func() bool { return f.connected(f.bID) }, busTestWait, busTestTick)
 
@@ -830,30 +846,53 @@ func (f *banFixture) redial(t *testing.T) {
 	}
 }
 
-// A ban event for B's peer ID closes A's libp2p connection to B and leaves C
-// connected and delivering messages, through a real client and the Server's
-// own ban path.
-func TestHandleBanEvent_RealClient_ClosesOnlyTheBannedPeer(t *testing.T) {
-	f := newBanFixture(t)
+// Each way a peer is banned or dropped by peer ID closes A's libp2p connection
+// to B, once, and leaves C connected and delivering, through a real client.
+func TestBanPaths_RealClient_CloseOnlyTheBannedPeer(t *testing.T) {
 	ctx := context.Background()
 
-	f.s.handleBanEvent(ctx, BanEvent{Action: banActionAdd, PeerID: f.bID.String(), Reason: "test"})
+	paths := []struct {
+		name string
+		ban  func(t *testing.T, f *banFixture)
+	}{
+		{"ban event", func(_ *testing.T, f *banFixture) {
+			f.s.handleBanEvent(ctx, BanEvent{Action: banActionAdd, PeerID: f.bID.String(), Reason: "test"})
+		}},
+		{"score ban", func(_ *testing.T, f *banFixture) {
+			f.s.onPeerBanned(f.bID.String(), ReasonSpam)
+		}},
+		{"operator disconnect RPC", func(t *testing.T, f *banFixture) {
+			resp, err := f.s.DisconnectPeer(ctx, &p2p_api.DisconnectPeerRequest{PeerId: f.bID.String()})
+			require.NoError(t, err)
+			require.True(t, resp.Success, resp.Error)
+		}},
+	}
 
-	require.Equal(t, []peer.ID{f.bID}, f.a.disconnects())
-	require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick,
-		"the ban must close A's connection to B")
-	require.True(t, f.connected(f.cID), "the ban of B must leave C connected")
+	for _, path := range paths {
+		t.Run(path.name, func(t *testing.T) {
+			f := newBanFixture(t)
+			f.s.connectedPeersProbe.Store(&peersProbe{nonEmpty: true, checkedAt: time.Now()})
 
-	require.Eventually(t, func() bool {
-		_ = f.c.Publish(ctx, banTestTopic, []byte("after-ban"))
+			path.ban(t, f)
 
-		return f.received.has(f.cID, "after-ban")
-	}, busTestWait, 100*time.Millisecond, "C's messages must still reach A after B was banned")
+			require.Equal(t, []peer.ID{f.bID}, f.a.disconnects())
+			require.Nil(t, f.s.connectedPeersProbe.Load(), "disconnect must invalidate the cached peer probe")
+			require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick,
+				"the ban must close A's connection to B")
+			require.True(t, f.connected(f.cID), "the ban of B must leave C connected")
+
+			require.Eventually(t, func() bool {
+				_ = f.c.Publish(ctx, banTestTopic, []byte("after-ban"))
+
+				return f.received.has(f.cID, "after-ban")
+			}, busTestWait, 100*time.Millisecond, "C's messages must still reach A after B was banned")
+		})
+	}
 }
 
-// A banned peer that redials is not cut by the redial itself, only by the
-// periodic sweep, once per sweep, never in a loop. The sweep ticks once per
-// banSweepInterval in production; each call here is one tick.
+// A banned peer whose address is on the IP ban list is cut, after a redial,
+// once per sweep, never by the redial itself. Each disconnectPeersOnBanList
+// call here is one tick of the banSweepInterval sweep.
 func TestDisconnectPeersOnBanList_RealClient_RedialIsCutOncePerSweep(t *testing.T) {
 	f := newBanFixture(t)
 	ctx := context.Background()
@@ -887,4 +926,73 @@ func TestDisconnectPeersOnBanList_RealClient_RedialIsCutOncePerSweep(t *testing.
 	}
 
 	require.True(t, f.connected(f.cID), "C must stay connected throughout")
+}
+
+// A new IP ban scans all connected peers, including a banned peer that
+// redialled. A queued score-ban IP event can do the same after the direct cut.
+func TestListenForBanEvents_RealClient_RedialCutOnIPAdds(t *testing.T) {
+	cases := []struct {
+		name      string
+		scoreBan  bool
+		followUps []string
+	}{
+		{name: "operator IP adds", followUps: []string{"192.0.2.57", "192.0.2.58"}},
+		{name: "queued score-ban IP add", scoreBan: true, followUps: []string{""}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBanFixture(t)
+			bl, _ := newOwnedUnbanBanList(t)
+			f.s.banList = bl
+			f.s.banChan = bl.Subscribe()
+			ctx, cancel := context.WithCancel(context.Background())
+			var done chan struct{}
+			t.Cleanup(func() {
+				cancel()
+				if done != nil {
+					<-done
+				}
+				bl.Unsubscribe(f.s.banChan)
+			})
+
+			startListener := func() {
+				done = make(chan struct{})
+				go func() {
+					defer close(done)
+					f.s.listenForBanEvents(ctx)
+				}()
+			}
+			banIP := func(ip string) {
+				resp, err := f.s.BanPeer(ctx, &p2p_api.BanPeerRequest{Addr: ip, Until: time.Now().Add(time.Hour).Unix()})
+				require.NoError(t, err)
+				require.True(t, resp.Ok)
+			}
+
+			start := time.Now()
+			if tc.scoreBan {
+				// Leave the score ban's IP event queued until after the redial.
+				f.s.onPeerBanned(f.bID.String(), ReasonSpam)
+			} else {
+				startListener()
+				banIP("::1")
+			}
+			require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick)
+			require.Equal(t, []peer.ID{f.bID}, f.a.disconnects())
+
+			for i, ip := range tc.followUps {
+				f.redial(t)
+				if tc.scoreBan {
+					startListener()
+				} else {
+					banIP(ip)
+				}
+				require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick)
+				require.Len(t, f.a.disconnects(), i+2)
+				require.Equal(t, f.bID, f.a.disconnects()[i+1])
+				require.True(t, f.connected(f.cID), "unbanned peer must stay connected")
+			}
+			require.Less(t, time.Since(start), banSweepInterval, "each cut must precede the periodic sweep")
+		})
+	}
 }

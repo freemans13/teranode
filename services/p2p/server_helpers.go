@@ -1373,8 +1373,9 @@ type ipBanCacheEntry struct {
 // isPeerIPBanned reports whether any of the peer's connected addresses match
 // an entry in the IP/subnet ban list. This is what keeps operator IP bans
 // effective for gossip: no connection gater refuses a banned peer's redial,
-// and the sweep that closes it runs once per banSweepInterval, so a banned
-// peer can be connected between sweeps and must be filtered here.
+// and the periodic sweep that closes it runs once per banSweepInterval. New
+// IP bans also trigger scans, but a peer can be connected between scans and
+// must be filtered here.
 // Results are cached briefly to avoid a GetPeers scan per gossip message.
 func (s *Server) isPeerIPBanned(peerID string) bool {
 	if s.banList == nil || s.P2PClient == nil {
@@ -1713,7 +1714,8 @@ func (s *Server) reconcileConnectionStates(ctx context.Context) {
 func (s *Server) listenForBanEvents(ctx context.Context) {
 	// Without a libp2p connection gater we cannot refuse dials from banned
 	// addresses, so periodically re-check connected peers against the ban list
-	// to catch peers that reconnected after the initial ban event.
+	// to catch peers that reconnected after the initial ban event. Each IP ban
+	// event also runs a scan, independently of this ticker.
 	sweep := time.NewTicker(banSweepInterval)
 	defer sweep.Stop()
 
@@ -1743,7 +1745,7 @@ func (s *Server) handleBanEvent(ctx context.Context, event BanEvent) {
 			return
 		}
 
-		s.disconnectBannedPeerByID(ctx, peerID, event.Reason)
+		_ = s.disconnectBannedPeerByID(ctx, peerID, event.Reason) // logged there
 
 		return
 	}
@@ -1875,7 +1877,7 @@ func (s *Server) disconnectPeersOnBanList(ctx context.Context, reason string) {
 			}
 
 			if _, inRegistry := s.getPeer(pid); inRegistry || canSever {
-				s.disconnectBannedPeerByID(ctx, pid, reason)
+				_ = s.disconnectBannedPeerByID(ctx, pid, reason) // logged there
 			}
 
 			break
@@ -1893,17 +1895,23 @@ type networkDisconnector interface {
 
 // disconnectBannedPeerByID drops a peer at the application layer (registry +
 // sync coordinator) and, when the P2P client supports it, closes the libp2p
-// connection as well.
-func (s *Server) disconnectBannedPeerByID(ctx context.Context, peerID peer.ID, reason string) {
+// connection as well. It drops the peer even when that close fails, and returns
+// the close error.
+func (s *Server) disconnectBannedPeerByID(ctx context.Context, peerID peer.ID, reason string) error {
+	var closeErr error
+
 	s.logger.Infof("[disconnectBannedPeerByID] Disconnecting banned peer %s (reason: %s)", peerID, reason)
 
 	if nd, ok := s.P2PClient.(networkDisconnector); ok {
-		if err := nd.DisconnectPeer(ctx, peerID); err != nil {
-			s.logger.Errorf("[disconnectBannedPeerByID] network disconnect of %s failed: %v", peerID, err)
+		if closeErr = nd.DisconnectPeer(ctx, peerID); closeErr != nil {
+			s.logger.Errorf("[disconnectBannedPeerByID] network disconnect of %s failed: %v", peerID, closeErr)
 		}
 	}
 
+	s.connectedPeersProbe.Store(nil)
 	s.removePeer(peerID)
+
+	return closeErr
 }
 
 // transportHTTPFilter returns a ListPeers transport filter that admits libp2p
