@@ -103,6 +103,12 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 	_, err = tc.server.GetLaneCapGrants(context.Background(), &blockchain_api.GetLaneCapGrantsRequest{Height: 995, Target: []byte{1, 2}})
 	require.Error(t, err, "a target that is not a hash")
 
+	// A cap height nothing was stored at keeps its error code across gRPC.
+	store.cap, store.err = nil, errors.NewNotFoundError("no block is stored at or above the cap height %d", 995)
+
+	_, err = c.LaneCap(context.Background(), &target, 995)
+	require.ErrorIs(t, err, errors.ErrNotFound)
+
 	store.cap, store.err = nil, context.DeadlineExceeded
 
 	_, err = c.LaneCap(context.Background(), &target, 995)

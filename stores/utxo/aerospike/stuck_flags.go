@@ -434,7 +434,12 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 	}
 
 	if record.Creating {
-		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)))
+		// Only a master (index 0) holds unminedSince, which goes with creating at lanes.
+		if record.Index == 0 {
+			ops = append(ops, s.clearCreatingMasterOps()...)
+		} else {
+			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)))
+		}
 
 		if record.Index > 0 && masterPosition != lane.None {
 			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(masterPosition))))))
