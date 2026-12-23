@@ -105,13 +105,14 @@ func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32
 	return c, nil
 }
 
-// laneCapTime returns when the blockchain database first stored a block at or above height.
+// laneCapTime returns when the blockchain database first stored a block at or above height, or a
+// not found error when it never stored one.
 func (s *SQL) laneCapTime(ctx context.Context, height uint32) (time.Time, error) {
 	var at modeltime.CustomTime
 
 	err := s.db.QueryRowContext(ctx, laneCapTimeSQL, int64(height)).Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, errors.NewProcessingError("no block is stored at or above the cap height %d", height)
+		return time.Time{}, errors.NewNotFoundError("no block is stored at or above the cap height %d", height)
 	}
 
 	if err != nil {

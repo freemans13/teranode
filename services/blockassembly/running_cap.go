@@ -34,8 +34,11 @@ import (
 // reloadCap judges one reload's records against the running cap.
 type reloadCap struct {
 	// acts is settings.UtxoStoreSettings.RunningCapActs: the reload locks and drops what is over the
-	// cap; otherwise it only counts it
+	// cap; otherwise it only counts it. The input check clears it.
 	acts bool
+	// dryRun is set by the input check (CheckInputValidation): its window load runs no parent check
+	// and does not beat the heartbeat.
+	dryRun bool
 	// laneCap is the cap read, nil when the target is within the cap and nothing is over it.
 	laneCap *lane.Cap
 	// height and hash are the reload target's height and block hash.
@@ -472,7 +475,14 @@ func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) er
 // context of reloadCapLockTimeout, which the SQL and utxoset stores stop at; Aerospike's BatchDecorate
 // does not read the context and waits up to its batch policy's timeout (aerospike_batchPolicy). A
 // failed read, or a per-record error other than not found, fails the reload.
+//
+// At utxostore_laneMigration=lanes it returns none without reading: the lock there does not depend on
+// mined state, so a record it did not lock is conflicting or gone, and the unmined mark says nothing.
 func (b *BlockAssembler) reloadSkippedMined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	if b.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil, nil
+	}
+
 	var mined []chainhash.Hash
 
 	for start := 0; start < len(hashes); start += reloadCapLockChunk {
