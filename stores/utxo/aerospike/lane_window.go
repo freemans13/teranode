@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -45,14 +46,20 @@ var laneWindowBins = []string{
 	fields.ParentLanePositions.String(),
 }
 
+// laneWindowOnlyChunk is how many keys one batch read of LaneWindow.Only holds. A variable so a test
+// can make the read take several batches. Aerospike refuses a batch of more than 5,000 keys.
+var laneWindowOnlyChunk = 4_096
+
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
 // ReadLaneWindow reads block assembly's restart window: every record of the set whose last-update
 // time is at or after w.From. It walks the primary index with the last-update time as a filter
 // expression, which the server answers from the index, so only records inside the window are read
-// from storage. A record with no createdAt bin is a pagination record (NotMaster). A record w.Wants
+// from storage. A record with no createdAt bin is a pagination record or a part of a parent list
+// (NotMaster). A record w.Wants
 // comes with its parents, read as the unmined scan reads them: an external record's from its file in
-// the external store, counted in ExternalRead.
+// the external store, counted in ExternalRead. With w.Only set it reads just those records, by key
+// (readLaneWindowOnly), whatever their last-update time.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	start := time.Now()
 
@@ -60,6 +67,10 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 
 	if s.client == nil {
 		return st, errors.NewProcessingError(errAerospikeClientNotInit)
+	}
+
+	if len(w.Only) > 0 {
+		return s.readLaneWindowOnly(ctx, w, fn, start)
 	}
 
 	queries, err := calculatePartitionQueries(s)
@@ -232,6 +243,84 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 	return st, nil
 }
 
+// readLaneWindowOnly reads the records of w.Only by their master keys, laneWindowOnlyChunk at a time,
+// and hands each chunk to fn built as a window record is. A hash with no record is a Missing record.
+func (s *Store) readLaneWindowOnly(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error, start time.Time) (utxo.LaneWindowStats, error) {
+	var st utxo.LaneWindowStats
+
+	policy := util.GetAerospikeBatchPolicy(s.settings)
+	chunk := max(laneWindowOnlyChunk, 1)
+
+	for from := 0; from < len(w.Only); from += chunk {
+		if err := ctx.Err(); err != nil {
+			st.Duration = time.Since(start)
+
+			return st, err
+		}
+
+		hashes := w.Only[from:min(from+chunk, len(w.Only))]
+		keys := make([]*as.Key, len(hashes))
+
+		for i := range hashes {
+			key, err := as.NewKey(s.namespace, s.setName, hashes[i][:])
+			if err != nil {
+				return st, errors.NewProcessingError("[aerospike] key for %s in the restart window", hashes[i].String(), err)
+			}
+
+			keys[i] = key
+		}
+
+		records, err := s.client.BatchGet(policy, keys, laneWindowBins...)
+		if err != nil {
+			return st, errors.NewStorageError("[aerospike] read %d records of the restart window by hash", len(keys), err)
+		}
+
+		batch := make([]utxo.LaneWindowRecord, 0, len(hashes))
+
+		for i, record := range records {
+			if record == nil {
+				batch = append(batch, utxo.LaneWindowRecord{Hash: hashes[i], Missing: true})
+
+				continue
+			}
+
+			rec, n, external, rErr := s.laneWindowRecord(ctx, record.Bins, w)
+			if rErr != nil {
+				return st, rErr
+			}
+
+			// the key names the record, whether or not the bins carry its txid
+			rec.Hash = hashes[i]
+			if rec.Tx != nil {
+				rec.Tx.Node.Hash = hashes[i]
+			}
+
+			batch = append(batch, rec)
+			st.Bytes += n
+
+			if external {
+				st.External++
+
+				if rec.Tx != nil && rec.Tx.TxInpoints != nil {
+					st.ExternalRead++
+				}
+			}
+		}
+
+		st.Records += uint64(len(batch))
+
+		if fnErr := fn(batch); fnErr != nil {
+			st.Duration = time.Since(start)
+
+			return st, fnErr
+		}
+	}
+
+	st.Duration = time.Since(start)
+
+	return st, nil
+}
+
 var _ utxo.LaneLastUpdateReader = (*Store)(nil)
 
 // LaneLastUpdate reads a transaction's record's last-update time, which the restart window
@@ -261,7 +350,7 @@ func (s *Store) LaneLastUpdate(_ context.Context, hash chainhash.Hash) (time.Tim
 
 // laneWindowRecord turns one record's bins into a window record, with the bytes of the values read
 // and whether its inputs are in the external store. A master record comes with what the unmined
-// reload reads from it (laneWindowTx).
+// reload reads from it (laneWindowTx); a parent list stored in part records is read only there.
 func (s *Store) laneWindowRecord(ctx context.Context, bins as.BinMap, w utxo.LaneWindow) (utxo.LaneWindowRecord, uint64, bool, error) {
 	var (
 		rec   utxo.LaneWindowRecord
@@ -293,7 +382,10 @@ func (s *Store) laneWindowRecord(ctx context.Context, bins as.BinMap, w utxo.Lan
 		return rec, bytes, external, nil
 	}
 
-	rec.ParentLanePositions = anyLaneList(bins[fields.ParentLanePositions.String()])
+	// A list stored in parts is read by laneWindowTx, only for a record it returns.
+	if _, marked, _ := pruner.ParentLaneMarker(bins[fields.ParentLanePositions.String()]); !marked {
+		rec.ParentLanePositions = anyLaneList(bins[fields.ParentLanePositions.String()])
+	}
 
 	var err error
 
@@ -352,6 +444,17 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 		return nil, errors.NewProcessingError("[aerospike] %s in the restart window has no fee or size", rec.Hash.String())
 	}
 
+	if value := bins[fields.ParentLanePositions.String()]; value != nil {
+		if _, marked, _ := pruner.ParentLaneMarker(value); marked {
+			lists, listErrs := s.parentLaneLists(ctx, []chainhash.Hash{rec.Hash}, []interface{}{value})
+			if listErrs[0] != nil {
+				return nil, errors.NewProcessingError("[aerospike] failed to read the parent lane positions of %s in the restart window", rec.Hash.String(), listErrs[0])
+			}
+
+			rec.ParentLanePositions = lists[0]
+		}
+	}
+
 	skip := func() *utxo.UnminedTransaction {
 		return &utxo.UnminedTransaction{
 			Node:         &subtree.Node{Hash: rec.Hash},
@@ -391,7 +494,6 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 	}
 
 	tx.TxInpoints = &inpoints
-	rec.ParentsNotCarried = rec.ParentLanePositions == nil && len(inpoints.ParentTxHashes) > maxParentLanePositions
 
 	return tx, nil
 }

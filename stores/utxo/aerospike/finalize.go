@@ -158,22 +158,22 @@ func (s *Store) finalizeRecordCount(tx *bt.Tx) int {
 }
 
 // masterLanePosition is the lane position of the master record of txHash, lane.None when the
-// record has none or cannot be read. The finalize of a paginated record writes it onto the pages it
-// clears, so a page holds the position of its master before it can be spent. A failed read gives
-// the pages none, as a clear by another attempt does, and is logged: the pages of that record keep
-// no position and no later clear writes one, because a clear of a record that is already final is
-// filtered out.
+// record has none or does not exist. The finalize of a paginated record writes it onto the pages it
+// clears, so a page holds the position of its master before it can be spent. A read that fails for
+// any other reason is returned, so the finalize clears nothing and a repeat of it finishes the
+// record: a clear of a record that is already final is filtered out, so no later finalize would
+// give its pages the position.
 //
 // It reads nothing while the store has no lane position source, where no record it writes carries
 // a position, so the finalize of a paginated record costs what it did before lane positions.
-func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) uint64 {
+func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) (uint64, error) {
 	if !s.LanePositionsOn() {
-		return lane.None
+		return lane.None, nil
 	}
 
-	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, 0))
-	if err != nil {
-		return lane.None
+	key, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, 0))
+	if keyErr != nil {
+		return lane.None, errors.NewProcessingError("[FinalizeTransaction][%s] failed to create the master key", txHash.String(), keyErr)
 	}
 
 	policy := util.GetAerospikeReadPolicy(s.settings)
@@ -188,22 +188,29 @@ func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) 
 		}
 	}
 
-	rec, err := s.client.Get(policy, key, fields.LanePosition.String())
-	if err != nil {
-		s.logger.Warnf("[FinalizeTransaction][%s] the lane position of the master could not be read, its pages are cleared without one: %v", txHash.String(), err)
+	get := s.client.Get
+	if s.masterReadFn != nil {
+		get = s.masterReadFn
+	}
 
-		return lane.None
+	rec, err := get(policy, key, fields.LanePosition.String())
+	if err != nil {
+		if isKeyNotFound(err) {
+			return lane.None, nil
+		}
+
+		return lane.None, errors.NewStorageError("[FinalizeTransaction][%s] the lane position of the master could not be read, its records are left creating", txHash.String(), err)
 	}
 
 	if rec == nil {
-		return lane.None
+		return lane.None, nil
 	}
 
 	if p, ok := rec.Bins[fields.LanePosition.String()].(int); ok {
-		return lane.FromSigned(int64(p))
+		return lane.FromSigned(int64(p)), nil
 	}
 
-	return lane.None
+	return lane.None, nil
 }
 
 // removeUnminedSinceIfMinedOp returns the master-record write that removes unminedSince
@@ -267,7 +274,16 @@ func (s *Store) sendFinalizeBatch(batch []*batchFinalize) {
 			// master last) so the master's creating flag stays the atomic completion
 			// indicator, exactly as at create time.
 			hash := item.tx.TxIDChainHash()
-			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, s.masterLanePosition(item.ctx, hash), item.attempt, item.lease))
+
+			pageLanePosition, err := s.masterLanePosition(item.ctx, hash)
+			if err != nil {
+				item.complete(err)
+
+				continue
+			}
+
+			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, pageLanePosition, item.attempt, item.lease))
+
 			continue
 		}
 
@@ -284,7 +300,7 @@ func (s *Store) sendFinalizeBatch(batch []*batchFinalize) {
 		writePolicy.FilterExpression = finalizeFilter(item.attempt) // only touch records that still carry the creating bin and the token and are not rolling back
 
 		singles = append(singles, item)
-		singleRecords = append(singleRecords, aerospike.NewBatchWrite(writePolicy, key, finalizeMasterOps(item.attempt, item.lease)...))
+		singleRecords = append(singleRecords, aerospike.NewBatchWrite(writePolicy, key, s.finalizeMasterOps(item.attempt, item.lease)...))
 	}
 
 	for _, group := range finalizeGroups(singles) {
@@ -413,16 +429,27 @@ func attemptFilter(attempt []byte) *aerospike.Expression {
 	)
 }
 
+// clearCreatingMasterOps returns the writes that clear creating on a master record. At lanes
+// unminedSince goes in the same operation list, so the two are present or absent together.
+func (s *Store) clearCreatingMasterOps() []*aerospike.Operation {
+	// Clear by writing nil (bin absence == not creating).
+	ops := []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))}
+
+	if s.stopsMinedWrites() {
+		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.UnminedSince.String(), nil)))
+	}
+
+	return ops
+}
+
 // finalizeMasterOps returns the writes of a finalize on the master record: the creating bin goes,
-// unminedSince goes from a mined record, and the write records its caller. A caller that holds a
+// unminedSince goes from a mined record and, at lanes, from every record, and the write records its
+// caller. A caller that holds a
 // lease puts it in the attempt bin, which no write filters on once the record is final, and takes
 // only its own lease out of the spenders bin. A caller with no lease has none to take out, and
 // the leases of the spenders of the record stay until they are released or stale.
-func finalizeMasterOps(attempt, lease []byte) []*aerospike.Operation {
-	ops := []*aerospike.Operation{
-		// Clear by writing nil (bin absence == not creating).
-		aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)),
-	}
+func (s *Store) finalizeMasterOps(attempt, lease []byte) []*aerospike.Operation {
+	ops := s.clearCreatingMasterOps()
 
 	if len(lease) > 0 {
 		if !bytes.Equal(lease, attempt) {
@@ -432,7 +459,11 @@ func finalizeMasterOps(attempt, lease []byte) []*aerospike.Operation {
 		ops = append(ops, removeSpendLeaseOps(lease)...)
 	}
 
-	return append(ops, removeUnminedSinceIfMinedOp())
+	if !s.stopsMinedWrites() {
+		ops = append(ops, removeUnminedSinceIfMinedOp())
+	}
+
+	return ops
 }
 
 // markFinalizing sets the finalizing bin on the master record of a paginated create-first attempt,

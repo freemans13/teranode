@@ -2,6 +2,7 @@ package pruner
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/url"
 	"slices"
@@ -10,25 +11,34 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	aeropruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	utxologger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests/lanecopies"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -114,6 +124,8 @@ type fakeSweepStore struct {
 	spendReadErr error
 	// spendScript, when set, is popped once per SpendAndCreate call in place of spendErr and spendSpends.
 	spendScript []scriptedSpend
+	// onSpend runs as each SpendAndCreate call starts.
+	onSpend func()
 	// parentReads and parentReadErrs answer BatchDecorate by hash, a hash in neither not found, and
 	// decorateErr fails the whole call. With all three unset BatchDecorate is the null store's.
 	parentReads    map[chainhash.Hash]*meta.Data
@@ -241,6 +253,16 @@ func (f *fakeSweepStore) QueryStaleCreatingTxs(_ context.Context, before uint32,
 	return f.stale, f.queryErr
 }
 
+// QueryCreatingTxsInRange is what a pass at lanes reads: the same stale records.
+func (f *fakeSweepStore) QueryCreatingTxsInRange(context.Context, uint32, uint32) ([]utxo.CreatingTx, error) {
+	found := make([]utxo.CreatingTx, 0, len(f.stale))
+	for _, hash := range f.stale {
+		found = append(found, utxo.CreatingTx{Hash: hash})
+	}
+
+	return found, f.queryErr
+}
+
 func (f *fakeSweepStore) Get(_ context.Context, hash *chainhash.Hash, requested ...fields.FieldName) (*meta.Data, error) {
 	f.getReads = append(f.getReads, *hash)
 
@@ -254,6 +276,8 @@ func (f *fakeSweepStore) Get(_ context.Context, hash *chainhash.Hash, requested 
 
 	if md, ok := f.getResp[*hash]; ok {
 		snapshot := *md
+		// Only a read that asks for the lock gets it, so a sweep read that omits fields.Locked shows.
+		snapshot.Locked = md.Locked && slices.Contains(requested, fields.Locked)
 
 		if f.onGet != nil {
 			f.onGet()
@@ -272,6 +296,10 @@ func (f *fakeSweepStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint32, 
 	f.spends = append(f.spends, *tx.TxIDChainHash())
 	f.spendOpts = opts
 	f.trace = append(f.trace, "spend")
+
+	if f.onSpend != nil {
+		f.onSpend()
+	}
 
 	if len(f.spendScript) > 0 {
 		next := f.spendScript[0]
@@ -441,7 +469,7 @@ func TestSweepCreatingTxsRollsForward(t *testing.T) {
 // inputs can never be spent, and would announce any other record it completes to block assembly. A
 // rollback unspends by txid, so for this record it would free outputs that a mined transaction
 // spent, and an announce would offer a mined transaction for the next template. The sweep does
-// neither: it only completes the record.
+// neither: it completes the record, and at lanes, where no mined write unlocks it, it unlocks it.
 func TestSweepCreatingTxsOnlyCompletesARecordThatBelongsToABlock(t *testing.T) {
 	txA := oneOutputTx(1)
 	hashA := *txA.TxIDChainHash()
@@ -450,6 +478,8 @@ func TestSweepCreatingTxsOnlyCompletesARecordThatBelongsToABlock(t *testing.T) {
 		"owed the longest-chain mark": {Creating: true, Attempt: sweepToken, Tx: txA, MarkOwed: true},
 		"carrying block IDs":          {Creating: true, Attempt: sweepToken, Tx: txA, BlockIDs: []uint32{7}},
 	}
+
+	steps := []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationLanes}
 
 	for name, record := range records {
 		t.Run("a record "+name+" whose inputs can never be spent is not rolled back", func(t *testing.T) {
@@ -478,47 +508,61 @@ func TestSweepCreatingTxsOnlyCompletesARecordThatBelongsToABlock(t *testing.T) {
 			require.True(t, opts.IgnoreFlags.IgnoreLocked, "the re-spend of a transaction in a block ignores locks, as the pre-flight of the mark does")
 		})
 
-		t.Run("a record "+name+" that is completed is not announced to block assembly", func(t *testing.T) {
+		for _, step := range steps {
+			t.Run("a record "+name+" that is completed is not announced to block assembly, at "+string(step), func(t *testing.T) {
+				ns, err := nullstore.NewNullStore()
+				require.NoError(t, err)
+
+				md := record
+
+				store := &fakeSweepStore{
+					NullStore: ns,
+					stale:     []chainhash.Hash{hashA},
+					getResp:   map[chainhash.Hash]*meta.Data{hashA: &md},
+				}
+
+				ba := blockassembly.NewMock()
+
+				s := newSweepServer(t, store)
+				s.settings.UtxoStore.LaneMigration = step
+				s.blockAssemblyClient = ba
+				s.sweepCreatingTxs(context.Background(), 100)
+
+				require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "the record is completed")
+				ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+				if step == settings.LaneMigrationLanes {
+					require.Equal(t, []chainhash.Hash{hashA}, store.unlocked, "at lanes no mined write unlocks it, so the sweep does")
+				} else {
+					require.Empty(t, store.unlocked, "the write that marks it mined unlocks it, not the sweep")
+				}
+
+				require.Empty(t, s.handOffs, "nothing is owed to block assembly for it")
+			})
+		}
+	}
+
+	// The record has no lane position, so at lanes too no row can have taken it.
+	for _, step := range steps {
+		t.Run("the same record with neither is rolled back, as before, at "+string(step), func(t *testing.T) {
 			ns, err := nullstore.NewNullStore()
 			require.NoError(t, err)
 
-			md := record
-
 			store := &fakeSweepStore{
-				NullStore: ns,
-				stale:     []chainhash.Hash{hashA},
-				getResp:   map[chainhash.Hash]*meta.Data{hashA: &md},
+				NullStore:   ns,
+				stale:       []chainhash.Hash{hashA},
+				getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA}},
+				spendErr:    errors.ErrSpent,
+				spendSpends: []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
 			}
 
-			ba := blockassembly.NewMock()
+			server := newSweepServer(t, store)
+			server.settings.UtxoStore.LaneMigration = step
+			server.sweepCreatingTxs(context.Background(), 100)
 
-			s := newSweepServer(t, store)
-			s.blockAssemblyClient = ba
-			s.sweepCreatingTxs(context.Background(), 100)
-
-			require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "the record is completed")
-			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-			require.Empty(t, store.unlocked, "the write that marks it mined unlocks it, not the sweep")
-			require.Empty(t, s.handOffs, "nothing is owed to block assembly for it")
+			require.Equal(t, []chainhash.Hash{hashA}, store.began, "an ordinary tentative record that cannot be completed is rolled back")
 		})
 	}
-
-	t.Run("the same record with neither is rolled back, as before", func(t *testing.T) {
-		ns, err := nullstore.NewNullStore()
-		require.NoError(t, err)
-
-		store := &fakeSweepStore{
-			NullStore:   ns,
-			stale:       []chainhash.Hash{hashA},
-			getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA}},
-			spendErr:    errors.ErrSpent,
-			spendSpends: []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
-		}
-
-		newSweepServer(t, store).sweepCreatingTxs(context.Background(), 100)
-
-		require.Equal(t, []chainhash.Hash{hashA}, store.began, "an ordinary tentative record that cannot be completed is rolled back")
-	})
 }
 
 // TestSweepCreatingTxsDoesNotFinalizeIncompleteSpend is the ChiR1 sweep-side guard:
@@ -1567,6 +1611,80 @@ func TestSweepCreatingTxsLeavesLiveHold(t *testing.T) {
 	require.Empty(t, store.finalized)
 }
 
+// The sweep finishes the rollback of a shed transaction from wherever its owner stopped, once the
+// claim is stale: the input ends free and the record a hold.
+func TestSweepCreatingTxsFinishesAnAbandonedShedRollback(t *testing.T) {
+	store := newSweepAerospikeStore(t)
+	ctx := t.Context()
+
+	for seed, tc := range []struct {
+		name   string
+		step   string // the write at which the owner stops
+		landed bool
+	}{
+		{name: "after the claim", step: "free"},
+		{name: "after freeing", step: "reversed"},
+		{name: "after the reversed marker", step: "reversed", landed: true},
+		{name: "after the files", step: "hold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := bt.NewTx()
+			require.NoError(t, parent.From(fmt.Sprintf("%064x", 7000+seed), 0, "51", 5_000_000))
+			require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+			_, err := store.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			tx := bt.NewTx()
+			require.NoError(t, tx.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+			tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 900_000))
+
+			hash := tx.TxIDChainHash()
+
+			_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			store.SetShedWriteFn(func(step string, write func() aerospike.Error) aerospike.Error {
+				if step != tc.step {
+					return write()
+				}
+
+				if tc.landed {
+					if writeErr := write(); writeErr != nil {
+						return writeErr
+					}
+				}
+
+				return aerospike.ErrNetwork
+			})
+			require.Error(t, store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+			store.SetShedWriteFn(nil)
+
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.NoError(t, err)
+
+			policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+			policy.Expiration = aerospike.TTLDontUpdate
+			past := int(time.Now().Unix() - 3*int64(store.SpendRollbackTimeout()/time.Second))
+			require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(fields.HoldUntil.String(), past)))
+
+			newSweepServer(t, store).sweepCreatingTxs(ctx, 1010)
+
+			md, err := store.Get(ctx, hash, fields.RollingBack)
+			require.NoError(t, err)
+			require.True(t, md.Hold, "the record is a hold")
+
+			utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+			require.NoError(t, err)
+
+			resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+			require.NoError(t, err)
+			require.Nil(t, resp.SpendingData, "the input is free")
+		})
+	}
+}
+
 // sweepFailures reads the sweep's failure counter.
 func sweepFailures() float64 {
 	return testutil.ToFloat64(prunerCreatingSweepFailures)
@@ -1855,33 +1973,50 @@ func TestSweepCreatingTxsCountsARollbackAsFinishedOnlyWhenItEnded(t *testing.T) 
 // actor owns the hand-off and any unwind of it, so a second hand-off here could leave block assembly
 // holding a transaction that actor then deletes.
 func TestSweepCreatingTxsLeavesTheHandOffToTheActorThatFinalized(t *testing.T) {
-	ns, err := nullstore.NewNullStore()
-	require.NoError(t, err)
-
 	txA := oneOutputTx(1)
 	hashA := *txA.TxIDChainHash()
 
-	store := &fakeSweepStore{
-		NullStore:   ns,
-		stale:       []chainhash.Hash{hashA},
-		getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, Fee: 7, SizeInBytes: 99}},
-		finalizeErr: utxo.MarkAlreadyFinal(errors.NewTxExistsError("already final")),
+	for _, tc := range []struct {
+		name     string
+		step     settings.LaneMigration // empty keeps the settings' own
+		position uint64
+	}{
+		{name: "a record to hand off"},
+		{name: "at lanes, a record a row took", step: settings.LaneMigrationLanes, position: lanetest.RowPos},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns, err := nullstore.NewNullStore()
+			require.NoError(t, err)
+
+			store := &fakeSweepStore{
+				NullStore:   ns,
+				stale:       []chainhash.Hash{hashA},
+				getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, Fee: 7, SizeInBytes: 99, LanePosition: tc.position}},
+				finalizeErr: utxo.MarkAlreadyFinal(errors.NewTxExistsError("already final")),
+			}
+
+			ba := blockassembly.NewMock()
+
+			srv := newSweepServer(t, store)
+			srv.blockAssemblyClient = ba
+
+			if tc.step != "" {
+				srv.settings.UtxoStore.LaneMigration = tc.step
+				lanetest.Install(t, lanetest.Options{})
+			}
+
+			before := sweepFailures()
+
+			srv.sweepCreatingTxs(context.Background(), 100)
+
+			require.Equal(t, []string{"lease", "spend", "finalize", "unlease"}, store.trace, "a finalize removes only the lease of its caller, so the sweep releases its own, and nothing is rolled back")
+			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			require.Empty(t, store.unlocked, "the lock belongs to the actor that hands the transaction off")
+			require.Empty(t, srv.handOffs, "nothing is owed")
+			require.Empty(t, store.began)
+			require.Equal(t, before, sweepFailures(), "a record another actor completed is healed, not a failure")
+		})
 	}
-
-	ba := blockassembly.NewMock()
-
-	srv := newSweepServer(t, store)
-	srv.blockAssemblyClient = ba
-
-	before := sweepFailures()
-
-	srv.sweepCreatingTxs(context.Background(), 100)
-
-	require.Equal(t, []string{"lease", "spend", "finalize", "unlease"}, store.trace, "a finalize removes only the lease of its caller, so the sweep releases its own, and nothing is rolled back")
-	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-	require.Empty(t, store.unlocked, "the lock belongs to the actor that hands the transaction off")
-	require.Empty(t, store.began)
-	require.Equal(t, before, sweepFailures(), "a record another actor completed is healed, not a failure")
 }
 
 // TestSweepCreatingTxsRollbackRefusedForALiveLeaseLeavesTheRecordCreating pins what the sweep does
@@ -2041,9 +2176,41 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	}
 }
 
-// Under strict lane input the sweep's announce tells block assembly, as the validator does, the lane
-// position of each parent still marked unmined, in parent order and zero for the others, so the
-// running cap can hold a child of a capped parent. A parent read that fails leaves the record owed.
+// installSweepLaneIndex makes the process's lane index one block that took position 1 of every lane,
+// so each lane is known to it, and the positions mined.
+func installSweepLaneIndex(t *testing.T, mined ...uint64) {
+	t.Helper()
+
+	taken := map[uint8]*roaring64.Bitmap{}
+	for laneNum := range int(lane.MaxLane) + 1 {
+		taken[uint8(laneNum)] = roaring64.BitmapOf(1) //nolint:gosec // laneNum is at most lane.MaxLane
+	}
+
+	for _, pos := range mined {
+		laneNum, position := lane.Unpack(pos)
+		taken[laneNum].Add(position)
+	}
+
+	var rows []lane.MapRow
+
+	for laneNum, positions := range taken {
+		laneRows, err := lane.BuildMapRows(laneNum, positions)
+		require.NoError(t, err)
+
+		rows = append(rows, laneRows...)
+	}
+
+	idx := lane.NewIndex(lanetest.Depth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 0, Hash: chainhash.Hash{0x1d}}, rows))
+	require.NoError(t, idx.SetTip(chainhash.Hash{0x1d}))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+}
+
+// Under strict lane input the announce gives block assembly, for its running cap, the lane position of each
+// parent marked unmined below lanes, and of each parent with a record at lanes, mined or not, but a coinbase
+// outside its lane. It stays owed for an unreadable or unpositioned parent, or a record the index cannot judge.
 func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
@@ -2058,26 +2225,46 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
+	// at lanes the unmined mark does not say what is mined (a mined record may still carry an older one),
+	// so every record is named: p2 too, though the index calls it mined
+	atLanes := map[chainhash.Hash]*meta.Data{
+		p1: {LanePosition: posA},
+		p2: {LanePosition: posB, UnminedSince: 90},
+		p3: {LanePosition: posC},
+	}
+
 	cases := map[string]struct {
 		migration   settings.LaneMigration
 		reads       map[chainhash.Hash]*meta.Data
 		readErrs    map[chainhash.Hash]error
 		decorateErr error
+		noIndex     bool
 		want        []uint64
 		announced   bool
 	}{
-		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
-		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
-		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
-		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
-		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
-		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
+		"at lanes":                             {migration: settings.LaneMigrationLanes, reads: atLanes, want: []uint64{posA, posB, posC, 0}, announced: true},
+		"at rows":                              {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"a mined parent alone at lanes":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, want: []uint64{0, posB, 0, 0}, announced: true},
+		"a coinbase outside the coinbase lane": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {IsCoinbase: true, LanePosition: posA}}, announced: true},
+		"lane input not strict":                {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
+		"a parent cannot be read":              {migration: settings.LaneMigrationLanes, reads: atLanes, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
+		"the parents cannot be read":           {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
+		"at lanes with no lane index":          {migration: settings.LaneMigrationLanes, reads: atLanes, noIndex: true},
+		"a parent has no lane position":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {}}},
+		"a parent read returns no record":      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
 	}
+
+	// The record itself is mined by no block, so at lanes its announce is owed.
+	lanetest.Install(t, lanetest.Options{})
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if tc.noIndex {
+				lanereader.Start(context.Background(), nil, &settings.Settings{}, nil)
+			} else {
+				installSweepLaneIndex(t, posB)
+			}
+
 			store := &fakeSweepStore{NullStore: ns, parentReads: tc.reads, parentReadErrs: tc.readErrs, decorateErr: tc.decorateErr}
 			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: 1}
 
@@ -2085,12 +2272,12 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			s.settings.UtxoStore.LaneMigration = tc.migration
 			s.blockAssemblyClient = ba
 
-			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}}
+			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, lanePosition: lanetest.UnminedPos, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}}
 			done := s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second})
 
 			if !tc.announced {
 				require.False(t, done)
-				require.Zero(t, ba.calls, "a record whose parents cannot be read is not announced")
+				require.Zero(t, ba.calls, "the record is not announced")
 				require.Equal(t, stageAnnounce, entry.stage, "and its announce is still owed")
 				require.Empty(t, store.unlocked, "and it stays locked")
 
@@ -2106,7 +2293,30 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		})
 	}
 
+	// the whole pass, through the creating window: the index calls p2 mined and it is sent all the same
+	t.Run("a sweep pass at lanes sends a parent already mined", func(t *testing.T) {
+		installSweepLaneIndex(t, posB)
+
+		child := oneOutputTx(7)
+		hash := *child.TxIDChainHash()
+
+		w := newWindowStore(t)
+		w.filed[hash] = 495
+		w.getResp[hash] = &meta.Data{Tx: child, Creating: true, Attempt: sweepToken, UnminedSince: 495, LanePosition: lanetest.UnminedPos, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p2}}}
+		w.getResp[p2] = &meta.Data{LanePosition: posB}
+
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+		s := newWindowServer(t, w)
+		s.blockAssemblyClient = ba
+		s.sweepCreatingTxs(context.Background(), 500)
+
+		require.Equal(t, [][]uint64{{posB}}, ba.parents)
+	})
+
 	t.Run("more parents than one batch read takes", func(t *testing.T) {
+		installSweepLaneIndex(t)
+
 		parents := make([]chainhash.Hash, 2*creatingListReadBatch+5)
 		for i := range parents {
 			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
@@ -2123,7 +2333,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		s.blockAssemblyClient = ba
 
-		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}}
+		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, lanePosition: lanetest.UnminedPos, inpoints: subtree.TxInpoints{ParentTxHashes: parents}}
 		require.True(t, s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second}))
 
 		require.LessOrEqual(t, store.largestDecorate, creatingListReadBatch, "the parents are read in bounded batches")
@@ -2204,11 +2414,17 @@ type flakyBlockAssembly struct {
 	heights  []uint32
 	lanes    []uint64
 	parents  [][]uint64
+	fees     []uint64
+	sizes    []uint64
+	inpoints []subtree.TxInpoints
 	onStore  func()
 }
 
-func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
+func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, fee, size uint64, inpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
 	f.calls++
+	f.fees = append(f.fees, fee)
+	f.sizes = append(f.sizes, size)
+	f.inpoints = append(f.inpoints, inpoints)
 	f.heights = append(f.heights, validatedHeight)
 	f.lanes = append(f.lanes, lanePosition)
 	f.parents = append(f.parents, unminedParents)
@@ -2242,7 +2458,7 @@ func handOffSweep(t *testing.T, failures int) (*Server, *fakeSweepStore, *flakyB
 	store := &fakeSweepStore{
 		NullStore: ns,
 		stale:     []chainhash.Hash{hashA},
-		getResp:   map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 99, Fee: 7, SizeInBytes: 99}},
+		getResp:   map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Locked: true, Attempt: sweepToken, Tx: txA, UnminedSince: 99, Fee: 7, SizeInBytes: 99}},
 	}
 
 	ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: failures}
@@ -2333,6 +2549,183 @@ func TestSweepCreatingTxsRetriesAFailedUnlockWithoutAnnouncingAgain(t *testing.T
 		require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
 		require.Empty(t, s.handOffs)
 	})
+
+	// At lanes a record the rows say is mined is owed only its unlock, with or without the markOwed stamp.
+	for _, tc := range []struct {
+		name     string
+		markOwed bool
+		noClient bool
+	}{
+		{name: "after a row's mined verdict"},
+		{name: "of a markOwed record, with no block assembly client", markOwed: true, noClient: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, ba, hashA := handOffSweep(t, 0)
+			server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			store.getResp[hashA].MarkOwed = tc.markOwed
+			store.getResp[hashA].LanePosition = lanetest.RowPos
+			lanetest.Install(t, lanetest.Options{})
+
+			if tc.noClient {
+				server.blockAssemblyClient = nil
+			}
+
+			boom := errors.NewStorageError("unlock boom")
+			store.unlockErrs = []error{boom, boom, boom}
+
+			// A record with no stamp comes to its verdict on the retry list, as an earlier pass left it.
+			if !tc.markOwed {
+				store.stale = nil
+				store.getResp[hashA] = &meta.Data{Locked: true}
+				server.handOffs = []handOff{{hash: hashA, stage: stageAnnounce, lanePosition: lanetest.RowPos}}
+			}
+
+			server.sweepCreatingTxs(context.Background(), 100)
+
+			require.Zero(t, ba.calls, "a mined record is not announced")
+			require.Empty(t, store.unlocked)
+			require.Len(t, server.handOffs, 1)
+			require.Equal(t, stageAnnounce, server.handOffs[0].stage, "a mined verdict is not kept as an announce made")
+
+			afterRollForward(store, hashA, &meta.Data{Locked: true})
+			server.sweepCreatingTxs(context.Background(), 101)
+
+			require.Zero(t, ba.calls)
+			require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+			require.Empty(t, server.handOffs)
+		})
+	}
+}
+
+// A hand-off the lane index could not judge is finished by a later pass: a mined record is only
+// unlocked, another announced first. A never-locked record is still owed it, one unlocked since is not.
+func TestSweepCreatingTxsAtLanesFinishesAHeldHandOffOnceTheIndexCanJudgeIt(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		position      uint64
+		neverLocked   bool // as a netted list write leaves its records
+		unlockedSince bool // another component unlocked the record between the passes
+		wantAnnounces int
+		wantDropped   bool
+	}{
+		{name: "mined", position: lanetest.RowPos, wantAnnounces: 0},
+		{name: "not mined", position: lanetest.UnminedPos, wantAnnounces: 1},
+		{name: "never locked, mined", position: lanetest.RowPos, neverLocked: true, wantAnnounces: 0},
+		{name: "never locked, not mined", position: lanetest.UnminedPos, neverLocked: true, wantAnnounces: 1},
+		{name: "unlocked by another between the passes", position: lanetest.UnminedPos, unlockedSince: true, wantDropped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, ba, hashA := handOffSweep(t, 0)
+			server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			store.getResp[hashA].LanePosition = tc.position
+			store.getResp[hashA].Locked = !tc.neverLocked
+
+			server.sweepCreatingTxs(context.Background(), 100)
+
+			require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "the first pass completed the record")
+			require.Zero(t, ba.calls, "with no lane index it is not announced")
+			require.Empty(t, store.unlocked, "and stays locked")
+			require.Len(t, server.handOffs, 1)
+			require.Equal(t, stageAnnounce, server.handOffs[0].stage)
+
+			afterRollForward(store, hashA, &meta.Data{Locked: !tc.neverLocked && !tc.unlockedSince})
+			lanetest.Install(t, lanetest.Options{})
+
+			store.onUnlock = func() {
+				require.Equal(t, tc.wantAnnounces, ba.calls, "the announce comes before the unlock")
+			}
+
+			server.sweepCreatingTxs(context.Background(), 101)
+
+			require.Equal(t, tc.wantAnnounces, ba.calls)
+			require.Empty(t, server.handOffs)
+
+			if tc.wantDropped {
+				require.Empty(t, store.unlocked, "another component finished it")
+			} else {
+				require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+			}
+		})
+	}
+}
+
+// A mined verdict is asked again on every pass until the unlock succeeds: a record whose block is
+// orphaned first is announced and then unlocked, one still mined is only unlocked.
+func TestSweepCreatingTxsAtLanesAsksTheRowsAgainForAHandOffItCouldNotUnlock(t *testing.T) {
+	// Two positions of one lane: the first keeps the lane judged while no block takes the second.
+	earlier, position := lane.Pack(7, 1), lane.Pack(7, 2)
+	inpoints := subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{{0x01}}}
+
+	for _, tc := range []struct {
+		name string
+		// blockOwned has the block in before the pass; otherwise it comes during the roll-forward.
+		blockOwned, orphaned, noClient bool
+		wantAnnounces                  int
+	}{
+		{name: "mined during the roll-forward, then orphaned", orphaned: true, wantAnnounces: 1},
+		{name: "completed as a block's record, then orphaned", blockOwned: true, orphaned: true, wantAnnounces: 1},
+		{name: "mined during the roll-forward, still mined"},
+		{name: "completed as a block's record, still mined, with no block assembly client", blockOwned: true, noClient: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, ba, hashA := handOffSweep(t, 0)
+			server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			store.getResp[hashA].LanePosition = position
+			store.getResp[hashA].TxInpoints = inpoints
+			store.parentReads = map[chainhash.Hash]*meta.Data{}
+
+			mine := func() { installSweepRows(t, earlier, position) }
+
+			if tc.blockOwned {
+				mine()
+			} else {
+				installSweepRows(t, earlier)
+				store.onSpend = mine
+			}
+
+			boom := errors.NewStorageError("unlock boom")
+			store.unlockErrs = []error{boom, boom, boom}
+
+			server.sweepCreatingTxs(context.Background(), 100)
+
+			require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
+			require.Zero(t, ba.calls, "a mined record is not announced")
+			require.Equal(t, 3, store.unlockCalls)
+			require.Empty(t, store.unlocked)
+			require.Len(t, server.handOffs, 1)
+
+			afterRollForward(store, hashA, &meta.Data{Locked: true})
+
+			if tc.orphaned {
+				installSweepRows(t, earlier)
+
+				placed := lanereader.Current().PlaceOnMain(position)
+				require.False(t, placed.Mined || placed.Rowless || placed.Unjudged != "", "precondition: judged not mined")
+			}
+
+			if tc.noClient {
+				server.blockAssemblyClient = nil
+			}
+
+			store.onUnlock = func() {
+				require.Equal(t, tc.wantAnnounces, ba.calls, "the announce comes before the unlock")
+			}
+
+			server.sweepCreatingTxs(context.Background(), 101)
+
+			require.Equal(t, tc.wantAnnounces, ba.calls)
+			require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+			require.Empty(t, server.handOffs)
+
+			if tc.wantAnnounces > 0 {
+				require.Equal(t, []uint64{7}, ba.fees)
+				require.Equal(t, []uint64{99}, ba.sizes)
+				require.Equal(t, []subtree.TxInpoints{inpoints}, ba.inpoints)
+				require.Equal(t, []uint32{99}, ba.heights)
+				require.Equal(t, []uint64{position}, ba.lanes)
+			}
+		})
+	}
 }
 
 // SetLocked writes the master first and the pagination records after it. An unlock that failed on
@@ -2369,6 +2762,32 @@ func TestSweepCreatingTxsDrainRetriesAnUnlockOwedToThePagesOfAnUnlockedMaster(t 
 		require.Equal(t, stageUnlock, s.handOffs[0].stage)
 	})
 
+	t.Run("at lanes a mined record whose unlock failed on the pages is unlocked again", func(t *testing.T) {
+		server, store, ba, hashA := handOffSweep(t, 0)
+		server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		lanetest.Install(t, lanetest.Options{})
+
+		boom := errors.NewStorageError("unlock boom")
+		store.unlockErrs = []error{boom, boom, boom}
+		store.stale = nil
+		store.getResp[hashA] = &meta.Data{Locked: true}
+		server.handOffs = []handOff{{hash: hashA, stage: stageAnnounce, lanePosition: lanetest.RowPos}}
+
+		server.sweepCreatingTxs(context.Background(), 100)
+
+		require.Empty(t, store.unlocked)
+		require.Len(t, server.handOffs, 1)
+
+		// The master was unlocked and a page was not.
+		store.getResp[hashA] = &meta.Data{Locked: false}
+
+		server.sweepCreatingTxs(context.Background(), 101)
+
+		require.Zero(t, ba.calls, "a mined record is not announced")
+		require.Equal(t, []chainhash.Hash{hashA}, store.unlocked, "the pages are unlocked again")
+		require.Empty(t, server.handOffs)
+	})
+
 	t.Run("a mined record is dropped without an unlock", func(t *testing.T) {
 		s, store, _, hashA := handOffSweep(t, 0)
 
@@ -2383,19 +2802,49 @@ func TestSweepCreatingTxsDrainRetriesAnUnlockOwedToThePagesOfAnUnlockedMaster(t 
 	})
 }
 
-// An entry is acted on only after its record is read. A record that is gone, mined or no longer
-// locked was finished by another component and is dropped. A record that shows anything else is
-// left on the list and logged.
+// An entry is read first: gone, unlocked since (never-locked ones: below lanes only) or mined below
+// lanes, it is dropped. At lanes the lane index says whether it was mined; kept while unknown.
 func TestSweepCreatingTxsDrainReadsTheRecordFirst(t *testing.T) {
+	const (
+		off    = settings.LaneMigrationOff
+		shadow = settings.LaneMigrationShadow
+		lanes  = settings.LaneMigrationLanes
+	)
+
+	locked := &meta.Data{Locked: true}
+	mined := &meta.Data{Locked: true, BlockIDs: []uint32{3}}
+	index := &lanetest.Options{}
+
 	cases := []struct {
-		name     string
-		state    *meta.Data
-		readErr  error
-		wantKept bool
+		name          string
+		step          settings.LaneMigration // empty keeps the settings' own
+		index         *lanetest.Options      // nil installs no lane index
+		position      uint64
+		stage         handOffStage
+		noClient      bool
+		neverLocked   bool
+		state         *meta.Data
+		readErr       error
+		wantKept      bool
+		wantAnnounces int
+		wantUnlocked  bool
 	}{
 		{name: "the record is gone"},
-		{name: "the record is mined", state: &meta.Data{Locked: true, BlockIDs: []uint32{3}}},
+		{name: "at off, the record is mined", step: off, state: mined},
+		{name: "at shadow, the record is mined", step: shadow, state: mined},
+		{name: "at shadow, a row is not read", step: shadow, index: index, position: lanetest.RowPos, state: locked, wantAnnounces: 1, wantUnlocked: true},
+		{name: "at lanes, a row took it", step: lanes, index: index, position: lanetest.RowPos, state: locked, wantUnlocked: true},
+		{name: "at lanes, it is below a floor", step: lanes, index: index, position: lanetest.FloorPos, state: locked, wantUnlocked: true},
+		{name: "at lanes, no block took it", step: lanes, index: index, position: lanetest.UnminedPos, state: locked, wantAnnounces: 1, wantUnlocked: true},
+		{name: "at lanes, no lane index", step: lanes, position: lanetest.RowPos, state: locked, wantKept: true},
+		{name: "at lanes, a position the index cannot judge", step: lanes, index: index, position: lanetest.UnloadedPos, state: locked, wantKept: true},
+		{name: "at lanes, a main-chain block has no rows yet", step: lanes, index: &lanetest.Options{RowlessTip: true}, position: lanetest.UnminedPos, state: locked, wantKept: true},
+		{name: "at lanes, block IDs and a row", step: lanes, index: index, position: lanetest.RowPos, state: mined, wantUnlocked: true},
+		{name: "an owed unlock needs no block assembly client", stage: stageUnlock, noClient: true, state: locked, wantUnlocked: true},
 		{name: "the record is no longer locked", state: &meta.Data{}},
+		{name: "at shadow, a never-locked record is dropped", step: shadow, neverLocked: true, state: &meta.Data{}},
+		{name: "at lanes, a never-locked record is still owed", step: lanes, index: index, position: lanetest.UnminedPos, neverLocked: true, state: &meta.Data{}, wantAnnounces: 1, wantUnlocked: true},
+		{name: "at lanes, a locked record unlocked since is dropped", step: lanes, index: index, position: lanetest.UnminedPos, state: &meta.Data{}},
 		{name: "the record is creating again", state: &meta.Data{Locked: true, Creating: true}, wantKept: true},
 		{name: "the record is conflicting", state: &meta.Data{Locked: true, Conflicting: true}, wantKept: true},
 		{name: "the record cannot be read", readErr: errors.NewStorageError("read boom"), wantKept: true},
@@ -2416,15 +2865,32 @@ func TestSweepCreatingTxsDrainReadsTheRecordFirst(t *testing.T) {
 				store.getErrs = map[chainhash.Hash]error{hashA: tc.readErr}
 			}
 
-			s.handOffs = []handOff{{hash: hashA, stage: stageAnnounce, validatedHeight: 99}}
+			s.handOffs = []handOff{{hash: hashA, stage: tc.stage, validatedHeight: 99, lanePosition: tc.position, neverLocked: tc.neverLocked}}
+
+			if tc.step != "" {
+				s.settings.UtxoStore.LaneMigration = tc.step
+			}
+
+			if tc.index != nil {
+				lanetest.Install(t, *tc.index)
+			}
+
+			if tc.noClient {
+				s.blockAssemblyClient = nil
+			}
 
 			recorder := &sweepLogRecorder{}
 			s.logger = recorder
 
 			s.sweepCreatingTxs(context.Background(), 100)
 
-			require.Zero(t, ba.calls, "nothing is announced for a record that this entry no longer describes")
-			require.Empty(t, store.unlocked)
+			require.Equal(t, tc.wantAnnounces, ba.calls, "announces to block assembly")
+
+			if tc.wantUnlocked {
+				require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+			} else {
+				require.Empty(t, store.unlocked)
+			}
 
 			if tc.wantKept {
 				require.Len(t, s.handOffs, 1)
@@ -2470,9 +2936,9 @@ func TestSweepCreatingTxsRetryListIsBounded(t *testing.T) {
 	require.Equal(t, float64(2), testutil.ToFloat64(prunerCreatingSweepHandOffPending))
 }
 
-// A missing block assembly client is a setting of this node and does not change while it runs, so
-// a list would only hold records that nothing can complete. They stay locked for the reload.
-func TestSweepCreatingTxsNoBlockAssemblyClientQueuesNothing(t *testing.T) {
+// With no block assembly client nothing is announced. Below lanes a rolled-forward record stays
+// locked and is not listed; at lanes it is listed, and unlocked once a block mines it.
+func TestSweepCreatingTxsWithNoBlockAssemblyClient(t *testing.T) {
 	s, store, _, hashA := handOffSweep(t, 0)
 	s.blockAssemblyClient = nil
 
@@ -2481,6 +2947,85 @@ func TestSweepCreatingTxsNoBlockAssemblyClientQueuesNothing(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
 	require.Empty(t, s.handOffs)
 	require.Empty(t, store.unlocked)
+
+	// Positions of one lane: earlier keeps the lane judged, and another is no record's.
+	earlier, later, second, another := lane.Pack(7, 1), lane.Pack(7, 2), lane.Pack(7, 3), lane.Pack(7, 4)
+
+	for _, tc := range []struct {
+		name        string
+		minedInPass bool // a block mines the record while the first pass rolls it forward
+		markOwed    bool // the record goes through completeBlockOwned
+		twoRecords  bool
+	}{
+		{name: "at lanes a record mined while it is rolled forward is unlocked", minedInPass: true},
+		{name: "at lanes a record no block took waits for one"},
+		{name: "at lanes two waiting records count one failure", twoRecords: true},
+		{name: "at lanes a markOwed record no block took waits for one", markOwed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, hashA := handOffSweep(t, 0)
+			server.blockAssemblyClient = nil
+			server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			store.getResp[hashA].LanePosition = later
+			store.getResp[hashA].MarkOwed = tc.markOwed
+
+			hashes, positions := []chainhash.Hash{hashA}, []uint64{later}
+
+			if tc.twoRecords {
+				tx := oneOutputTx(2)
+				hashB := *tx.TxIDChainHash()
+				store.stale = append(store.stale, hashB)
+				store.getResp[hashB] = &meta.Data{Creating: true, Locked: true, Attempt: sweepToken, Tx: tx, LanePosition: second}
+				hashes, positions = append(hashes, hashB), append(positions, second)
+			}
+
+			if tc.minedInPass {
+				installSweepRows(t, earlier)
+				store.onSpend = func() { installSweepRows(t, earlier, later) }
+			} else {
+				installSweepRows(t, earlier, another)
+
+				for _, position := range positions {
+					placed := lanereader.Current().PlaceOnMain(position)
+					require.False(t, placed.Mined || placed.Rowless || placed.Unjudged != "", "precondition: judged not mined")
+				}
+			}
+
+			failures := sweepFailures()
+
+			server.sweepCreatingTxs(context.Background(), 100)
+
+			require.Equal(t, hashes, store.finalized)
+
+			if tc.minedInPass {
+				require.Equal(t, hashes, store.unlocked, "no block assembly client is needed to unlock it")
+				require.Empty(t, server.handOffs)
+
+				return
+			}
+
+			require.Empty(t, store.unlocked, "a record that is not announced stays locked")
+			require.Len(t, server.handOffs, len(hashes))
+
+			for index, hash := range hashes {
+				require.Equal(t, hash, server.handOffs[index].hash)
+				require.Equal(t, stageAnnounce, server.handOffs[index].stage)
+			}
+
+			require.Equal(t, failures+1, sweepFailures(), "the pass counts the missing client once")
+
+			for _, hash := range hashes {
+				afterRollForward(store, hash, &meta.Data{Locked: true})
+			}
+
+			installSweepRows(t, append([]uint64{earlier}, positions...)...)
+
+			server.sweepCreatingTxs(context.Background(), 101)
+
+			require.Equal(t, hashes, store.unlocked)
+			require.Empty(t, server.handOffs)
+		})
+	}
 }
 
 func TestSweepCreatingTxsRetryHonoursTheContext(t *testing.T) {
@@ -2512,6 +3057,16 @@ func TestSweepCreatingTxsRetryHonoursTheContext(t *testing.T) {
 // newSweepAerospikeStore starts an Aerospike container and returns a store on it that keeps four
 // outputs to a record, at height 1000, each configure applied to its settings.
 func newSweepAerospikeStore(t *testing.T, configure ...func(*settings.Settings)) *teranode_aerospike.Store {
+	t.Helper()
+
+	store, _, _ := newSweepAerospikeStoreAt(t, configure...)
+
+	return store
+}
+
+// newSweepAerospikeStoreAt is newSweepAerospikeStore with the URL and settings a second store on
+// the same data takes.
+func newSweepAerospikeStoreAt(t *testing.T, configure ...func(*settings.Settings)) (*teranode_aerospike.Store, *url.URL, *settings.Settings) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -2550,7 +3105,7 @@ func newSweepAerospikeStore(t *testing.T, configure ...func(*settings.Settings))
 		store.SetLanePositionSource(&sweepLanePositions{})
 	}
 
-	return store
+	return store, aeroURL, tSettings
 }
 
 // sweepLanePositions hands out the positions of one lane in order, without end.
@@ -2760,37 +3315,53 @@ func TestSweepCreatingTxsTakesARecordEndedAsConflictingAsSettled(t *testing.T) {
 	txA := oneOutputTx(1)
 	hashA := *txA.TxIDChainHash()
 
-	md := meta.Data{Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA}
+	for _, tc := range []struct {
+		name     string
+		step     settings.LaneMigration // empty keeps the settings' own
+		position uint64
+	}{
+		{name: "with no lane position"},
+		{name: "at lanes, no block took it", step: settings.LaneMigrationLanes, position: lanetest.UnminedPos},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := meta.Data{Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA, LanePosition: tc.position}
 
-	ns, err := nullstore.NewNullStore()
-	require.NoError(t, err)
+			ns, err := nullstore.NewNullStore()
+			require.NoError(t, err)
 
-	store := &fakeSweepStore{
-		NullStore:   ns,
-		stale:       []chainhash.Hash{hashA},
-		getResp:     map[chainhash.Hash]*meta.Data{hashA: &md},
-		spendErr:    errors.ErrSpent,
-		spendSpends: []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
+			store := &fakeSweepStore{
+				NullStore:   ns,
+				stale:       []chainhash.Hash{hashA},
+				getResp:     map[chainhash.Hash]*meta.Data{hashA: &md},
+				spendErr:    errors.ErrSpent,
+				spendSpends: []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
+			}
+
+			ba := blockassembly.NewMock()
+
+			s := newSweepServer(t, store)
+			s.blockAssemblyClient = ba
+
+			if tc.step != "" {
+				s.settings.UtxoStore.LaneMigration = tc.step
+				lanetest.Install(t, lanetest.Options{})
+			}
+
+			failures := testutil.ToFloat64(prunerCreatingSweepFailures)
+
+			s.sweepCreatingTxs(context.Background(), 100)
+
+			require.Equal(t, []chainhash.Hash{hashA}, store.setConflicting, "the roll-forward marks the record conflicting")
+			require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "and completes it")
+			require.Empty(t, store.began, "the sweep asks for no rollback of a record that is complete")
+			require.Empty(t, store.unspent)
+			require.Zero(t, store.liveReads, "and reads no lease for it")
+			require.Equal(t, failures, testutil.ToFloat64(prunerCreatingSweepFailures), "a record that is settled is not a failure of the pass")
+			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			require.Empty(t, store.unlocked)
+			require.Empty(t, s.handOffs)
+		})
 	}
-
-	ba := blockassembly.NewMock()
-
-	s := newSweepServer(t, store)
-	s.blockAssemblyClient = ba
-
-	failures := testutil.ToFloat64(prunerCreatingSweepFailures)
-
-	s.sweepCreatingTxs(context.Background(), 100)
-
-	require.Equal(t, []chainhash.Hash{hashA}, store.setConflicting, "the roll-forward marks the record conflicting")
-	require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "and completes it")
-	require.Empty(t, store.began, "the sweep asks for no rollback of a record that is complete")
-	require.Empty(t, store.unspent)
-	require.Zero(t, store.liveReads, "and reads no lease for it")
-	require.Equal(t, failures, testutil.ToFloat64(prunerCreatingSweepFailures), "a record that is settled is not a failure of the pass")
-	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-	require.Empty(t, store.unlocked)
-	require.Empty(t, s.handOffs)
 }
 
 // TestSweepCreatingTxsCountsARecordWhoseConflictingMarkFailed covers a record whose finalize had
@@ -2837,17 +3408,44 @@ func TestSweepCreatingTxsCountsARecordWhoseConflictingMarkFailed(t *testing.T) {
 }
 
 // TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting covers a record that belongs to a block,
-// whose finalize had begun and whose re-spend says that it can no longer take an input. The sweep
-// cannot tell which chain the block is on, and a transaction of the current chain must not be
-// marked conflicting with the transactions that spend its outputs. So the record is left as it is:
-// nothing is marked, finalized, rolled back or announced, and the pass counts a failure.
+// or at lanes may (the lane index says mined, or cannot say), whose finalize had begun and whose re-spend
+// says that it can no longer take an input. It is left creating: nothing is marked, finalized or rolled back.
 func TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting(t *testing.T) {
 	txA := oneOutputTx(1)
 	hashA := *txA.TxIDChainHash()
 
-	for name, record := range map[string]meta.Data{
-		"owed the longest-chain mark": {Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA, MarkOwed: true},
-		"carries a block ID":          {Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA, BlockIDs: []uint32{7}},
+	// Two positions of one lane: the first keeps the lane judged while no block takes the second.
+	earlier, later := lane.Pack(7, 1), lane.Pack(7, 2)
+
+	installed := func(t *testing.T, _ *fakeSweepStore) { lanetest.Install(t, lanetest.Options{}) }
+	rollForwardFailed := fmt.Sprintf("roll-forward of %s failed, will retry next block", hashA)
+
+	for name, tc := range map[string]struct {
+		record meta.Data
+		// index installs the lane index of a record at lanes; nil keeps the settings' own step.
+		index   func(t *testing.T, store *fakeSweepStore)
+		wantLog string
+	}{
+		"owed the longest-chain mark": {record: meta.Data{MarkOwed: true}},
+		"carries a block ID":          {record: meta.Data{BlockIDs: []uint32{7}}},
+		"at lanes, mined by a row":    {record: meta.Data{LanePosition: lanetest.RowPos}, index: installed},
+		"at lanes, the index cannot judge it": {
+			record:  meta.Data{LanePosition: lanetest.UnloadedPos},
+			index:   installed,
+			wantLog: rollForwardFailed,
+		},
+		"at lanes, mined only once the re-spend runs": {
+			record: meta.Data{LanePosition: later},
+			index: func(t *testing.T, store *fakeSweepStore) {
+				installSweepRows(t, earlier)
+
+				placed := lanereader.Current().PlaceOnMain(later)
+				require.False(t, placed.Mined || placed.Rowless || placed.Unjudged != "", "precondition: judged not mined")
+
+				store.onSpend = func() { installSweepRows(t, earlier, later) }
+			},
+			wantLog: rollForwardFailed,
+		},
 	} {
 		for refusal, spendErr := range map[string]error{
 			"another transaction spent an input": errors.ErrSpent,
@@ -2857,7 +3455,8 @@ func TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting(t *testing.T) {
 				ns, err := nullstore.NewNullStore()
 				require.NoError(t, err)
 
-				md := record
+				md := tc.record
+				md.Creating, md.Finalizing, md.Attempt, md.Tx = true, true, sweepToken, txA
 
 				store := &fakeSweepStore{
 					NullStore:   ns,
@@ -2868,9 +3467,16 @@ func TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting(t *testing.T) {
 				}
 
 				ba := blockassembly.NewMock()
+				recorder := &sweepLogRecorder{}
 
 				s := newSweepServer(t, store)
 				s.blockAssemblyClient = ba
+				s.logger = recorder
+
+				if tc.index != nil {
+					s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+					tc.index(t, store)
+				}
 
 				failures := testutil.ToFloat64(prunerCreatingSweepFailures)
 
@@ -2884,6 +3490,10 @@ func TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting(t *testing.T) {
 				ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 				require.Empty(t, store.unlocked)
 				require.Empty(t, s.handOffs)
+
+				if tc.wantLog != "" {
+					require.True(t, recorder.contains(tc.wantLog))
+				}
 			})
 		}
 	}
@@ -2933,12 +3543,47 @@ func chainSpending(t *testing.T, parent *bt.Tx) *bt.Tx {
 	return tx
 }
 
+// leaveTentativeChild stores at 900 a parent funded from the seed txid, with parentOpts, and at 990
+// the locked creating record of a child that spends it, whose creator released its lease and is gone.
+func leaveTentativeChild(t *testing.T, store *teranode_aerospike.Store, seed int, parentOpts ...utxo.CreateOption) (parent *bt.Tx, hash *chainhash.Hash, parentCreated *meta.Data) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	parent = bt.NewTx()
+	require.NoError(t, parent.From(fmt.Sprintf("%064x", seed), 0, "51", 5_000_000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+	parentCreated, err := store.Create(ctx, parent, 900, parentOpts...)
+	require.NoError(t, err)
+
+	child := chainSpending(t, parent)
+	hash = child.TxIDChainHash()
+
+	created, err := store.Create(ctx, child, 990, utxo.WithCreating(true), utxo.WithLocked(true))
+	require.NoError(t, err)
+	require.NotEmpty(t, created.Attempt)
+	require.NoError(t, store.ReleaseSpendLease(ctx, hash, created.Attempt, created.Attempt), "the creator releases its lease and is gone")
+
+	return parent, hash, parentCreated
+}
+
 // A netted list stopped after its spends leaves a chain of four tentative records, each spending the
 // one before. The sweep heals the chain in one pass even when its page lists children first; at lanes,
 // where no record of a netted list carries its block, it finds them through its window.
 func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
-		t.Run(string(step), func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step settings.LaneMigration
+		// noIndex gives the first pass no lane index, so a second pass owes every announce.
+		noIndex bool
+	}{
+		{name: "off", step: settings.LaneMigrationOff},
+		{name: "lanes", step: settings.LaneMigrationLanes},
+		{name: "lanes, announced by a later pass", step: settings.LaneMigrationLanes, noIndex: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := tc.step
 			ctx := t.Context()
 			store := newSweepAerospikeStore(t, func(s *settings.Settings) {
 				s.UtxoStore.NettedListWrite = true
@@ -2983,6 +3628,10 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			ba := blockassembly.NewMock()
 			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 
+			if step == settings.LaneMigrationLanes && !tc.noIndex {
+				installSweepRowTaking(t, store, grand)
+			}
+
 			paged := &pagedStore{Store: store, page: page}
 			s := newSweepServer(t, paged)
 			s.settings.UtxoStore.LaneMigration = step
@@ -2999,11 +3648,115 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 				md := &meta.Data{}
 				require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
 				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
+				require.False(t, md.Locked, "tx %d is spendable once block assembly has it", i+1)
+			}
+
+			if tc.noIndex {
+				ba.AssertNumberOfCalls(t, "Store", 0)
+				require.Len(t, s.handOffs, len(tentative))
+
+				installSweepRowTaking(t, store, grand)
+				s.sweepCreatingTxs(ctx, 1001)
+
+				require.Empty(t, s.handOffs)
 			}
 
 			ba.AssertNumberOfCalls(t, "Store", len(tentative))
 		})
 	}
+}
+
+// The sweep writes a record's list of its parents' positions before it finishes it, also through a
+// wrapped store, and leaves the record creating while it cannot.
+func TestSweepCreatingTxsWritesTheParentListBeforeItFinishes(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+		s.UtxoStore.NettedListWrite = true
+		s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	})
+	client := store.GetClient()
+
+	// While failing is set, every write of a parent list fails.
+	var failing atomic.Bool
+
+	failing.Store(true)
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		send := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+		for _, record := range records {
+			write, ok := record.(*aerospike.BatchWrite)
+			if ok && len(write.Ops) == 1 && strings.Contains(fmt.Sprintf("%+v", *write.Ops[0]), fields.ParentLanePositions.String()) && failing.Load() {
+				write.Err = aerospike.ErrTimeout
+
+				continue
+			}
+
+			send = append(send, record)
+		}
+
+		if len(send) == 0 {
+			return nil
+		}
+
+		return client.BatchOperate(policy, send)
+	})
+
+	grand := bt.NewTx()
+	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9103), 0, "51", 5_000_000))
+	require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
+
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	// The parent an earlier write stored: the list takes another position for it.
+	stored := lane.Pack(2, 101)
+	parent := chainSpending(t, grand)
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(stored))
+	require.NoError(t, err)
+
+	child := chainSpending(t, parent)
+
+	results, err := utxo.DefaultSpendAndCreateMulti(ctx, store, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{parent, child}, 990)
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxFailed, results[1].Status, "%v", results[1].Err)
+
+	read := func() (creating bool, list interface{}) {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		rec, err := client.Get(nil, key)
+		require.NoError(t, err)
+
+		_, creating = rec.Bins[fields.Creating.String()]
+
+		return creating, rec.Bins[fields.ParentLanePositions.String()]
+	}
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	// A pruner-only process has no lane position source, and writes the list all the same.
+	store.SetLanePositionSource(nil)
+
+	sweep := func() {
+		paged := &pagedStore{Store: store, page: []chainhash.Hash{*child.TxIDChainHash()}}
+		s := newSweepServer(t, utxologger.New(ctx, ulogger.NewErrorTestLogger(t), paged))
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+		s.sweepCreatingTxs(ctx, 1000)
+	}
+
+	sweep()
+
+	creating, _ := read()
+	require.True(t, creating, "the list could not be written")
+
+	failing.Store(false)
+	sweep()
+
+	creating, list := read()
+	require.False(t, creating)
+	require.Equal(t, []interface{}{int(lane.ToSigned(stored))}, list)
 }
 
 // A netted list finalizes its records together, so a child can be final while its parent's finalize
@@ -3135,6 +3888,10 @@ func TestSweepCreatingTxsRollsBackAListThatLostAnInput(t *testing.T) {
 			s := newSweepServer(t, store)
 			s.settings.UtxoStore.LaneMigration = step
 			s.blockAssemblyClient = ba
+
+			if step == settings.LaneMigrationLanes {
+				installSweepRowTaking(t, store, grand)
+			}
 
 			s.sweepCreatingTxs(ctx, 1000)
 
@@ -3304,4 +4061,1313 @@ func TestSweepOutputSpent(t *testing.T) {
 			require.Equal(t, failures+tc.wantFailures, sweepFailures())
 		})
 	}
+}
+
+// At lanes a block writes nothing to the records it mines, so only the lane index says that a record
+// still owing its announce was mined between two passes. The sweep must unlock it, not announce it.
+func TestSweepCreatingTxsAtLanesDoesNotAnnounceATxABlockMinedBetweenPasses(t *testing.T) {
+	atLanes := func(tSettings *settings.Settings) {
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	}
+
+	store := newSweepAerospikeStore(t, atLanes)
+
+	for _, testCase := range []struct {
+		name          string
+		seed          int
+		mined         bool
+		wantAnnounces int
+	}{
+		{name: "mined by a row on the main chain", seed: 9101, mined: true, wantAnnounces: 0},
+		{name: "control, no row takes its position", seed: 9102, mined: false, wantAnnounces: 1},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			parent, hash, _ := leaveTentativeChild(t, store, testCase.seed)
+
+			childData, err := store.Get(ctx, hash, fields.LanePosition)
+			require.NoError(t, err)
+
+			parentData, err := store.Get(ctx, parent.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+
+			position, parentPosition := childData.LanePosition, parentData.LanePosition
+			require.True(t, lane.Valid(position))
+			require.True(t, lane.Valid(parentPosition))
+
+			window, err := store.QueryCreatingTxsInRange(ctx, 962, 998)
+			require.NoError(t, err)
+			require.True(t, slices.ContainsFunc(window, func(found utxo.CreatingTx) bool { return found.Hash == *hash }), "precondition: the first window selects the record")
+
+			blockAssembly := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: -1}
+
+			server := newSweepServer(t, store)
+			atLanes(server.settings)
+			// This test covers a creating record left behind before the switch. A node at lanes refuses
+			// to start with create-first on.
+			require.False(t, server.settings.UtxoStore.UseCreateFirstOrder)
+			server.blockAssemblyClient = blockAssembly
+
+			positionLane, inLane := lane.Unpack(position)
+			parentLane, parentInLane := lane.Unpack(parentPosition)
+			require.Equal(t, positionLane, parentLane)
+
+			// The block at 1000 mined the parent, so the index can say that no block took the record.
+			installSweepRows(t, parentPosition)
+			server.sweepCreatingTxs(ctx, 1000)
+
+			left, err := store.Get(ctx, hash, fields.Creating, fields.Locked)
+			require.NoError(t, err)
+			require.False(t, left.Creating, "the first pass completed the record")
+			require.True(t, left.Locked, "a record that is not announced stays locked")
+			require.Len(t, server.handOffs, 1)
+			require.Equal(t, *hash, server.handOffs[0].hash)
+			require.Equal(t, stageAnnounce, server.handOffs[0].stage)
+			require.Positive(t, blockAssembly.calls, "the announce was tried and failed")
+
+			t.Logf("first pass announce: calls %d, lane positions %v, validated heights %v, unmined parents %v (child position %d, parent position %d)",
+				blockAssembly.calls, blockAssembly.lanes, blockAssembly.heights, blockAssembly.parents, position, parentPosition)
+
+			// Between the passes a block at height 1001 comes in. It writes to no record.
+			taken := inLane
+			if !testCase.mined {
+				taken = inLane + 1000 // another transaction's position
+			}
+
+			installSweepRows(t, lane.Pack(parentLane, parentInLane), lane.Pack(positionLane, taken))
+
+			before, err := store.Get(ctx, hash, fields.BlockIDs, fields.Locked, fields.UnminedSince)
+			require.NoError(t, err)
+			require.Empty(t, before.BlockIDs, "precondition: the block wrote no block ID on the record")
+			require.True(t, before.Locked, "precondition: the block did not unlock the record")
+			require.Zero(t, before.UnminedSince, "precondition: the write that completed the record removed the unmined mark")
+
+			placed := lanereader.Current().PlaceOnMain(position)
+			require.Equal(t, testCase.mined, placed.Mined, "precondition: what the lane index says of the record")
+			require.Empty(t, placed.Unjudged, "precondition: the index can judge the position")
+			require.False(t, placed.Rowless, "precondition: no main-chain block is without rows")
+
+			t.Logf("before the second pass: block IDs %v, locked %t, unminedSince %d, placement %+v", before.BlockIDs, before.Locked, before.UnminedSince, placed)
+
+			blockAssembly.failures = 0
+			blockAssembly.calls = 0
+			blockAssembly.lanes, blockAssembly.heights, blockAssembly.parents = nil, nil, nil
+
+			server.sweepCreatingTxs(ctx, 1001)
+
+			after, err := store.Get(ctx, hash, fields.Creating, fields.Locked)
+			require.NoError(t, err)
+
+			t.Logf("second pass: announced %d times (lane positions %v, validated heights %v, unmined parents %v), record locked %t, hand-offs left %d",
+				blockAssembly.calls, blockAssembly.lanes, blockAssembly.heights, blockAssembly.parents, after.Locked, len(server.handOffs))
+
+			require.False(t, after.Locked, "the record is unlocked")
+			require.Empty(t, server.handOffs, "nothing is owed")
+			require.Equal(t, testCase.wantAnnounces, blockAssembly.calls, "announces to block assembly in the second pass")
+		})
+	}
+}
+
+// installSweepRows installs, as the process's lane index, a main chain from height 1000 whose blocks
+// each take the next position of taken. The index judges no position below the lowest of them.
+func installSweepRows(t *testing.T, taken ...uint64) {
+	t.Helper()
+
+	blockHash := func(height uint32) chainhash.Hash { return chainhash.Hash{0xb1, byte(height % 251)} }
+	index := lane.NewIndex(100)
+	height := uint32(999)
+
+	for _, position := range taken {
+		height++
+
+		laneNum, inLane := lane.Unpack(position)
+		rows, err := lane.BuildMapRows(laneNum, roaring64.BitmapOf(inLane))
+		require.NoError(t, err)
+
+		coinbase, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(height)))
+		require.NoError(t, err)
+
+		require.NoError(t, index.AddBlock(lane.IndexBlock{
+			ID: height, Height: height, Hash: blockHash(height), Parent: blockHash(height - 1),
+		}, append(rows, coinbase...)))
+	}
+
+	require.NoError(t, index.SetTip(blockHash(height)))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, index)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+}
+
+// installSweepRowTaking installs a lane index whose one block mined tx, the oldest record of the
+// test, so the index judges every later position as not mined.
+func installSweepRowTaking(t *testing.T, store *teranode_aerospike.Store, tx *bt.Tx) {
+	t.Helper()
+
+	md, err := store.Get(t.Context(), tx.TxIDChainHash(), fields.LanePosition)
+	require.NoError(t, err)
+
+	installSweepRows(t, md.LanePosition)
+}
+
+// oneRecordStore shows a pass at lanes one creating record, and runs beforeSpend ahead of each spend,
+// as a block that arrives during a roll-forward.
+type oneRecordStore struct {
+	*teranode_aerospike.Store
+	hash        chainhash.Hash
+	beforeSpend func()
+}
+
+func (one *oneRecordStore) QueryCreatingTxsInRange(context.Context, uint32, uint32) ([]utxo.CreatingTx, error) {
+	return []utxo.CreatingTx{{Hash: one.hash}}, nil
+}
+
+func (one *oneRecordStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	if one.beforeSpend != nil {
+		one.beforeSpend()
+	}
+
+	return one.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
+}
+
+// At lanes a record a row took is completed, unlocked and not announced, with or without the markOwed
+// stamp. It is rolled back for a lost input only when the lane index says that no block took it.
+func TestSweepCreatingTxsAtLanesJudgesACreatingRecordByTheRows(t *testing.T) {
+	atLanes := func(tSettings *settings.Settings) {
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	}
+
+	store := newSweepAerospikeStore(t, atLanes)
+
+	const (
+		completed = iota
+		waits
+		rolledBack
+	)
+
+	for _, testCase := range []struct {
+		name         string
+		seed         int
+		stamped      bool // the store's mark stamps the record before the sweep
+		lockedParent bool // only a roll-forward that ignores locks completes the record
+		lostInput    bool
+		noIndex      bool
+		takes        bool // a row takes the record's position
+		late         bool // the row comes while the sweep rolls the record forward
+		want         int
+	}{
+		{name: "stamped by the mark and taken by a row", seed: 9201, stamped: true, takes: true, want: completed},
+		{name: "taken by a row, with no stamp", seed: 9202, takes: true, want: completed},
+		{name: "taken by a row, its parent locked", seed: 9207, takes: true, lockedParent: true, want: completed},
+		{name: "taken by a row, an input lost", seed: 9203, takes: true, lostInput: true, want: waits},
+		{name: "taken by a row during the roll-forward, an input lost", seed: 9204, takes: true, late: true, lostInput: true, want: waits},
+		{name: "not judged, an input lost", seed: 9205, noIndex: true, lostInput: true, want: waits},
+		{name: "not mined, an input lost", seed: 9206, lostInput: true, want: rolledBack},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			// A parent still creating is what the mark's own roll-forward of the child cannot get past.
+			var parentOpts []utxo.CreateOption
+			if testCase.stamped {
+				parentOpts = []utxo.CreateOption{utxo.WithCreating(true)}
+			}
+
+			parent, hash, parentCreated := leaveTentativeChild(t, store, testCase.seed, parentOpts...)
+
+			if testCase.stamped {
+				err := store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+				require.ErrorIs(t, err, errors.ErrTxCreating, "precondition: the mark could not complete the record")
+				require.NoError(t, store.FinalizeTransaction(ctx, parent, parentCreated.Attempt, parentCreated.Attempt))
+
+				stamped, err := store.Get(ctx, hash, fields.Creating, fields.Locked, fields.MarkOwed, fields.BlockIDs)
+				require.NoError(t, err)
+				require.True(t, stamped.Creating, "precondition: still creating")
+				require.True(t, stamped.MarkOwed, "precondition: the mark stamped it")
+				require.True(t, stamped.Locked, "precondition: still locked")
+				require.Empty(t, stamped.BlockIDs, "precondition: no block ID")
+			}
+
+			if testCase.lockedParent {
+				require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
+			}
+
+			if testCase.lostInput {
+				rival := bt.NewTx()
+				require.NoError(t, rival.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+				rival.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+				require.NoError(t, rival.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500_000))
+
+				_, err := store.Spend(ctx, rival, 1000)
+				require.NoError(t, err)
+			}
+
+			parentData, err := store.Get(ctx, parent.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+
+			childData, err := store.Get(ctx, hash, fields.LanePosition)
+			require.NoError(t, err)
+			require.True(t, lane.Valid(childData.LanePosition))
+
+			taken := []uint64{parentData.LanePosition}
+			if testCase.takes {
+				taken = append(taken, childData.LanePosition)
+			}
+
+			swept := &oneRecordStore{Store: store, hash: *hash}
+
+			switch {
+			case testCase.late:
+				installSweepRows(t, parentData.LanePosition)
+				swept.beforeSpend = func() { installSweepRows(t, taken...) }
+			case !testCase.noIndex:
+				installSweepRows(t, taken...)
+			}
+
+			blockAssembly := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+			server := newSweepServer(t, swept)
+			atLanes(server.settings)
+			server.blockAssemblyClient = blockAssembly
+
+			failures := sweepFailures()
+			server.sweepCreatingTxs(ctx, 1000)
+
+			after := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, hash, after))
+
+			if testCase.want == rolledBack {
+				require.True(t, after.Hold, "the record is rolled back")
+
+				return
+			}
+
+			require.False(t, after.Hold || after.RollingBack, "the record is not rolled back")
+			require.Equal(t, testCase.want == waits, after.Creating, "creating")
+			require.Zero(t, blockAssembly.calls, "it is not announced")
+			require.Empty(t, server.handOffs, "nothing is owed")
+
+			left, err := store.Get(ctx, hash, fields.Locked)
+			require.NoError(t, err)
+			require.Equal(t, testCase.want == waits, left.Locked, "locked")
+
+			if testCase.want == waits {
+				require.Greater(t, sweepFailures(), failures, "the pass counts the record it left")
+			}
+		})
+	}
+}
+
+// sweepLosers is a lanes store whose losers the tests remove partway, and finish with another
+// process on the same data.
+type sweepLosers struct {
+	t        *testing.T
+	url      *url.URL
+	settings *settings.Settings
+	store    *teranode_aerospike.Store
+	copies   *lanecopies.LaneCopies
+
+	nextPos uint64
+	seed    int
+}
+
+func newSweepLosers(t *testing.T, indexTip uint32) *sweepLosers {
+	t.Helper()
+
+	store, aeroURL, tSettings := newSweepAerospikeStoreAt(t, func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.UtxoStore.DisableDAHCleaner = false
+		s.UtxoStore.ExternalizeAllTransactions = true
+		// Four outputs a record, so a loser with more takes pages.
+		s.UtxoStore.UtxoBatchSize = 4
+		s.Pruner.UTXODefensiveEnabled = false
+		s.Pruner.CreatingTxSweepMinAgeBlocks = 2
+		s.Aerospike.EnableSpendFilterExpressions = true
+	})
+
+	lanecopies.InstallLaneIndex(t, lanecopies.LaneIndexOptions{Tip: indexTip,
+		Taken: map[uint32][]uint64{5: {lane.Pack(7, 1), lane.Pack(7, 1_000_000)}}})
+
+	return &sweepLosers{t: t, url: aeroURL, settings: tSettings, store: store,
+		copies: lanecopies.NewLaneCopies(store), nextPos: 1}
+}
+
+func (f *sweepLosers) position() uint64 {
+	f.nextPos++
+
+	return lane.Pack(7, f.nextPos)
+}
+
+// server is a pruner server on store, with a pruner service of its own.
+func (f *sweepLosers) server(store *teranode_aerospike.Store) *Server {
+	t := f.t
+	t.Helper()
+
+	ctx := t.Context()
+
+	teranode_aerospike.ResetPrunerServiceForTests()
+	t.Cleanup(teranode_aerospike.ResetPrunerServiceForTests)
+
+	require.NoError(t, store.CreateIndexIfNotExists(ctx, aeropruner.IndexName, fields.DeleteAtHeight.String(), aerospike.NUMERIC))
+	require.NoError(t, store.WaitForIndexReady(ctx, aeropruner.IndexName))
+
+	svc, err := store.GetPrunerService()
+	require.NoError(t, err)
+
+	svc.Start(ctx)
+	require.Eventually(t, func() bool {
+		_, err := svc.Prune(ctx, 1, "ready")
+		return err == nil
+	}, 30*time.Second, 50*time.Millisecond, "the pruner service's index is ready")
+
+	server := newSweepServer(t, store)
+	server.settings = f.settings
+	server.prunerService = svc
+
+	return server
+}
+
+// restarted is another process's store on the same data.
+func (f *sweepLosers) restarted(height uint32) *teranode_aerospike.Store {
+	t := f.t
+	t.Helper()
+
+	store, err := teranode_aerospike.New(t.Context(), ulogger.NewErrorTestLogger(t), f.settings, f.url)
+	require.NoError(t, err)
+
+	store.SetExternalStore(f.store.GetExternalStore())
+	require.NoError(t, store.SetBlockHeight(height))
+	store.SetLanePositionSource(&sweepLanePositions{})
+
+	return store
+}
+
+// minedParent is a parent with the given number of outputs, mined at the store's height.
+func (f *sweepLosers) minedParent(outputs int, height uint32) *bt.Tx {
+	t := f.t
+	t.Helper()
+
+	f.seed++
+	parent := bt.NewTx()
+	require.NoError(t, parent.From(fmt.Sprintf("%064x", 40_000+f.seed), 0, "51", 5_000_000))
+
+	for range outputs {
+		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+	}
+
+	_, err := f.store.Create(t.Context(), parent, height, utxo.WithLanePosition(f.position()))
+	require.NoError(t, err)
+	_, err = f.store.SetMinedMulti(t.Context(), []*chainhash.Hash{parent.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 71, BlockHeight: height, OnLongestChain: true})
+	require.NoError(t, err)
+	f.copies.Add(parent)
+
+	return parent
+}
+
+// spendingOutputs spends the first n outputs of parent.
+func spendingOutputs(t *testing.T, parent *bt.Tx, n int) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+
+	for i := range n {
+		require.NoError(t, tx.From(parent.TxID(), uint32(i), parent.Outputs[i].LockingScript.String(), parent.Outputs[i].Satoshis)) //nolint:gosec // a small test index
+		tx.Inputs[i].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	}
+
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 900_000))
+
+	return tx
+}
+
+// pagedOutputs gives a loser a master record and two pages at four outputs a record.
+const pagedOutputs = 10
+
+// dueLoser is a mined parent with two outputs and a loser with the given number of outputs that
+// spends both, stored and marked at height.
+func (f *sweepLosers) dueLoser(height uint32, outputs int, shape ...func(*bt.Tx) []utxo.CreateOption) (parent, loser *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(height))
+
+	parent = f.minedParent(2, height)
+	loser = spendingOutputs(t, parent, 2)
+
+	for range outputs - 1 {
+		require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	opts := make([]utxo.CreateOption, 0, len(shape)+1)
+	opts = append(opts, utxo.WithLanePosition(f.position()))
+
+	for _, s := range shape {
+		opts = append(opts, s(loser)...)
+	}
+
+	_, _, err := f.store.SpendAndCreate(t.Context(), loser, height, opts...)
+	require.NoError(t, err)
+
+	_, _, err = f.store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	f.copies.Add(loser)
+	f.copies.RequireLaneCopiesAgree(t, "marking the loser")
+
+	return parent, loser
+}
+
+// noParentOutputs takes the parent outputs off tx's inputs and returns the options that store it
+// so, as a below-checkpoint create does.
+func noParentOutputs(tx *bt.Tx) []utxo.CreateOption {
+	for _, input := range tx.Inputs {
+		input.PreviousTxScript, input.PreviousTxSatoshis = nil, 0
+	}
+
+	tx.SetExtended(false)
+
+	return []utxo.CreateOption{utxo.WithSkipExtendedInputs(true), utxo.WithSkipUTXOHashCheck(true)}
+}
+
+// owedLoser is a loser with the given number of outputs whose create at height 1000 recorded the
+// slot move of input 0 as owed. That input spends the parent's output 1, whose slot still names the
+// position of an earlier attempt that spent at height 100.
+func (f *sweepLosers) owedLoser(outputs int) (parent, loser *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(100))
+
+	parent = f.minedParent(2, 100)
+	loser = spendingOutputs(t, parent, 2)
+	// Input 0 spends output 1, so an owed input index is not the number of its output.
+	loser.Inputs[0], loser.Inputs[1] = loser.Inputs[1], loser.Inputs[0]
+
+	for range outputs - 1 {
+		require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	position, stale := f.position(), f.position()
+
+	_, err := f.store.SpendWithLanePosition(t.Context(), loser, 100, stale, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	// Output 0's slot holds the record's own position: its move was made.
+	slots, ok := f.record(parent)[fields.SpendingLanePositions.String()].([]byte)
+	require.True(t, ok, "fixture: the parent records its spenders' positions")
+	binary.LittleEndian.PutUint64(slots, position)
+
+	policy := util.GetAerospikeWritePolicy(f.settings, 0)
+	policy.Expiration = aerospike.TTLDontUpdate
+	require.NoError(t, f.store.GetClient().PutBins(policy, f.key(parent, 0), aerospike.NewBin(fields.SpendingLanePositions.String(), slots)))
+
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	_, err = f.store.Create(t.Context(), loser, 1000, utxo.WithLanePosition(position), utxo.WithSlotMovesOwed([]uint32{0}))
+	require.NoError(t, err)
+
+	_, _, err = f.store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	require.NotNil(t, f.record(loser)[fields.SlotMovesOwed.String()], "fixture: the move is recorded as owed")
+
+	f.copies.Add(loser)
+	f.copies.Confirmed(parent, 1) // the owed slot
+	f.copies.RequireLaneCopiesAgree(t, "marking the loser")
+
+	return parent, loser
+}
+
+// storedAgainLoser is a loser whose two inputs it spent at height 100 in a record since removed, as
+// when a mined transaction is pruned, and that was then stored again as a loser at height 1000.
+func (f *sweepLosers) storedAgainLoser() (parent, loser *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(100))
+
+	parent = f.minedParent(2, 100)
+	loser = spendingOutputs(t, parent, 2)
+
+	_, _, err := f.store.SpendAndCreate(t.Context(), loser, 100, utxo.WithLanePosition(f.position()))
+	require.NoError(t, err)
+	require.NoError(t, f.store.Delete(t.Context(), loser.TxIDChainHash()))
+
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	parentPos := lane.FromSigned(int64(f.record(parent)[fields.LanePosition.String()].(int)))
+	_, err = f.store.Create(t.Context(), loser, 1000, utxo.WithConflicting(true), utxo.WithLanePosition(f.position()),
+		utxo.WithParentLanePositions([]uint64{parentPos}))
+	require.NoError(t, err)
+
+	f.copies.Add(loser)
+	f.copies.Confirmed(parent, 0)
+	f.copies.Confirmed(parent, 1)
+	f.copies.RequireLaneCopiesAgree(t, "storing the loser again")
+
+	for vout, height := range f.spendHeights(parent) {
+		require.Less(t, height, f.record(loser)[fields.UnminedSince.String()], "fixture: output %d was spent before this record", vout)
+	}
+
+	return parent, loser
+}
+
+// reorgedLoser is a loser whose two inputs it spent at height 1000, that a block mined at 1140 and a
+// reorg took out at 1146, and that the cascade then marked: its unminedSince is after those spends.
+func (f *sweepLosers) reorgedLoser(outputs int) (parent, loser *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	parent = f.minedParent(2, 1000)
+	loser = spendingOutputs(t, parent, 2)
+
+	for range outputs - 1 {
+		require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	_, _, err := f.store.SpendAndCreate(t.Context(), loser, 1000, utxo.WithLanePosition(f.position()))
+	require.NoError(t, err)
+
+	block := utxo.MinedBlockInfo{BlockID: 72, BlockHeight: 1140, OnLongestChain: true}
+	require.NoError(t, f.store.SetBlockHeight(1140))
+	_, err = f.store.SetMinedMulti(t.Context(), []*chainhash.Hash{loser.TxIDChainHash()}, block)
+	require.NoError(t, err)
+
+	block.UnsetMined, block.OnLongestChain = true, false
+	require.NoError(t, f.store.SetBlockHeight(1146))
+	_, err = f.store.SetMinedMulti(t.Context(), []*chainhash.Hash{loser.TxIDChainHash()}, block)
+	require.NoError(t, err)
+
+	_, _, err = utxo.MarkConflictingRecursively(t.Context(), f.store, []chainhash.Hash{*loser.TxIDChainHash()})
+	require.NoError(t, err)
+
+	f.copies.Add(loser)
+	f.copies.RequireLaneCopiesAgree(t, "marking the reorged loser")
+
+	for vout, height := range f.spendHeights(parent) {
+		require.Less(t, height, f.record(loser)[fields.UnminedSince.String()], "fixture: output %d was spent before the unmined height", vout)
+	}
+
+	return parent, loser
+}
+
+// spendHeights is the height each of parent's two outputs records its spend at.
+func (f *sweepLosers) spendHeights(parent *bt.Tx) []int {
+	t := f.t
+	t.Helper()
+
+	raw, ok := f.record(parent)[fields.SpendHeights.String()].([]byte)
+	require.True(t, ok, "fixture: the parent records its spend heights")
+	require.GreaterOrEqual(t, len(raw), 8)
+
+	return []int{int(binary.LittleEndian.Uint32(raw)), int(binary.LittleEndian.Uint32(raw[4:]))}
+}
+
+// requireHistoricalSpends fails unless a reversal at pruneHeight counts both spends of parent's
+// outputs as history by their age.
+func (f *sweepLosers) requireHistoricalSpends(parent *bt.Tx, pruneHeight uint32) {
+	t := f.t
+	t.Helper()
+
+	for vout, height := range f.spendHeights(parent) {
+		require.True(t, utxo.IsHistoricalSpend(uint32(height), true, pruneHeight, f.settings.GetUtxoStoreBlockHeightRetention()), //nolint:gosec // a test height
+			"fixture: the spend of output %d at %d is history at %d", vout, height, pruneHeight)
+	}
+}
+
+// pages is the bins of each page record of tx that exists, by record number.
+func (f *sweepLosers) pages(tx *bt.Tx) map[uint32]aerospike.BinMap {
+	t := f.t
+	t.Helper()
+
+	out := map[uint32]aerospike.BinMap{}
+
+	for recordIdx := uint32(1); recordIdx <= 2; recordIdx++ {
+		rec, getErr := f.store.GetClient().Get(nil, f.key(tx, recordIdx))
+		if errors.Is(getErr, aerospike.ErrKeyNotFound) {
+			continue
+		}
+
+		require.NoError(t, getErr)
+
+		out[recordIdx] = rec.Bins
+	}
+
+	return out
+}
+
+func (f *sweepLosers) key(tx *bt.Tx, recordIdx uint32) *aerospike.Key {
+	t := f.t
+	t.Helper()
+
+	key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), recordIdx))
+	require.NoError(t, err)
+
+	return key
+}
+
+// record is the bins of the master record of tx, nil when there is none.
+func (f *sweepLosers) record(tx *bt.Tx) aerospike.BinMap {
+	t := f.t
+	t.Helper()
+
+	key := f.key(tx, 0)
+
+	rec, getErr := f.store.GetClient().Get(nil, key)
+	if errors.Is(getErr, aerospike.ErrKeyNotFound) {
+		return nil
+	}
+
+	require.NoError(t, getErr)
+
+	return rec.Bins
+}
+
+// lapse ends the hold a stopped process left on tx's record, if it has one. A placeholder is left
+// alone, since a sweep deletes one whose time has passed.
+func (f *sweepLosers) lapse(tx *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	bins := f.record(tx)
+	if bins[fields.HoldUntil.String()] == nil || bins[fields.Hold.String()] == true {
+		return
+	}
+
+	key := f.key(tx, 0)
+
+	policy := util.GetAerospikeWritePolicy(f.settings, 0)
+	policy.Expiration = aerospike.TTLDontUpdate
+	require.NoError(t, f.store.GetClient().PutBins(policy, key, aerospike.NewBin(fields.HoldUntil.String(), 1)))
+}
+
+// state is what a removal changes: the loser's record, its parent's outputs and list, and the
+// loser's file.
+func (f *sweepLosers) state(parent, loser *bt.Tx) string {
+	t := f.t
+	t.Helper()
+
+	bins := f.record(loser)
+	out := fmt.Sprintf("record=%t creating=%v rollingBack=%v reversed=%v hold=%v", bins != nil, bins[fields.Creating.String()],
+		bins[fields.RollingBack.String()], bins[fields.Reversed.String()], bins[fields.Hold.String()])
+
+	for vout := range uint32(2) {
+		utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[vout], vout)
+		require.NoError(t, err)
+
+		resp, err := f.store.GetSpend(t.Context(), &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: vout, UTXOHash: utxoHash})
+		require.NoError(t, err)
+
+		out += fmt.Sprintf(" output%dSpent=%t", vout, resp.SpendingData != nil)
+	}
+
+	list, _ := f.record(parent)[fields.ConflictingChildren.String()].([]interface{})
+	exists, err := f.store.GetExternalStore().Exists(t.Context(), loser.TxIDChainHash()[:], fileformat.FileTypeTx)
+	require.NoError(t, err)
+
+	return out + fmt.Sprintf(" listed=%d file=%t pages=%d", len(list), exists, len(f.pages(loser)))
+}
+
+// requireRemoved fails unless the removal of loser is complete: its placeholder is there, its inputs
+// are free, or still spent when keeps, and no list, file or page is left.
+func (f *sweepLosers) requireRemoved(parent, loser *bt.Tx, keeps bool) {
+	t := f.t
+	t.Helper()
+
+	bins := f.record(loser)
+	require.NotNil(t, bins, "the removal leaves the placeholder")
+	require.Equal(t, true, bins[fields.Hold.String()], "the loser is removed: a record is still at its key that is not a placeholder: %s", f.state(parent, loser))
+	require.Nil(t, bins[fields.LanePosition.String()], "the placeholder holds no lane position")
+
+	require.Contains(t, f.state(parent, loser), fmt.Sprintf("output0Spent=%t output1Spent=%t listed=0 file=false pages=0", keeps, keeps),
+		"the loser's own inputs are free, its name is off its parent's list and its file and pages are gone")
+}
+
+// requireRemovalOrder fails unless a removal wrote its steps in order up to last.
+func requireRemovalOrder(t *testing.T, steps []string, last string, paged bool) {
+	t.Helper()
+
+	order := []string{"claim", "free", "name", "reversed", "page", "del", "hold"}
+
+	var written []string
+
+	for _, step := range steps {
+		if slices.Contains(order, step) && (len(written) == 0 || written[len(written)-1] != step) {
+			written = append(written, step)
+		}
+	}
+
+	if !paged {
+		order = slices.DeleteFunc(order, func(step string) bool { return step == "page" })
+	}
+
+	at := slices.Index(order, last)
+	require.GreaterOrEqual(t, at, 0, "fixture: step %s", last)
+	require.Equal(t, order[:at+1], written, "the removal writes in order")
+}
+
+// requireStoredAgain fails unless a block's create stored loser as a new record at position, with
+// pages of its own.
+func (f *sweepLosers) requireStoredAgain(store *teranode_aerospike.Store, parent, loser *bt.Tx, position uint64) {
+	t := f.t
+	t.Helper()
+
+	bins := f.record(loser)
+	require.NotNil(t, bins)
+
+	for _, bin := range []fields.FieldName{fields.Hold, fields.Creating, fields.RollingBack} {
+		require.Nil(t, bins[bin.String()], "the transaction is stored: %s", f.state(parent, loser))
+	}
+
+	require.NotEqual(t, true, bins[fields.Conflicting.String()], "the transaction is no loser")
+	require.Equal(t, int(lane.ToSigned(position)), bins[fields.LanePosition.String()], "at its new position")
+	require.Contains(t, f.state(parent, loser), "output0Spent=true output1Spent=true listed=0 file=true pages=2")
+
+	for recordIdx, page := range f.pages(loser) {
+		require.Nil(t, page[fields.Creating.String()], "page %d is finished", recordIdx)
+		require.NotEqual(t, true, page[fields.Conflicting.String()], "page %d carries no loser flag", recordIdx)
+	}
+
+	// An output on the last page can be spent.
+	vout := uint32(pagedOutputs - 1)
+	child := bt.NewTx()
+	require.NoError(t, child.From(loser.TxID(), vout, loser.Outputs[vout].LockingScript.String(), loser.Outputs[vout].Satoshis))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", loser.Outputs[vout].Satoshis))
+
+	_, _, err := store.SpendAndCreate(t.Context(), child, 1910, utxo.WithLanePosition(f.position()))
+	require.NoError(t, err)
+	f.copies.Add(child)
+	f.copies.RequireLaneCopiesAgree(t, "spending a page output of the new record")
+}
+
+// A removal stopped after any of its writes is finished by another process, also after that
+// process fails for one pass, and also by the sweep alone or a block's create.
+func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2000)
+
+	const (
+		byPasses = "" // the sweep and then the prune pass
+		bySweep  = "sweep"
+		byBlock  = "block"
+	)
+
+	for _, tc := range []struct {
+		name string
+		step string
+		nth  int32
+		lose bool
+		// done says the stop leaves the removal complete.
+		done bool
+		// paged gives the loser pages; partial deletes only the first page in place of the write.
+		paged, partial bool
+		// storedAgain says the loser's inputs were spent before its record was stored, and stay spent.
+		storedAgain bool
+		// reorged gives a loser whose own spends are older than its unminedSince; noSlot takes the
+		// spender positions off the parent, so only the spend heights say whose the spends are.
+		reorged, noSlot bool
+		// owed gives a loser whose create left the slot move of one input owed; noParents one whose
+		// body holds no parent outputs and whose parent is gone when the removal is finished.
+		owed, noParents bool
+		finisher        string
+	}{
+		{name: "after the claim", step: "claim", nth: 1},
+		{name: "after the first input is freed", step: "free", nth: 1},
+		{name: "after the second input is freed", step: "free", nth: 2},
+		{name: "after the name is removed", step: "name", nth: 1},
+		{name: "after the reversed marker", step: "reversed", nth: 1},
+		{name: "after the first file", step: "del", nth: 1},
+		{name: "after the files", step: "hold", nth: 1, lose: true},
+		{name: "after the placeholder", step: "hold", nth: 1, done: true},
+		{name: "after the first page delete", step: "page", nth: 1, paged: true, partial: true},
+		{name: "after all pages are deleted", step: "page", nth: 1, paged: true},
+		{name: "paged, after the claim, finished by the sweep", step: "claim", nth: 1, paged: true, finisher: bySweep},
+		{name: "paged, after the reversed marker, finished by the sweep", step: "reversed", nth: 1, paged: true, finisher: bySweep},
+		{name: "paged, after the claim, finished by a block", step: "claim", nth: 1, paged: true, finisher: byBlock},
+		{name: "paged, after the reversed marker, finished by a block", step: "reversed", nth: 1, paged: true, finisher: byBlock},
+		{name: "keeps the spends from before the record", step: "claim", nth: 1, storedAgain: true},
+		{name: "reorged out, not stopped", step: "hold", nth: 1, done: true, reorged: true},
+		{name: "reorged out, after the claim", step: "claim", nth: 1, reorged: true},
+		{name: "reorged out, after the claim, finished by a block", step: "claim", nth: 1, paged: true, reorged: true, finisher: byBlock},
+		{name: "no slot on the parent", step: "claim", nth: 1, noSlot: true},
+		{name: "no slot on the parent, finished by a block", step: "claim", nth: 1, paged: true, noSlot: true, finisher: byBlock},
+		{name: "an owed slot, not stopped", step: "hold", nth: 1, done: true, owed: true},
+		{name: "an owed slot, after the claim", step: "claim", nth: 1, owed: true},
+		{name: "an owed slot, after the claim, finished by the sweep", step: "claim", nth: 1, owed: true, finisher: bySweep},
+		{name: "an owed slot, after the claim, finished by a block", step: "claim", nth: 1, paged: true, owed: true, finisher: byBlock},
+		{name: "no parent outputs and the parent gone, finished by the sweep", step: "claim", nth: 1, noParents: true, finisher: bySweep},
+		{name: "no parent outputs and the parent gone, finished by the passes", step: "claim", nth: 1, noParents: true},
+	} {
+		for _, persists := range []bool{false, true} {
+			if persists && tc.finisher != byPasses {
+				continue
+			}
+
+			name := tc.name
+			if persists {
+				name += ", still failing on the next pass"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				outer := f.t
+				f.t, f.copies = t, lanecopies.NewLaneCopies(f.store)
+				defer func() { f.t = outer }()
+
+				ctx := t.Context()
+
+				var parent, loser *bt.Tx
+
+				switch {
+				case tc.storedAgain:
+					parent, loser = f.storedAgainLoser()
+				case tc.reorged && tc.paged:
+					parent, loser = f.reorgedLoser(pagedOutputs)
+				case tc.reorged:
+					parent, loser = f.reorgedLoser(1)
+				case tc.owed && tc.paged:
+					parent, loser = f.owedLoser(pagedOutputs)
+				case tc.owed:
+					parent, loser = f.owedLoser(1)
+				case tc.noParents:
+					parent, loser = f.dueLoser(1000, 1, noParentOutputs)
+				case tc.paged:
+					parent, loser = f.dueLoser(1000, pagedOutputs)
+					require.Len(t, f.pages(loser), 2, "fixture: the loser has pages")
+				default:
+					parent, loser = f.dueLoser(1000, 1)
+				}
+
+				f.requireHistoricalSpends(parent, 1900)
+				require.NoError(t, f.store.SetBlockHeight(1900))
+
+				if tc.noSlot {
+					policy := util.GetAerospikeWritePolicy(f.settings, 0)
+					policy.Expiration = aerospike.TTLDontUpdate
+					require.NoError(t, f.store.GetClient().PutBins(policy, f.key(parent, 0), aerospike.NewBin(fields.SpendingLanePositions.String(), nil)))
+				}
+
+				stopped := f.server(f.store)
+				crash := &lanecopies.Crash{Step: tc.step, Nth: tc.nth, Lose: tc.lose}
+				if tc.partial {
+					crash.Partial = func() {
+						_, err := f.store.GetClient().Delete(nil, f.key(loser, 1))
+						require.NoError(t, err)
+					}
+				}
+
+				disarm := crash.Arm(t, f.store)
+
+				stopped.runPrunePhases(ctx, 1900, "stopped")
+				disarm()
+
+				require.True(t, crash.Fired(), "the removal makes the write of step %s, %d times", tc.step, tc.nth)
+				requireRemovalOrder(t, crash.Steps(), tc.step, tc.paged)
+
+				if tc.step == "page" {
+					left := 0
+					if tc.partial {
+						left = 1
+					}
+
+					require.Len(t, f.pages(loser), left, "fixture: the pages the stop leaves")
+				}
+
+				f.copies.RequireLaneCopiesAgree(t, "the stopped removal")
+				f.lapse(loser)
+
+				if tc.noParents {
+					require.NoError(t, f.store.DeleteComplete(ctx, parent.TxIDChainHash()))
+				}
+
+				second := f.restarted(1910)
+
+				if tc.finisher == byBlock {
+					position := f.position()
+					_, _, err := second.SpendAndCreate(ctx, loser, 1910, utxo.WithIgnoreLocked(true), utxo.WithLanePosition(position))
+					require.NoError(t, err)
+					f.copies.RequireLaneCopiesAgree(t, "the block's create")
+					f.requireStoredAgain(second, parent, loser, position)
+
+					return
+				}
+
+				server := f.server(second)
+
+				if persists {
+					left := f.state(parent, loser)
+					failing := &lanecopies.Crash{}
+					disarmSecond := failing.Arm(t, second)
+
+					server.runPrunePhases(ctx, 1910, "failing")
+					disarmSecond()
+
+					require.True(t, tc.done || failing.Fired(), "the next pass tries to finish the removal")
+					require.Equal(t, left, f.state(parent, loser), "a pass whose writes fail changes nothing")
+					f.copies.RequireLaneCopiesAgree(t, "the failing pass")
+					f.lapse(loser)
+				}
+
+				if tc.finisher == bySweep {
+					server.sweepCreatingTxs(ctx, 1911)
+				} else {
+					server.runPrunePhases(ctx, 1911, "finishing")
+				}
+
+				f.copies.RequireLaneCopiesAgree(t, "the finishing pass")
+				f.requireRemoved(parent, loser, tc.storedAgain)
+			})
+		}
+	}
+}
+
+// The sweep removes an unfinished losing child even when the output it contests is free: it never
+// completes it or offers it to block assembly.
+func TestSweepCreatingTxsNeverFinishesAnUnfinishedLoserAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2000)
+	ctx := t.Context()
+
+	unfinished := func(conflicting bool) (parent, child *bt.Tx) {
+		parent = f.minedParent(1, 1000)
+		child = spendingOutputs(t, parent, 1)
+
+		md, err := f.store.Create(ctx, child, 1000, utxo.WithCreating(true), utxo.WithConflicting(conflicting),
+			utxo.WithLanePosition(f.position()))
+		require.NoError(t, err)
+		require.NoError(t, f.store.ReleaseSpendLease(ctx, child.TxIDChainHash(), md.Attempt, md.Attempt), "the creator is gone")
+		f.copies.Add(child)
+
+		return parent, child
+	}
+
+	require.NoError(t, f.store.SetBlockHeight(1000))
+	loserParent, loser := unfinished(true)
+	_, control := unfinished(false)
+	f.copies.RequireLaneCopiesAgree(t, "the stopped creates")
+
+	server := f.server(f.store)
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+	server.blockAssemblyClient = ba
+
+	require.NoError(t, f.store.SetBlockHeight(1010))
+	server.runPrunePhases(ctx, 1010, "sweep")
+	f.copies.RequireLaneCopiesAgree(t, "the sweep")
+
+	handedOff := make([]chainhash.Hash, 0, len(ba.Calls))
+
+	for _, call := range ba.Calls {
+		hash, ok := call.Arguments.Get(1).(*chainhash.Hash)
+		require.True(t, ok)
+
+		handedOff = append(handedOff, *hash)
+	}
+
+	require.Contains(t, handedOff, *control.TxIDChainHash(), "control: the sweep completes an unfinished record that is not a loser")
+	require.NotContains(t, handedOff, *loser.TxIDChainHash(), "an unfinished loser is not offered to block assembly")
+
+	bins := f.record(loser)
+	require.NotNil(t, bins, "the rollback leaves the placeholder")
+	require.Equal(t, true, bins[fields.Hold.String()], "the unfinished loser is removed, not completed: conflicting=%v creating=%v",
+		bins[fields.Conflicting.String()], bins[fields.Creating.String()])
+
+	utxoHash, err := util.UTXOHashFromOutput(loserParent.TxIDChainHash(), loserParent.Outputs[0], 0)
+	require.NoError(t, err)
+
+	resp, err := f.store.GetSpend(ctx, &utxo.Spend{TxID: loserParent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+	require.NoError(t, err)
+	require.Nil(t, resp.SpendingData, "the contested output stays free")
+}
+
+// A conflicting record whose finalize began and did not end is completed as conflicting, without
+// its re-spend: the output it contests stays free, also when a block spent for it first, and
+// conflict processing can still make it the winner.
+func TestConflictingRecordWhoseFinalizeBeganIsCompletedAsALoserAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2000)
+	ctx := t.Context()
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	for _, tc := range []struct {
+		name string
+		// block brings the transaction in place of the sweep, and reversalFails is how many of its
+		// calls cannot reverse what they spent.
+		block         bool
+		reversalFails int
+	}{
+		{name: "the sweep"},
+		{name: "a block", block: true},
+		{name: "a block whose reversal fails", block: true, reversalFails: 1},
+		{name: "a block whose reversal fails on the retry too", block: true, reversalFails: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := f.minedParent(1, 1000)
+			loser := pagedSpending(t, parent)
+
+			parentPosition := lane.FromSigned(int64(f.record(parent)[fields.LanePosition.String()].(int)))
+			f.failFinalize(loser, func() error {
+				_, _, err := f.store.SpendAndCreate(ctx, loser, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+					utxo.WithLanePosition(f.position()), utxo.WithParentLanePositions([]uint64{parentPosition}))
+
+				return err
+			})
+
+			ba := blockassembly.NewMock()
+			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+			if tc.block {
+				failing := &failingUnspend{Store: f.store}
+				block := func() error {
+					_, _, err := utxo.SequentialSpendAndCreate(ctx, ulogger.NewErrorTestLogger(t), failing, loser, 1000, false, utxo.WithIgnoreLocked(true))
+
+					return err
+				}
+
+				failing.fail = true
+
+				for range tc.reversalFails {
+					err := block()
+					require.True(t, errors.IsRetryableError(err), "%v", err)
+					require.NotErrorIs(t, err, errors.ErrTxConflicting, "no verdict on a transaction that is not decided: %v", err)
+					require.True(t, f.meta(loser).Creating, "nothing is ended before the spends are reversed")
+					require.NotNil(t, f.spender(loser), "the reversal failed")
+				}
+
+				failing.fail = false
+				require.ErrorIs(t, block(), errors.ErrTxConflicting)
+			} else {
+				server := f.server(f.store)
+				server.blockAssemblyClient = ba
+				server.sweepCreatingTxs(ctx, 1010)
+			}
+
+			done := f.meta(loser)
+			require.False(t, done.Creating, "the record is completed")
+			require.True(t, done.Conflicting, "as conflicting")
+			require.Nil(t, f.spender(loser), "the contested output stays free")
+			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			f.copies.RequireLaneCopiesAgree(t, "the completed loser")
+
+			// Conflict processing of a block can still make it the winner, at its own position.
+			_, _, err := utxo.ProcessConflicting(ctx, f.store, 1001, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()},
+				map[chainhash.Hash]struct{}{}, utxo.NoAncestryGuard)
+			require.NoError(t, err)
+
+			require.False(t, f.meta(loser).Conflicting)
+			require.Equal(t, *loser.TxIDChainHash(), *f.spender(loser).TxID)
+			f.copies.RequireLaneCopiesAgree(t, "the winner")
+		})
+	}
+}
+
+// A record conflict processing marked after its creator had spent keeps the creator's spends when a
+// block spends for it: they are answered as repeats at the record's own position.
+func TestConflictingRecordKeepsTheSpendsOfItsCreatorAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2000)
+	ctx := t.Context()
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	parent := f.minedParent(1, 1000)
+	tx := pagedSpending(t, parent)
+
+	f.settings.UtxoStore.UseCreateFirstOrder = true
+	t.Cleanup(func() { f.settings.UtxoStore.UseCreateFirstOrder = false })
+	f.failFinalize(tx, func() error {
+		_, _, err := f.store.SpendAndCreate(ctx, tx, 1000)
+
+		return err
+	})
+	f.settings.UtxoStore.UseCreateFirstOrder = false
+
+	_, _, err := f.store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+	require.NoError(t, err)
+	require.NotNil(t, f.spender(tx), "precondition: the creator spent")
+
+	_, _, err = f.store.SpendAndCreate(ctx, tx, 1000, utxo.WithIgnoreLocked(true))
+	require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+	done := f.meta(tx)
+	require.False(t, done.Creating)
+	require.True(t, done.Conflicting)
+	require.Equal(t, *tx.TxIDChainHash(), *f.spender(tx).TxID, "the creator's spend stays")
+	f.copies.RequireLaneCopiesAgree(t, "the completed loser")
+}
+
+// failingUnspend is the store with its unspends failing while fail is set.
+type failingUnspend struct {
+	*teranode_aerospike.Store
+	fail bool
+}
+
+func (s *failingUnspend) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
+	if s.fail {
+		return errors.NewStorageError("injected")
+	}
+
+	return s.Store.Unspend(ctx, spends, flagAsLocked...)
+}
+
+// pagedSpending spends the first output of parent in a transaction with pages.
+func pagedSpending(t *testing.T, parent *bt.Tx) *bt.Tx {
+	t.Helper()
+
+	tx := spendingOutputs(t, parent, 1)
+
+	for range pagedOutputs - 1 {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	return tx
+}
+
+// failFinalize runs create with the master write of the finalize of tx failing, which leaves its
+// record creating and finalizing.
+func (f *sweepLosers) failFinalize(tx *bt.Tx, create func() error) {
+	t := f.t
+	t.Helper()
+
+	master := f.key(tx, 0)
+
+	f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			if write, ok := record.(*aerospike.BatchWrite); ok && write.Policy != nil && write.Policy.RecordExistsAction == aerospike.UPDATE_ONLY && write.Key.Equals(master) {
+				return aerospike.ErrNetwork
+			}
+		}
+
+		return f.store.GetClient().BatchOperate(policy, records)
+	})
+
+	err := create()
+
+	f.store.SetBatchOperateFn(nil)
+	require.Error(t, err, "the master write of the finalize failed")
+	f.copies.Add(tx)
+
+	left := f.meta(tx)
+	require.True(t, left.Creating && left.Finalizing, "precondition: creating=%t finalizing=%t", left.Creating, left.Finalizing)
+}
+
+// meta is the stored metadata of tx.
+func (f *sweepLosers) meta(tx *bt.Tx) *meta.Data {
+	f.t.Helper()
+
+	data := &meta.Data{}
+	require.NoError(f.t, f.store.GetMeta(f.t.Context(), tx.TxIDChainHash(), data))
+
+	return data
+}
+
+// spender is what the output the first input of tx spends records, nil for a free one.
+func (f *sweepLosers) spender(tx *bt.Tx) *spend.SpendingData {
+	f.t.Helper()
+
+	spends, err := utxo.GetSpends(tx)
+	require.NoError(f.t, err)
+
+	resp, err := f.store.GetSpend(f.t.Context(), spends[0])
+	require.NoError(f.t, err)
+
+	return resp.SpendingData
+}
+
+// The sweep reads a recent window at lanes, so a claim files an old loser where a later sweep
+// finds and finishes its removal.
+func TestSweepCreatingTxsFinishesAClaimedOldLoserAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2200)
+	ctx := t.Context()
+
+	parent, loser := f.dueLoser(100, 1)
+	f.requireHistoricalSpends(parent, 2100)
+	require.NoError(t, f.store.SetBlockHeight(2100))
+
+	stopped := f.server(f.store)
+	crash := &lanecopies.Crash{Step: "claim", Nth: 1}
+	disarm := crash.Arm(t, f.store)
+
+	stopped.runPrunePhases(ctx, 2100, "stopped")
+	disarm()
+
+	require.True(t, crash.Fired(), "the removal makes the write of step claim")
+	f.copies.RequireLaneCopiesAgree(t, "the claim")
+	f.lapse(loser)
+
+	f.server(f.restarted(2110)).sweepCreatingTxs(ctx, 2110)
+
+	f.copies.RequireLaneCopiesAgree(t, "the sweep")
+	// requireRemoved fails unless both old inputs are freed.
+	f.requireRemoved(parent, loser, false)
+}
+
+// The sweep that rolls back a conflicting record its creator left unfinished at lanes takes the
+// record's name off its parent's list, so that no conflict run later meets a name with no transaction.
+func TestSweepCreatingTxsTakesAConflictingRecordsNameOffAtLanes(t *testing.T) {
+	store, aeroURL, tSettings := newSweepAerospikeStoreAt(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+	ctx := t.Context()
+
+	client, err := util.GetAerospikeClient(ulogger.NewErrorTestLogger(t), aeroURL, tSettings)
+	require.NoError(t, err)
+
+	parent := bt.NewTx()
+	require.NoError(t, parent.From(fmt.Sprintf("%064x", 8000), 0, "51", 5_000_000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(7, 1)))
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 900_000))
+
+	// the creator writes its name and is not heard from again
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		sent := client.Client.BatchOperate(policy, records)
+
+		for _, r := range records {
+			if write, ok := r.(*aerospike.BatchWrite); ok && write.Policy != nil && write.Policy.FilterExpression != nil && write.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
+				return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+			}
+		}
+
+		return sent
+	})
+	_, _, err = store.SpendAndCreate(ctx, child, 100, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+		utxo.WithLanePosition(lane.Pack(7, 2)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 1)}))
+	require.Error(t, err)
+	store.SetBatchOperateFn(nil)
+
+	listed := func() []interface{} {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+		rec, err := client.Get(nil, key, fields.ConflictingChildren.String())
+		require.NoError(t, err)
+
+		names, _ := rec.Bins[fields.ConflictingChildren.String()].([]interface{})
+
+		return names
+	}
+	require.Len(t, listed(), 1, "precondition: the parent names the unfinished record")
+
+	childKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash().CloneBytes())
+	require.NoError(t, err)
+	rec, err := client.Get(nil, childKey, fields.Spenders.String())
+	require.NoError(t, err)
+
+	leases, ok := rec.Bins[fields.Spenders.String()].(map[interface{}]interface{})
+	require.True(t, ok, "precondition: the creator's lease is live")
+
+	for lease := range leases {
+		leases[lease] = int(time.Now().Add(-3 * store.SpendRollbackTimeout()).Unix())
+	}
+
+	require.NoError(t, client.Put(nil, childKey, aerospike.BinMap{fields.Spenders.String(): leases}))
+
+	newSweepServer(t, store).sweepCreatingTxs(ctx, 110)
+
+	md, err := store.Get(ctx, child.TxIDChainHash(), fields.RollingBack)
+	require.NoError(t, err)
+	require.True(t, md.Hold, "the record is a hold")
+	require.Empty(t, listed(), "no name is left")
 }

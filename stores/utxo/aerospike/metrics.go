@@ -78,6 +78,10 @@ var (
 	// deployment on a server build that fails a probe falls back silently otherwise.
 	prometheusAerospikeNativeRouting *prometheus.GaugeVec
 
+	// prometheusAerospikeConflictingTransactions is the size of the list ConflictingTxHashes last
+	// read at utxostore_laneMigration lanes (conflicting_index.go).
+	prometheusAerospikeConflictingTransactions prometheus.Gauge
+
 	prometheusUtxoCreateBatch              prometheus.Histogram
 	prometheusUtxoCreateBatchSize          prometheus.Histogram
 	prometheusUtxoSpendBatch               prometheus.Histogram
@@ -85,14 +89,15 @@ var (
 	prometheusUtxoSpendExpressionLuaRetry  prometheus.Counter
 	prometheusUtxoSpendExpressionLuaRetryN prometheus.Counter
 
-	prometheusTxMetaAerospikeMapGet                   prometheus.Counter
-	prometheusConflictWALFallbackScans                prometheus.Counter
-	prometheusUtxostoreCreate                         prometheus.Counter
-	prometheusTxMetaAerospikeMapErrors                *prometheus.CounterVec
-	prometheusTxMetaAerospikeMapGetMulti              prometheus.Counter
-	prometheusTxMetaAerospikeMapGetMultiN             prometheus.Counter
-	prometheusTxMetaAerospikeMapGetCounterConflicting prometheus.Histogram
-	prometheusTxMetaAerospikeMapGetConflicting        prometheus.Histogram
+	prometheusTxMetaAerospikeMapGet                     prometheus.Counter
+	prometheusConflictWALFallbackScans                  prometheus.Counter
+	prometheusUtxostoreCreate                           prometheus.Counter
+	prometheusTxMetaAerospikeMapErrors                  *prometheus.CounterVec
+	prometheusTxMetaAerospikeMapGetMulti                prometheus.Counter
+	prometheusTxMetaAerospikeMapGetMultiN               prometheus.Counter
+	prometheusTxMetaAerospikeMapGetCounterConflicting   prometheus.Histogram
+	prometheusTxMetaAerospikeMapGetConflicting          prometheus.Histogram
+	prometheusTxMetaAerospikeConflictingChildrenRefused prometheus.Counter
 
 	prometheusTxMetaAerospikeMapSetMinedBatch     prometheus.Counter
 	prometheusTxMetaAerospikeMapSetMinedBatchN    prometheus.Counter
@@ -136,6 +141,14 @@ func _initPrometheusMetrics() {
 			Subsystem: "aerospike",
 			Name:      "unmined_missing_external_skipped",
 			Help:      "Unmined transactions the block assembly scan left out because the external store has no file for them",
+		},
+	)
+	prometheusTxMetaAerospikeConflictingChildrenRefused = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "conflicting_children_refused",
+			Help:      "Parents that refused a conflicting child in their conflictingChildren list for good (record too big, or the bin is not a list); that refusal alone does not stop the child's mark or create",
 		},
 	)
 	prometheusConflictWALFallbackScans = promauto.NewCounter(
@@ -351,6 +364,15 @@ func _initPrometheusMetrics() {
 			Help:      "For replay_protection (spendMulti, spend and addDeletedChildren) and outpoint_only (outpoint-only spends): 1 when sent as a native mod-teranode op, 0 on the UDF or filtered-expression path. For outpoint_only_mode: 1 when the server proved on the UDF that it skips the utxo hash for outpoint-only spends",
 		},
 		[]string{"route"},
+	)
+
+	prometheusAerospikeConflictingTransactions = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "conflicting_transactions",
+			Help:      "Number of transactions in the store that lost a double spend, set at utxostore_laneMigration lanes when block validation reads the list, which happens for a block with already-checked subtrees. It falls when a loser wins or is deleted",
+		},
 	)
 
 	prometheusUtxoSpendAbortInFlight = promauto.NewCounter(

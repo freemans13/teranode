@@ -65,6 +65,19 @@ const (
 	ParentsSampleUnread    Count = "parent copy, sampled: a parent's record could not be read, so it is not checked (INCOMPLETE)"
 )
 
+// What a parent copy stored in part records adds; one that is read whole is judged as above.
+const (
+	ParentsPartsBroken Count = "parent copy: a part record is missing or short (FAULT)"
+	ParentsPartsUnread Count = "parent copy: its part records could not be read, so it is not checked (INCOMPLETE)"
+)
+
+// Aerospike part records, which hold a parent copy too long for its master record.
+const (
+	PartRecords      Count = "part record: holds part of a parent copy"
+	PartOrphan       Count = "part record: orphan, its master record is gone or holds no list in parts"
+	PartMasterUnread Count = "part record: its master could not be read, so it is not compared (INCOMPLETE)"
+)
+
 // What the slot of a spent output holds: the spender's position.
 const (
 	SlotPosition         Count = "spent slot: spender position"
@@ -167,7 +180,7 @@ var faults = map[Count]bool{
 	NumberCopiesDisagree: true, NumberTwoPlaces: true, NumberUnplaced: true, NumberSeededPastTip: true, NumberBinsUnreadable: true, NumberCoinbaseOffMain: true,
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
 	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
-	BlockIDsUnreadable: true,
+	BlockIDsUnreadable: true, ParentsPartsBroken: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -397,7 +410,7 @@ func (t *Tally) own(r Record) Count {
 		return OwnCoinbaseLaneNotCB
 	case l == lane.CoinbaseLane:
 		for _, id := range r.BlockIDs {
-			if lane.CoinbasePosition(t.seededBlock(id, r.Height, r.Own)) == r.Own {
+			if t.seededBelowWalk(id, r.Height, r.Own) || lane.CoinbasePosition(t.seededBlock(id, r.Height, r.Own)) == r.Own {
 				return OwnCoinbaseLane
 			}
 		}
@@ -423,11 +436,16 @@ func (t *Tally) queue(r Record, own Count) {
 	seenZero, seenBelow := false, false
 
 	for _, id := range r.BlockIDs {
+		seeded := id
 		id = t.seededBlock(id, r.Height, r.Own)
 
 		switch {
+		case id == 0 && t.seededBelowWalk(seeded, r.Height, r.Own):
+			seenBelow = true
 		case id == 0:
-			// Seeded. Genesis also has ID 0, and its coinbase cannot be spent, so 0 is never checked.
+			// Seeded, not resolved to a block. Genesis also has ID 0, and its coinbase cannot be spent. A
+			// seeded coinbase in lane 254 is checked against its height's block (seededBlock), or
+			// counted as below the walk.
 			seenZero = true
 		case t.chain.OnMain(id):
 			if own == OwnCoinbaseLane && lane.CoinbasePosition(id) != r.Own {
@@ -472,13 +490,18 @@ func (t *Tally) queue(r Record, own Count) {
 // the main chain on a walk from height 0. A duplicate coinbase (BIP30) names the earlier of its
 // two blocks, so a named block below the coin's own is not a fault. AddCoin has no txid, so this
 // holds for every coinbase coin, not only mainnet's two duplicates (heights 91,842 and 91,880): a
-// wrong position that names an earlier main-chain block is not caught. A value that is not a valid position is neither counted nor queued: the caller counts the
-// value itself. mined is false for a coin that names no block yet; height is the height it names,
+// wrong position that names an earlier main-chain block is not caught for a coin that names a
+// real block ID. A seeded coinbase coin (mined, block ID 0, a height above 0) holds exactly its
+// height's block's position: any other is a fault, so its rule for an earlier block does not
+// apply. A value that is not a valid position is neither counted nor queued: the caller counts
+// the value itself. mined is false for a coin that names no block yet; height is the height it names,
 // which judges a seeded coin (seededBlock).
 func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
 		return
 	}
+
+	seeded := blockID
 
 	if mined {
 		blockID = t.seededBlock(blockID, height, own)
@@ -496,6 +519,18 @@ func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64
 	case !coinbase && l == lane.CoinbaseLane:
 		t.Counts[CoverCoinNotCB]++
 		return
+	case coinbase && l == lane.CoinbaseLane && mined && t.seededBelowWalk(seeded, height, own):
+		t.Counts[CoverCoinSkipped]++
+		return
+	case coinbase && l == lane.CoinbaseLane && mined && seeded == 0 && height > 0:
+		// Only its height's block's own position is right. A height that resolved to no block is above
+		// the tip, or below the walk with a position that cannot be its block's (seededBelowWalk).
+		if blockID == 0 || lane.CoinbasePosition(blockID) != own {
+			t.Counts[CoverCoinCoinbaseWrong]++
+			return
+		}
+
+		target = blockID
 	case coinbase && l == lane.CoinbaseLane:
 		named, ok := t.coinbaseBlock(blockID, mined, position)
 		if !ok {
@@ -543,17 +578,18 @@ func (t *Tally) coinbaseBlock(blockID uint32, mined bool, position uint64) (uint
 	}
 }
 
-// seededBlock is the block a seeded row (block ID 0, which genesis has too) is judged against on a
-// store whose conversion writes positions: the walked main-chain block at the row's height. The
-// conversion numbers such a row in that block and adds the position to its rows. Only lane 254 and
-// 255 positions, the lanes the conversion writes, are judged this way; any other id or position,
-// or a height the walk does not hold, returns id as it is.
+// seededBlock is the block a seeded row (block ID 0, which genesis has too) is judged against: the
+// walked main-chain block at the row's height. A lane 254 position is judged this way on every
+// store, since a seed gives a surviving coinbase its block's position. A lane 255 position is
+// judged this way only where the conversion writes positions (ConversionWrites), which numbers such
+// a row in that block and adds the position to its rows. Any other id or position, or a height the
+// walk does not hold, returns id as it is.
 func (t *Tally) seededBlock(id, height uint32, own uint64) uint32 {
-	if id != 0 || height == 0 || !t.ConversionWrites || !lane.Valid(own) {
+	if id != 0 || height == 0 || !lane.Valid(own) {
 		return id
 	}
 
-	if l := lane.Lane(own); l != lane.BackfillLane && l != lane.CoinbaseLane {
+	if l := lane.Lane(own); l != lane.CoinbaseLane && (l != lane.BackfillLane || !t.ConversionWrites) {
 		return id
 	}
 
@@ -562,6 +598,20 @@ func (t *Tally) seededBlock(id, height uint32, own uint64) uint32 {
 	}
 
 	return id
+}
+
+// seededBelowWalk reports whether a seeded coinbase in lane 254 names a height below the walk
+// (--from-height), whose blocks the walk does not hold, so its position cannot be judged. A
+// position that could not be that block's is not below the walk but wrong: one past any block ID,
+// or one naming a walked block, since every walked block is above the height.
+func (t *Tally) seededBelowWalk(id, height uint32, own uint64) bool {
+	if id != 0 || height == 0 || height >= t.chain.FromHeight || !lane.Valid(own) || lane.Lane(own) != lane.CoinbaseLane {
+		return false
+	}
+
+	_, position := lane.Unpack(own)
+
+	return position <= math.MaxUint32 && !t.chain.OnMain(uint32(position))
 }
 
 // wantPosition adds a position to those the rows of block id must list.
@@ -636,6 +686,14 @@ func (t *Tally) ReadFailed(c Count, err error) {
 	t.noteReadFailure(err)
 }
 
+// ParentPartsUnread is the count of a parent copy whose part records could not be read; it keeps
+// the failed read's error as ReadFailed does.
+func (t *Tally) ParentPartsUnread(err error) Count {
+	t.noteReadFailure(err)
+
+	return ParentsPartsUnread
+}
+
 func (t *Tally) noteReadFailure(err error) {
 	if t.ReadFailure == "" {
 		t.ReadFailure = strings.ReplaceAll(err.Error(), "\n", " ")
@@ -643,7 +701,7 @@ func (t *Tally) noteReadFailure(err error) {
 }
 
 // readFailureCounts are the counts of reads that failed, so of pages and parent copies unchecked.
-var readFailureCounts = []Count{PageMasterUnread, ParentsSampleUnread}
+var readFailureCounts = []Count{PageMasterUnread, ParentsSampleUnread, ParentsPartsUnread, PartMasterUnread}
 
 // IsReadFailure reports whether c counts reads that failed (Incomplete), not records.
 func IsReadFailure(c Count) bool {
@@ -752,6 +810,7 @@ var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane, OwnConversionUnknown,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted, ParentsConversionOut,
 	ParentsNotNeededBodyless, ParentsNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
+	ParentsPartsBroken, ParentsPartsUnread, PartRecords, PartOrphan, PartMasterUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,

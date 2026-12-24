@@ -206,6 +206,10 @@ type Spend struct {
 	// transaction converge on one position (AdoptedLanePosition).
 	SlotLaneHeld bool `json:"-"`
 
+	// Written is true when this call's own write recorded the spend. It is false for a match of an
+	// earlier spend of the same spender, and where the store does not say. Only Aerospike sets it.
+	Written bool `json:"-"`
+
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
 
@@ -244,6 +248,7 @@ func (s *Spend) Clone() *Spend {
 		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
 		SlotLanePosition:        s.SlotLanePosition,
 		SlotLaneHeld:            s.SlotLaneHeld,
+		Written:                 s.Written,
 	}
 
 	if s.TxID != nil {
@@ -368,7 +373,10 @@ type CreateOptions struct {
 	// the first input's slot position when another validator of the same transaction spent first
 	// (AdoptedLanePosition). Without it a named position is pinned.
 	ProposedLanePosition bool
-	IgnoreFlags          IgnoreFlags // spend-phase flags (ignored with CreateOnly)
+	// proposedParentLanes says that ParentLanePositions holds positions a list proposed for parents
+	// it writes, not what the parents' records hold. See WithProposedParentLanePositions.
+	proposedParentLanes bool
+	IgnoreFlags         IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
 	// see WithCaller. It sits after the bools so this struct does not grow.
@@ -387,14 +395,16 @@ type CreateOptions struct {
 	// or a path that reads no parents. Utxoset writes the list beside the inpoints when it holds
 	// one valid position per distinct parent and the row stores inpoints. Aerospike writes its
 	// parentLanePos bin when every entry is valid, without checking the length against the parent
-	// count, and leaves a list too long for the record off. The SQL column is installed and not
-	// written in this build. A store never reads a parent to fill it.
+	// count, and stores a list too long for the record in part records. The SQL column is
+	// installed and not written in this build. Create never reads a parent to fill it. The calls
+	// around it may, for a parent whose spend did not answer its position.
 	ParentLanePositions []uint64
 
 	// SlotMovesOwed is the input indexes whose parent slot names this record's transaction at a
 	// lane position other than the one the create carries, which the create records on the record
 	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
 	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
+	// A store may record a long list as owing every input (OwedSlotMoves.All).
 	// A pointer, so this struct stays in its size class (TestCreateOptionsSize). Only
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32
@@ -475,6 +485,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.SubtreeIdxs = nil
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
+	c.proposedParentLanes = false
 	c.SlotMovesOwed = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
@@ -566,6 +577,15 @@ func WithProposedLanePosition(position uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.LanePosition = position
 		o.ProposedLanePosition = true
+	}
+}
+
+// WithProposedParentLanePositions is WithParentLanePositions for a transaction with a parent in the
+// same list: that parent's position is the one the list proposed, which its record may not hold.
+func WithProposedParentLanePositions(positions []uint64) CreateOption {
+	return func(o *CreateOptions) {
+		o.ParentLanePositions = positions
+		o.proposedParentLanes = true
 	}
 }
 
@@ -754,7 +774,8 @@ type ParentOutput struct {
 	IsCoinbase bool
 	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
 	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
-	// on; it is false otherwise.
+	// on; it is false otherwise. At lanes it does not say that: the caller judges the parent by
+	// LanePosition in the lane index.
 	Unmined bool
 	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
 	// store did not read it.
@@ -894,15 +915,41 @@ type Store interface {
 	DeleteComplete(ctx context.Context, hash *chainhash.Hash) error
 
 	// DeleteCompleteAndUnspend takes back what one submission of a transaction wrote. With created
-	// true it removes the record as DeleteComplete does, then reverses spends, the spends that
-	// submission made. With created false (the submission spent and created nothing) it removes
-	// nothing and reverses the spends only while the store holds no record of the transaction,
-	// because such a record belongs to another submission. A store that can delete and reverse in
-	// one database transaction does so, under the lock every create of the transaction takes, and
-	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
-	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
-	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	// true it removes the record and reverses spends, the spends that submission made. With created
+	// false (the submission spent and created nothing) it removes nothing and reverses the spends
+	// only while the store holds no record of the transaction, because such a record belongs to
+	// another submission. A store that can delete and reverse in one database transaction does so,
+	// under the lock every create of the transaction takes, and then no crash can leave one done
+	// without the other. The Aerospike store claims the record, rolling back, with one conditional
+	// write, reverses the spends and leaves a hold. Both refuse a record that is relied on
+	// (UnwindRefused): marked by MarkBlockSeen, with a spent output, conflicting, mined or no longer
+	// locked; Aerospike also keeps one with pagination records (UnwindKeptLarge). The others run
+	// DeleteCompleteThenUnspend, which reads that the record is gone before it reverses, but cannot
+	// exclude a create that lands between that read and the reversal. A failure is an *UnwindError
+	// naming where the call stopped.
 	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
+
+	// MarkBlockSeen records on each transaction that a block or announced subtree relies on it, so
+	// DeleteCompleteAndUnspend refuses it. missing[i] is true when the store holds no usable record,
+	// or holds one that DeleteCompleteAndUnspend would still take because this call did not mark it.
+	// A store whose DeleteCompleteAndUnspend does not order itself against this call writes nothing
+	// and reports nothing missing.
+	MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) (missing []bool, err error)
+
+	// FinishShedRollback continues the rollback of a shed transaction whose record carries the shed
+	// token attempt (IsShedAttempt): it reverses spends, removes the files of the record and leaves a
+	// hold for the txid. Each write of the record or of an input is sent once, and none starts at or
+	// after the end of the claim or the deadline of ctx, or once ctx is done. A write of the record is
+	// filtered on the claim the call holds. The counter and delete-at-height updates on a parent with
+	// pagination records, which follow an unspend, keep their own retries and waits and are not bounded
+	// by that. A failure keeps the claim. A store that never writes a shed token does nothing.
+	//
+	// While the rollback is open or reversed, spends given must hold a spend of every input of the
+	// transaction: the inputs are recorded as free once the ones given are, and a reversed rollback
+	// given any is opened again, since a submission may have spent an input since the reversal. Use
+	// FinishRollBackCreating there with reversed false, which builds them from the transaction. A hold
+	// may be given any of them. With none given, a reversed rollback or a hold has nothing freed.
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
 	// marking it as rolling back, so no concurrent roll-forward can finalize it. attempt is the
@@ -1116,6 +1163,7 @@ type Store interface {
 	// Uses the unmined_since secondary index to query only transactions with unmined_since set,
 	// and does NOT scan all records. For full consistency checking that scans all records
 	// regardless of unmined_since, see ScanInconsistentUnminedTxs.
+	// Aerospike and utxoset at utxostore_laneMigration=lanes return a configuration error.
 	GetUnminedTxIterator() (UnminedTxIterator, error)
 
 	// ScanInconsistentUnminedTxs returns a lightweight iterator that scans all records
@@ -1128,10 +1176,12 @@ type Store interface {
 	// - Filters server-side for only unmined transactions with unminedSince <= cutoffBlockHeight
 	// - Fetches only the bins needed by the pruner (txID, unminedSince, external, inputs)
 	// This reduces bandwidth by 90-99%+ compared to the full iterator when the mempool is large.
+	// Aerospike and utxoset at utxostore_laneMigration=lanes return a configuration error.
 	GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (UnminedTxIterator, error)
 
 	// QueryOldUnminedTransactions returns transaction hashes for unmined transactions older than the cutoff height.
 	// This method is used by the store-agnostic cleanup implementation.
+	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
 	QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error)
 
 	// PreserveTransactions marks transactions to be preserved from deletion until a specific block height.
@@ -1210,6 +1260,10 @@ type Store interface {
 	GetConflictingChildren(ctx context.Context, txHash chainhash.Hash) ([]chainhash.Hash, error)
 
 	// SetConflicting marks transactions as conflicting or not conflicting and returns the affected spends.
+	// With an error it may still return the spending children of every transaction, and the spends
+	// of those whose parents were updated and whose flag write was not refused (a record already
+	// gone included), so a cascade can go on past a refused record; a caller that stops on error
+	// can ignore them.
 	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 
 	// RemoveFromConflictingChildren removes each child hash from its parent's
@@ -1257,7 +1311,10 @@ type Store interface {
 	// the caller must have judged them unmined by their lane positions. A
 	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
 	// those of locked that a block off the longest chain contains: that block's mine released any
-	// lock the transaction had, so a child may have spent it before this call.
+	// lock the transaction had, so a child may have spent it before this call. Aerospike at lanes
+	// holds no mined state on the record: it locks every transaction given that is stored and not
+	// conflicting, so the caller passes only those the lane index says are unmined, and it
+	// reports no forkMined.
 	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) (locked, forkMined []chainhash.Hash, err error)
 
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /

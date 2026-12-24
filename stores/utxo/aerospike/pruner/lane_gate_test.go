@@ -3,6 +3,7 @@ package pruner
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -242,6 +244,10 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			lanes: lanereader.PruneCannotJudge, reason: lanereader.ReasonCoinbase, fate: fatePush},
 		{name: "conflict loser", bins: aerospike.BinMap{totalExtra: 0, unmined: 3, conflicting: true, lanePos: signed(laneUnminedParent), spent: 0},
 			lanes: lanereader.PruneKeep, reason: lanereader.ReasonConflicting, fate: fateDelete},
+		// Not deleted by key; this service has no RemoveLoser, so it stays with nothing written.
+		{name: "conflict loser at lanes", step: settings.LaneMigrationLanes,
+			bins:  aerospike.BinMap{totalExtra: 0, unmined: 3, conflicting: true, lanePos: signed(laneUnminedParent), spent: 0},
+			lanes: lanereader.PruneDelete, reason: lanereader.ReasonConflicting, fate: fateRetry},
 		{name: "paged parent, page settled", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)}, lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "paged parent, page spender unmined", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
@@ -323,7 +329,9 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 				}
 			}
 
-			verdicts := laneVerdicts(t, lanereader.PruneDelete, c.lanes, c.reason)
+			today := lanereader.PruneDelete
+
+			verdicts := laneVerdicts(t, today, c.lanes, c.reason)
 			pushed := lanePushbacks(t, c.reason, lanereader.PushbackPushed)
 			failed := lanePushbacks(t, c.reason, lanereader.PushbackFailed)
 			behind := lanePushbacks(t, c.reason, lanereader.PushbackIndexBehind)
@@ -341,7 +349,7 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 
 			processed, skipped, err := svc.processRecordChunk(ctx, height, []*aerospike.Result{parent})
 			require.NoError(t, err)
-			require.Equal(t, verdicts+1, laneVerdicts(t, lanereader.PruneDelete, c.lanes, c.reason), "the verdict")
+			require.Equal(t, verdicts+1, laneVerdicts(t, today, c.lanes, c.reason), "the verdict")
 
 			deleted := rec.deleted[string(parent.Record.Key.Digest())]
 			written := rec.written[string(parent.Record.Key.Digest())]
@@ -392,6 +400,122 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			if c.fate == fateBehind {
 				require.Equal(t, behind+1, lanePushbacks(t, c.reason, lanereader.PushbackIndexBehind))
 			}
+		})
+	}
+}
+
+// warnRecorder records the warnings the lane reader logs.
+type warnRecorder struct {
+	ulogger.TestLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.lines = append(w.lines, fmt.Sprintf(format, args...))
+}
+
+func (w *warnRecorder) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return len(w.lines)
+}
+
+// A parent today deletes and the lane rule keeps is a disagreement at shadow, logged. At lanes the
+// gate's verdict is the decision, so nothing is logged, and the verdict is counted all the same.
+func TestLaneGateLogsNoDisagreement(t *testing.T) {
+	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
+
+	for _, tc := range []struct {
+		step      settings.LaneMigration
+		wantLines int
+	}{
+		{settings.LaneMigrationShadow, 1},
+		{settings.LaneMigrationLanes, 0},
+	} {
+		t.Run(string(tc.step), func(t *testing.T) {
+			recorder := &warnRecorder{}
+			lanereader.InstallIndex(recorder, laneIndexForTests(t))
+			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+			svc, _ := gateTestServiceAt(t, tc.step)
+			svc.laneDepth = 288
+
+			verdicts := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+
+			parent := gateRecord(t, svc, "shallow spender "+string(tc.step), 0, aerospike.BinMap{fields.TotalExtraRecs.String(): 0,
+				fields.LanePosition.String(): signed(laneSettledParent), fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneShallow)})
+
+			_, _, err := svc.processRecordChunk(context.Background(), 300, []*aerospike.Result{parent})
+			require.NoError(t, err)
+
+			require.Equal(t, verdicts+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow), "counted as before")
+			require.Equal(t, tc.wantLines, recorder.count())
+		})
+	}
+}
+
+// With defensive mode on, a conflict loser's parent references are cleared before it goes, and it
+// is kept when they cannot be; at lanes it is never deleted by key, only handed to RemoveLoser, and
+// a dry run hands it to nothing. No child is read (the service has no client to read them with).
+func TestLaneGateClearsAConflictLosersParentRefsOnlyToDeleteIt(t *testing.T) {
+	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
+
+	for _, tc := range []struct {
+		name      string
+		step      settings.LaneMigration
+		clear     error
+		clears    int
+		deleted   bool
+		handed    int
+		processed int
+		skipped   int
+		dryRun    bool
+	}{
+		{name: "rows, cleared, deleted", step: settings.LaneMigrationRows, clears: 1, deleted: true, processed: 1},
+		{name: "rows, not cleared, kept", step: settings.LaneMigrationRows, clear: errors.NewServiceError("boom"), clears: 1, skipped: 1},
+		{name: "lanes, removed", step: settings.LaneMigrationLanes, handed: 1, processed: 1},
+		{name: "lanes, dry run", step: settings.LaneMigrationLanes, processed: 1, dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installLaneIndex(t, laneIndexForTests(t))
+
+			svc, rec := gateTestServiceAt(t, tc.step)
+			svc.defensiveEnabled = true
+			svc.verifyChildren = false
+			svc.settings.Pruner.SkipDeletions = tc.dryRun
+
+			var cleared, handed []chainhash.Hash
+
+			svc.removeLoser = func(_ context.Context, h *chainhash.Hash, pos uint64, height uint32) (LoserResult, error) {
+				require.Equal(t, laneUnminedParent, pos)
+				require.Equal(t, uint32(300), height)
+				handed = append(handed, *h)
+
+				return LoserResult{Outcome: LoserRemoved}, nil
+			}
+
+			svc.clearParentRefs = func(_ context.Context, h *chainhash.Hash) error {
+				cleared = append(cleared, *h)
+
+				return tc.clear
+			}
+
+			loser := gateRecord(t, svc, "loser "+tc.name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
+				fields.LanePosition.String(): signed(laneUnminedParent), fields.SpentUtxos.String(): 0})
+
+			processed, skipped, err := svc.processRecordChunk(context.Background(), 300, []*aerospike.Result{loser})
+			require.NoError(t, err)
+			require.Len(t, cleared, tc.clears)
+			require.Len(t, handed, tc.handed)
+			require.Equal(t, tc.deleted, rec.deleted[string(loser.Record.Key.Digest())])
+			require.Empty(t, rec.written, "nothing is pushed back")
+			require.Equal(t, tc.processed, processed)
+			require.Equal(t, tc.skipped, skipped)
 		})
 	}
 }
@@ -684,16 +808,28 @@ func gateOnAerospike(t *testing.T) (*Service, *uaerospike.Client, func(name stri
 func gateOnAerospikeAt(t *testing.T, step settings.LaneMigration) (*Service, *uaerospike.Client, func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key) {
 	t.Helper()
 
+	return gateOnAerospikeWith(t, step, false)
+}
+
+// gateOnAerospikeWith is gateOnAerospikeAt with pruner_utxoDefensiveEnabled set to defensive. It checks
+// that the service gates on the lane rule at rows and lanes only, and installs the lane index at the
+// steps that stamp lane positions.
+func gateOnAerospikeWith(t *testing.T, step settings.LaneMigration, defensive bool) (*Service, *uaerospike.Client, func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key) {
+	t.Helper()
+
 	tSettings := createTestSettings()
 	tSettings.UtxoStore.LaneMigration = step
+	tSettings.Pruner.UTXODefensiveEnabled = defensive
 	tSettings.GlobalBlockHeightRetention = 288
 	tSettings.Pruner.UTXOPartitionQueries = 1
 	tSettings.Pruner.UTXOChunkSize = 1
 
 	service, client, _ := startPrunerService(t, tSettings)
-	require.True(t, service.laneGate, "rows and lanes gate the delete on the lane rule")
+	require.Equal(t, gatesOnLaneRule(step), service.laneGate)
 
-	installLaneIndex(t, laneIndexForTests(t))
+	if step.Stamps() {
+		installLaneIndex(t, laneIndexForTests(t))
+	}
 
 	put := func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key {
 		txID := chainhash.HashH([]byte(name))
@@ -731,20 +867,30 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 	return dah, version
 }
 
-// A real pass at rows, and at lanes where every master keeps unminedSince: settled records, a loser
-// and an orphan page go; an unmined parent and a paged parent with an unmined spender stay, pushed to
-// the pass's height plus the lane depth, a page with the version the query read and a master the next.
+// A real pass at rows, and at lanes with and without defensive mode: settled records and an orphan
+// page go; an unmined parent and a paged parent with an unmined spender stay, pushed to the pass's
+// height plus the lane depth. At rows a conflict loser goes, its page too; at lanes it is handed to
+// RemoveLoser and nothing deletes it by key. At lanes defensive mode's child check is not run.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
-		t.Run(string(step), func(t *testing.T) {
-			service, client, put := gateOnAerospikeAt(t, step)
+	for _, tc := range []struct {
+		step      settings.LaneMigration
+		defensive bool
+	}{
+		{settings.LaneMigrationRows, false},
+		{settings.LaneMigrationLanes, false},
+		{settings.LaneMigrationLanes, true},
+	} {
+		step := tc.step
+
+		t.Run(fmt.Sprintf("%s/defensive=%t", step, tc.defensive), func(t *testing.T) {
+			service, client, put := gateOnAerospikeWith(t, step, tc.defensive)
 
 			signed := func(p uint64) int { return int(lane.ToSigned(p)) }
 
 			lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
 			totalExtra := fields.TotalExtraRecs.String()
 
-			// master is a master's bins, marked unmined at lanes, as once the mined write stops.
+			// master is a master's bins, marked unmined at lanes, as a record an older build wrote.
 			master := func(bins aerospike.BinMap) aerospike.BinMap {
 				if step == settings.LaneMigrationLanes {
 					bins[fields.UnminedSince.String()] = 3
@@ -753,18 +899,42 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 				return bins
 			}
 
-			settled := put("settled", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
+			spentByChild := putUnstableChild(t, client, "settled's child")
+
+			settled := put("settled", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled),
+				fields.Utxos.String(): []interface{}{spentByChild}}))
 			keptMaster := put("kept paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
 			keptPage := put("kept paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)})
 			goneMaster := put("deleted paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
-			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
+			// A page keeps the conflicting flag its create wrote; this master has since won.
+			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled), fields.Conflicting.String(): true})
 			orphan := put("orphan", 1, aerospike.BinMap{spent: 0})
 			unminedParent := put("unmined parent", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)}))
+			// no unminedSince, as an ordinary record at lanes is written
+			bareParent := put("unmined parent without the mark", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)})
 			loser := put("loser", 0, aerospike.BinMap{totalExtra: 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
 				lanePos: signed(laneUnminedParent), spent: 0})
+			loserMaster := put("paged loser", 0, aerospike.BinMap{totalExtra: 1, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
+				lanePos: signed(laneUnminedParent), spent: 0})
+			loserPage := put("paged loser", 1, aerospike.BinMap{spent: 0})
+
+			var (
+				handedLock sync.Mutex
+				handed     int
+			)
+
+			service.removeLoser = func(context.Context, *chainhash.Hash, uint64, uint32) (LoserResult, error) {
+				handedLock.Lock()
+				defer handedLock.Unlock()
+
+				handed++
+
+				return LoserResult{Outcome: LoserUnjudged}, nil
+			}
 
 			pushed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed)
 			parentPushed := lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed)
+			skippedBefore := testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -772,14 +942,30 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			_, err := service.Prune(ctx, 5, "<test-hash>")
 			require.NoError(t, err)
 
-			for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan, "conflict loser": loser} {
+			require.Equal(t, skippedBefore, testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined), "a page's master that has neither bin is still read as present")
+
+			for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan} {
 				exists, eerr := client.Exists(nil, key)
 				require.NoError(t, eerr)
 				require.False(t, exists, name)
 			}
 
+			lanes := step == settings.LaneMigrationLanes
+
+			for name, key := range map[string]*aerospike.Key{"conflict loser": loser, "paged loser": loserMaster, "the paged loser's page": loserPage} {
+				exists, eerr := client.Exists(nil, key)
+				require.NoError(t, eerr)
+				require.Equal(t, lanes, exists, name)
+			}
+
+			if lanes {
+				require.Equal(t, 2, handed, "both losers are handed to RemoveLoser")
+			} else {
+				require.Zero(t, handed)
+			}
+
 			// The master's write bumps its version; its page takes the version the query read, none, so 0.
-			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}, unminedParent: {5 + 288, 1}} {
+			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}, unminedParent: {5 + 288, 1}, bareParent: {5 + 288, 1}} {
 				exists, eerr := client.Exists(nil, name)
 				require.NoError(t, eerr)
 				require.True(t, exists)
@@ -789,12 +975,65 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			}
 
 			require.Equal(t, pushed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed))
-			require.Equal(t, parentPushed+1, lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed))
+			require.Equal(t, parentPushed+2, lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed))
 
 			// Nothing is due at 5 any more.
 			n, err := service.Prune(ctx, 5, "<test-hash>")
 			require.NoError(t, err)
 			require.Zero(t, n)
+		})
+	}
+}
+
+// putUnstableChild writes a child record that defensive mode's child check calls unstable, with
+// unminedSince set and no blockHeights, and returns the utxos bytes of an output it spent.
+func putUnstableChild(t *testing.T, client *uaerospike.Client, name string) []byte {
+	t.Helper()
+
+	child := chainhash.HashH([]byte(name))
+	require.NoError(t, client.Put(aerospike.NewWritePolicy(0, 0), aerospikeKey(t, child), aerospike.BinMap{fields.TxID.String(): child.CloneBytes(), fields.UnminedSince.String(): 3}))
+
+	spentByChild := make([]byte, 2*chainhash.HashSize+4)
+	copy(spentByChild[chainhash.HashSize:], child[:])
+
+	return spentByChild
+}
+
+// aerospikeKey is the key of the record of the transaction txID, its master record.
+func aerospikeKey(t *testing.T, txID chainhash.Hash) *aerospike.Key {
+	t.Helper()
+
+	key, err := aerospike.NewKey("test", "test", uaerospike.CalculateKeySourceInternal(&txID, 0))
+	require.NoError(t, err)
+
+	return key
+}
+
+// Below lanes defensive mode's child check still runs: a settled parent whose spender is a child
+// with no blockHeights is kept, as it is with no lane reader. (At lanes the lane rule decides and
+// deletes it: TestLaneGatePrunesOnAerospike.)
+func TestDefensiveChildCheckStillRunsBelowLanes(t *testing.T) {
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		t.Run(string(step), func(t *testing.T) {
+			service, client, put := gateOnAerospikeWith(t, step, true)
+			require.True(t, service.verifyChildren)
+
+			spentByChild := putUnstableChild(t, client, "child")
+
+			parentKey := put("parent", 0, aerospike.BinMap{
+				fields.TotalExtraRecs.String(): 0, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)), fields.SpentUtxos.String(): 1,
+				fields.SpendingLanePositions.String(): slotPositions(laneSettled), fields.Utxos.String(): []interface{}{spentByChild},
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			_, err := service.Prune(ctx, 5, "<test-hash>")
+			require.NoError(t, err)
+
+			exists, err := client.Exists(nil, parentKey)
+			require.NoError(t, err)
+			require.True(t, exists, "kept for its unstable child")
 		})
 	}
 }

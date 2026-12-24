@@ -140,10 +140,14 @@ type Reader struct {
 
 	// minedPending is the best block while today's mined write of it (setMined) has not finished,
 	// nil otherwise (KindMinedPending). It counts only until its deadline, so a write that failed
-	// stops counting even if the follower cannot read again. now is the clock, a field so a test
-	// can move it.
+	// stops counting even if the follower cannot read again. At lanes (minedWriteStopped) it is
+	// always nil. now is the clock, a field so a test can move it.
 	minedPending atomic.Pointer[minedWait]
 	now          func() time.Time
+	// minedWriteStopped is set once, before the Reader is published, when the node runs at
+	// utxostore_laneMigration lanes: the mined write has stopped, so no block's write is pending and
+	// nothing compares an answer with today's. A Reader built without it behaves as at shadow.
+	minedWriteStopped bool
 
 	// rowsDue are loaded blocks with no rows that may still get some (waitsForRows), by ID with their
 	// hash: ones whose mined_set was false when loaded, since the mined step inserts a block's rows
@@ -187,6 +191,8 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, tSettings.LaneDepth())
+	r.minedWriteStopped = tSettings.UtxoStore.LaneMigration.StopsMinedWrites()
+
 	if warning := tSettings.LaneDepthLowered(); warning != "" && logger != nil {
 		logger.Warnf("[lanereader] %s", warning)
 	}
@@ -400,10 +406,17 @@ type Placement struct {
 // PlaceOnMain answers where the main chain mined lane position pos, from the newest snapshot. It
 // never waits for a load: it is one lookup, for callers on a transaction's hot path.
 func (r *Reader) PlaceOnMain(pos uint64) Placement {
-	p := r.place(r.MainView(), pos)
+	// One snapshot for both answers: between two, a block's rows can arrive and leave a position it
+	// mined as neither mined nor rowless.
+	s := r.Snapshot()
+	if s == nil {
+		return r.place(nil, pos)
+	}
+
+	p := r.place(s.Main(), pos)
 
 	if !p.Mined && p.Unjudged == "" {
-		p.Rowless = r.Snapshot().MainBlocksWithoutRows() > 0
+		p.Rowless = s.MainBlocksWithoutRows() > 0
 	}
 
 	return p
@@ -587,11 +600,13 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 	return best, nil
 }
 
-// noteMinedWrite records whether today's mined write of the best block has finished, reading its
-// mined_set flag every poll: the flag lands after the block is stored, once the mined step has
-// inserted its rows, and a reorg or an invalidation can clear it. A failed read, or a write still
-// unfinished minedWriteLimit after the block was stored, leaves no block pending, so its answers
-// count as they did.
+// noteMinedWrite reads the best block's mined_set flag every poll: the flag lands after the block
+// is stored, once the mined step has inserted its rows, and a reorg or an invalidation can clear
+// it. The flag decides whether the follower reads late rows (rereadRows). It also records whether
+// today's mined write of the best block has finished: a failed read, or a write still unfinished
+// minedWriteLimit after the block was stored, leaves no block pending, so its answers count as they
+// did. At lanes (minedWriteStopped) no block is ever pending and no write is waited for; a failed
+// read is still counted and warned about once a minute.
 func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	_, meta, err := r.source.GetBlockHeader(readCtx, &best)
@@ -611,9 +626,13 @@ func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 		prometheusLaneReaderFollowErrors.Inc()
 
 		if r.warnAMinute("mined_set") {
-			r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so answers from its rows count lanes_only until a read succeeds: %v", best.String(), err)
+			if r.minedWriteStopped {
+				r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so late rows are not read until a read succeeds: %v", best.String(), err)
+			} else {
+				r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so answers from its rows count lanes_only until a read succeeds: %v", best.String(), err)
+			}
 		}
-	case meta.MinedSet:
+	case meta.MinedSet || r.minedWriteStopped:
 		r.minedPending.Store(nil)
 	default:
 		until := time.Unix(int64(meta.Timestamp), 0).Add(minedWriteLimit)

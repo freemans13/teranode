@@ -2919,8 +2919,20 @@ func TestReadMTPsLocked_GuardFiresOnUnpopulatedStore(t *testing.T) {
 func laneShadowValidator(t *testing.T, store utxostore.Store) *Validator {
 	t.Helper()
 
+	return laneValidatorAt(t, store, settings.LaneMigrationShadow)
+}
+
+// laneValidatorAt is parentOutputsValidator at the utxostore_laneMigration step; at lanes it logs
+// to a test logger.
+func laneValidatorAt(t *testing.T, store utxostore.Store, step settings.LaneMigration) *Validator {
+	t.Helper()
+
 	v := parentOutputsValidator(t, store)
-	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	v.settings.UtxoStore.LaneMigration = step
+
+	if step == settings.LaneMigrationLanes {
+		v.logger = ulogger.TestLogger{}
+	}
 
 	return v
 }
@@ -5023,6 +5035,23 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []uint32{tc.want}, heights)
 	}
+
+	// At lanes block assembly gets every parent, marked unmined or not, to judge on its own chain, which
+	// can be behind the main chain. Only a coinbase outside the coinbase lane is left out.
+	spender := parentOutputsChild(t, []chainhash.Hash{{0xc1}, {0xc2}, {0xc3}}, []uint32{0, 0, 0})
+	coinbase := mined(lanetest.UnminedPos, 9)
+	coinbase.IsCoinbase = true
+	answers := map[utxostore.Outpoint]utxostore.ParentOutput{}
+
+	for i, answer := range []utxostore.ParentOutput{mined(lanetest.RowPos, lanetest.RowHeight), unmined(lanetest.UnminedPos), coinbase} {
+		input := spender.Inputs[i]
+		answers[utxostore.Outpoint{TxID: *input.PreviousTxIDChainHash(), Vout: input.PreviousTxOutIndex}] = answer
+	}
+
+	unminedLanes := make([]uint64, len(spender.Inputs))
+	_, _, unminedErr := v.resolveParentOutputs(context.Background(), spender, "tx", answers, make([]uint64, len(spender.Inputs)), unminedLanes, nil, nil)
+	require.NoError(t, unminedErr)
+	require.Equal(t, []uint64{lanetest.RowPos, lanetest.UnminedPos, lane.None}, unminedLanes)
 
 	// A candidate chain the index cannot load fails the resolution, and its judge, shared by every
 	// input of it, is then dropped so the next validation tries the load again.
