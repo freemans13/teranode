@@ -76,6 +76,7 @@ var (
 	prometheusUtxoRecordErrors                prometheus.Counter
 	prometheusUtxoBatchQueryError             prometheus.Counter
 	prometheusUtxoRecordsDeleted              prometheus.Counter
+	prometheusUtxoLosers                      *prometheus.CounterVec
 	prometheusUtxoRecordsDeletedSkipped       prometheus.Counter
 	prometheusUtxoExternalFilesDeleted        prometheus.Counter
 	prometheusUtxoExternalFilesDeletedSkipped prometheus.Counter
@@ -106,6 +107,12 @@ type Options struct {
 	// Set is the Aerospike set to use
 	Set string
 
+	// MaxInlineParentLanePositions is the most parent lane positions the store keeps in a master
+	// record. A longer list is stored in part records (lane_parts.go), so for a record with more
+	// inputs than this, or whose inputs cannot be counted, the pruner reads the master's marker and
+	// deletes the parts. 0 reads it for every external record.
+	MaxInlineParentLanePositions int
+
 	// GetPersistedHeight returns the last block height processed by block persister
 	// Used to coordinate cleanup with block persister progress (can be nil)
 	GetPersistedHeight func() uint32
@@ -114,6 +121,11 @@ type Options struct {
 	// deleted. In defensive mode the pruner calls it for every conflicting record it reaps and
 	// keeps a record whose references could not be cleared.
 	ClearParentRefs func(ctx context.Context, txHash *chainhash.Hash) error
+
+	// RemoveLoser removes the conflict loser txHash, whose position lanePosition the lane rule lets go,
+	// for a pass pruning at height, at utxostore_laneMigration lanes, where no delete batch takes a
+	// loser by key (removeLosers). nil keeps every loser there.
+	RemoveLoser func(ctx context.Context, txHash *chainhash.Hash, lanePosition uint64, height uint32) (LoserResult, error)
 
 	// MoveOwedSlots moves each slot to its spender's own lane position and removes it from the slot
 	// moves the spender's record owes. The lane rule's slot check calls it for a parent it keeps for
@@ -155,6 +167,8 @@ type Service struct {
 	verifyChildren                 bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
 	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
+	removeLoser                    func(ctx context.Context, txHash *chainhash.Hash, lanePosition uint64, height uint32) (LoserResult, error)
+	maxLoserRounds                 int // 0 means maxLoserRounds; see SetMaxLoserRounds
 	defensiveBatchReadSize         int
 	chunkSize                      int
 	chunkGroupLimit                int
@@ -162,6 +176,9 @@ type Service struct {
 	partitionQueries               int     // Number of parallel partition queries (0 = auto-detect)
 	connectionPoolWarningThreshold float64 // Threshold for connection pool auto-adjustment (0.0-1.0)
 	utxoSetTTL                     bool    // Use TTL expiration instead of hard delete
+
+	// maxInlineParentLanes is Options.MaxInlineParentLanePositions.
+	maxInlineParentLanes int
 
 	// Commit level for the pruner's own record removals only. Every write outside the
 	// pruner stays on COMMIT_ALL — see prune_policies.go.
@@ -198,10 +215,11 @@ type Service struct {
 	// pass's wait for the lane index's tip (waitLaneIndex).
 	laneGate           bool
 	laneIndexWaitUntil atomic.Pointer[time.Time]
-	// unminedSinceStale is set at utxostore_laneMigration lanes, where the mined write that clears a
-	// record's unminedSince is to stop, so the bin no longer says a record is unmined:
-	// dropUnminedRecords protects nothing on it, clearUnminedDAH clears nothing, and the lane gate
-	// alone keeps an unmined record. The query and the page-master read do not ask for the bin.
+	// unminedSinceStale is set at utxostore_laneMigration lanes, where only a half-written record
+	// carries unminedSince, besides records an older build wrote, so the bin no longer says which
+	// records are unmined: dropUnminedRecords protects nothing on it, clearUnminedDAH clears nothing,
+	// and the lane gate alone keeps an unmined record. The query and the page-master read do not ask
+	// for the bin.
 	unminedSinceStale bool
 }
 
@@ -255,6 +273,10 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 			Name: "utxo_pruner_batch_query_errors_total",
 			Help: "Total number of Aerospike batch query errors during child verification",
 		})
+		prometheusUtxoLosers = promauto.NewCounterVec(prometheus.CounterOpts{
+			Name: "utxo_pruner_losers_total",
+			Help: "Conflict losers the pruner handled at utxostore_laneMigration lanes, by outcome (removed; mined, a block took its position, pushed back; unjudged, the lane rule cannot say yet or the record changed under the pass; has_child, a listed child has a record; held_output, an output is spent, pushed back when a spender is not a loser; no_body and no_height, pushed back; failed)",
+		}, []string{"outcome"})
 		prometheusUtxoRecordsDeleted = promauto.NewCounter(prometheus.CounterOpts{
 			Name: "utxo_pruner_records_deleted_total",
 			Help: "Total number of UTXO records deleted during pruning (updated incrementally)",
@@ -325,6 +347,8 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		verifyChildren:                 verifyChildren,
 		clearParentRefs:                opts.ClearParentRefs,
 		moveOwedSlots:                  opts.MoveOwedSlots,
+		maxInlineParentLanes:           opts.MaxInlineParentLanePositions,
+		removeLoser:                    opts.RemoveLoser,
 		defensiveBatchReadSize:         settings.Pruner.UTXODefensiveBatchReadSize,
 		chunkSize:                      settings.Pruner.UTXOChunkSize,
 		chunkGroupLimit:                settings.Pruner.UTXOChunkGroupLimit,
@@ -917,7 +941,14 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	chunk, _, clears := s.dropUnminedRecords(chunk, s.laneGate)
 	s.clearUnminedDAH(ctx, clears)
 
-	if len(chunk) == 0 {
+	// At lanes a conflict loser goes only through removeLosers, children first, never by key.
+	var losers []conflictLoser
+
+	if s.unminedSinceStale && lanes != nil {
+		chunk, losers = lanes.takeLosers(chunk)
+	}
+
+	if len(chunk) == 0 && len(losers) == 0 {
 		if s.laneGate {
 			lanes.gate(ctx, nil)
 			lanes.finish()
@@ -1124,6 +1155,19 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 				fileType = fileformat.FileTypeTx
 			}
 
+			// Only a record with more parents than the master holds has its list in parts, and it has
+			// at least as many inputs. The parts go first: a part that stays keeps the master for the
+			// next pass.
+			if (len(inputs) == 0 || len(inputs) > s.maxInlineParentLanes) && !s.settings.Pruner.SkipDeletions {
+				if err := s.deleteParentLaneParts(ctx, rec.Record.Key, txHash); err != nil {
+					s.logger.Warnf("tx %s kept: the parts of its parent lane positions could not be deleted: %v", txHash.String(), err)
+
+					skippedCount++
+
+					continue
+				}
+			}
+
 			allExternalFiles = append(allExternalFiles, &externalFileInfo{
 				txHash:    txHash,
 				fileType:  fileType,
@@ -1157,6 +1201,12 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 		lanes.abandon()
 
 		return 0, 0, err
+	}
+
+	if len(losers) > 0 {
+		removed, kept := lanes.removeLosers(ctx, losers)
+		processedCount += removed
+		skippedCount += kept
 	}
 
 	if s.laneGate {
@@ -1245,10 +1295,10 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 // too, with no write and not counted: it goes only with its master's delete, which takes its pages by
 // key, so a master the lane rule keeps never loses a page.
 //
-// At lanes (unminedSinceStale) a record keeps the unminedSince its create wrote once the mined
-// write stops, so nothing is protected on it and nothing returned for clearUnminedDAH: the lane
-// gate keeps an unmined record and pushes its delete height back, where a clear here would erase
-// the height its last spend set.
+// At lanes (unminedSinceStale) only a half-written record carries unminedSince, besides records an
+// older build wrote, which keep it though mined, so nothing is protected on it and nothing returned
+// for clearUnminedDAH: the lane gate keeps an unmined record and pushes its delete height back, where
+// a clear here would erase the height its last spend set.
 func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster bool) ([]*aerospike.Result, int, []*dahClear) {
 	isProtected := func(bins aerospike.BinMap) bool {
 		if s.unminedSinceStale {

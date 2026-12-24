@@ -206,10 +206,27 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		}
 
 		if md.RollingBack && md.Reversed {
-			if err = s.utxoStore.EndCreateFirstRollback(ctx, &hash, md.Attempt); err != nil {
+			ended := true
+
+			// The rollback of a shed transaction is ended only under its claim, and not by this call
+			// while another holder has it.
+			if utxo.IsShedAttempt(md.Attempt) {
+				var step utxo.ShedRollbackStep
+
+				step, err = s.utxoStore.FinishShedRollback(ctx, &hash, md.Attempt, nil)
+				ended = step == utxo.ShedRollbackCleaned
+			} else {
+				err = s.utxoStore.EndCreateFirstRollback(ctx, &hash, md.Attempt)
+			}
+
+			if err != nil {
 				s.logger.Errorf("[pruner][creating-sweep][%d] ending the reversed rollback of %s failed, will retry next block: %v", blockHeight, hash, err)
 				prunerCreatingSweepFailures.Inc()
 
+				return nil
+			}
+
+			if !ended {
 				return nil
 			}
 
@@ -953,20 +970,30 @@ func (s *Server) mayBeMined(position uint64) bool {
 	return mined || (!judged && lane.Valid(position))
 }
 
-// unminedParentLanePositions is what the validator hands block assembly for its running cap
-// (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents whose
-// record is still marked unmined, in TxInpoints parent order, zero for the others, or nil when there
-// is none. Without it block assembly cannot hold a child of a parent that is over the cap. A parent
-// that is gone counts as mined; a parent that cannot be read, or reads unmined with no valid lane
-// position, fails the call.
+// unminedParentLanePositions is what the sweep hands block assembly for its running cap
+// (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents that
+// block assembly is to judge, in TxInpoints parent order, zero for the others, or nil when there is
+// none. Below lanes those are the parents whose records carry the unmined mark. At lanes the mark does
+// not say what is mined, so they are all the parents that still have a record, mined or not, but a
+// coinbase outside the coinbase lane: the mined step lists none, so block assembly would hold the
+// child of a mined one. It holds a child only of a parent over the cap that it does not find mined on
+// its own chain, and cannot without the list. A parent that is gone counts as mined; a parent that
+// cannot be read, or is named with no valid lane position, fails the call.
 func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) ([]uint64, error) {
 	if s.settings == nil || !s.settings.UtxoStore.LaneStrict() || len(inpoints.ParentTxHashes) == 0 {
 		return nil, nil
 	}
 
+	atLanes := s.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+
+	parentFields := []fields.FieldName{fields.UnminedSince, fields.LanePosition}
+	if atLanes {
+		parentFields = []fields.FieldName{fields.LanePosition, fields.IsCoinbase}
+	}
+
 	reads := make([]*utxo.UnresolvedMetaData, len(inpoints.ParentTxHashes))
 	for i, parent := range inpoints.ParentTxHashes {
-		reads[i] = &utxo.UnresolvedMetaData{Hash: parent, Idx: i, Fields: []fields.FieldName{fields.UnminedSince, fields.LanePosition}}
+		reads[i] = &utxo.UnresolvedMetaData{Hash: parent, Idx: i, Fields: parentFields}
 	}
 
 	// A transaction can have more distinct parents than Aerospike takes in one batch.
@@ -976,7 +1003,7 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 			return nil, err
 		}
 
-		if err := s.utxoStore.BatchDecorate(ctx, chunk, fields.UnminedSince, fields.LanePosition); err != nil {
+		if err := s.utxoStore.BatchDecorate(ctx, chunk, parentFields...); err != nil {
 			return nil, err
 		}
 	}
@@ -991,11 +1018,16 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 			return nil, errors.NewProcessingError("parent %s", r.Hash, r.Err)
 		case r.Data == nil:
 			return nil, errors.NewProcessingError("parent %s read returned no record", r.Hash)
-		case r.Data.UnminedSince == 0:
+		}
+
+		switch {
+		case !atLanes && r.Data.UnminedSince == 0:
+			continue
+		case atLanes && lanereader.UnjudgedCoinbase(r.Data.IsCoinbase, r.Data.LanePosition):
 			continue
 		case !lane.Valid(r.Data.LanePosition):
 			// strict lane input: block assembly could not hold a child of this parent without it
-			return nil, errors.NewProcessingError("parent %s is unmined with no valid lane position", r.Hash)
+			return nil, errors.NewProcessingError("parent %s has no valid lane position", r.Hash)
 		}
 
 		if positions == nil {

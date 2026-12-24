@@ -495,6 +495,17 @@ type Store interface {
 	// many positions the lane's rows listed before and after; a union that adds nothing writes nothing.
 	AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (before, after uint64, err error)
 
+	// WriteLaneMapBatch writes the map rows of many blocks in one transaction: every block's rows go in or
+	// none do. In lane.RowsInsert mode each block is as InsertLaneMapRows leaves it, in lane.RowsUnion mode
+	// as AddLaneMapPositions leaves each lane given, with these exceptions: a block given no rows is skipped,
+	// and its stored rows are not checked; union mode keeps the given rows' tags in a lane that held nothing,
+	// and refuses to rebuild a lane that holds or is given a seeded range row. It takes at most
+	// lane.MaxRowsBatch blocks, each once, and returns how many it wrote to. A late block's rows delete
+	// floors and move the late-rows count as the single-block calls do, the count by one for the whole
+	// batch. Calls running at once should hold at most 4,000 blocks between them: each block holds one of
+	// PostgreSQL's shared locks until the commit, and the default lock table holds 6,400 for everything.
+	WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (changed int, err error)
+
 	// LaneMapRows returns one block's map rows, checked, by lane and first position.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 
@@ -533,9 +544,9 @@ type Store interface {
 	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
 
 	// LaneCap returns where block assembly's restart window starts for a reload against target with
-	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it (a seed's grant,
-	// lane.SeedHolderPrefix, is never read), the lanes whose hand-outs could not be read, and where
-	// utxoset's scan starts. A nil target leaves the scan at height.
+	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it and by when its
+	// leases closed (a seed's grant, lane.SeedHolderPrefix, is never read), the lanes whose hand-outs
+	// could not be read, and where utxoset's scan starts. A nil target leaves the scan at height.
 	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 
 	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false

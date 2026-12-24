@@ -149,6 +149,25 @@ func IsEndedConflicting(err error) bool {
 	return hasErrorData(err, endedConflictingKey)
 }
 
+// unfinishedLoserKey is the error-data key markUnfinishedLoser sets.
+const unfinishedLoserKey = "unfinishedLoser"
+
+// markUnfinishedLoser marks err as the refusal of rollForwardCreating to complete an unfinished
+// conflicting record, which is only ever rolled back. It returns err.
+func markUnfinishedLoser(err *errors.Error) *errors.Error {
+	if err != nil {
+		err.SetData(unfinishedLoserKey, true)
+	}
+
+	return err
+}
+
+// isUnfinishedLoser reports whether an error carries the markUnfinishedLoser marker anywhere in its
+// chain.
+func isUnfinishedLoser(err error) bool {
+	return hasErrorData(err, unfinishedLoserKey)
+}
+
 // spendLeaseLiveKey is the error-data key MarkSpendLeaseLive sets.
 const spendLeaseLiveKey = "spendLeaseLive"
 
@@ -276,6 +295,9 @@ type SequentialStore interface {
 	// Store.TakeRollbackHold.
 	TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
 	ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
+	// FinishShedRollback takes their place for the rollback of a shed transaction; see
+	// Store.FinishShedRollback.
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 	// TakeSpendLease, ReleaseSpendLease and SpendLeasesLive fence a spend of a creating record's
 	// inputs against the rollback of the record; see Store.TakeSpendLease.
 	TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error)
@@ -391,6 +413,12 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		return nil, nil, errors.NewInvalidArgumentError("SpendAndCreate: WithCreating is managed by the create-first path and must not be passed by callers")
 	}
 
+	// A caller's bad list of the parents' positions is refused first, for every call shape.
+	strict, ok := findIn[LaneStrictStore](s)
+	if err = CheckParentLanePositionList(ok && strict.LaneStrict(), tx, options.ParentLanePositions); err != nil {
+		return nil, nil, err
+	}
+
 	// Under strict lane input a parent without a lane position is a fault. The parents are read
 	// before anything is taken or spent, so a refusal writes nothing and a repeat meets it again.
 	var parentLanes map[chainhash.Hash]uint64
@@ -451,13 +479,21 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		spender = options.LanePosition
 	}
 
+	// A netted list's copy holds the positions the list proposed, not what its parents hold.
+	proposedList := options.proposedParentLanes && len(options.ParentLanePositions) > 0
+
 	// Create-first ordering (create tentative → spend → finalize) applies only to the
 	// combined path. Single-phase callers (CreateOnly / SpendOnly, e.g. coinbase, seeding,
 	// reorg/conflict helpers) keep the direct behaviour — there is nothing to sequence.
 	if createFirst && !options.CreateOnly && !options.SpendOnly {
 		blockContext := options.IgnoreFlags.IgnoreLocked || len(options.MinedBlockInfos) > 0
 
-		md, spends, err := sequentialCreateFirst(ctx, logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, spender, takenPosition{taker: taker, position: taken, caller: options.Caller}, opts...)
+		// The strict read answered every parent (checkParentLanes), so the create carries the list.
+		if list := parentListFrom(tx, parentLanes); list != nil {
+			opts = append(opts[:len(opts):len(opts)], WithParentLanePositions(list))
+		}
+
+		md, spends, err := sequentialCreateFirst(ctx, logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, spender, takenPosition{taker: taker, position: taken, caller: options.Caller}, proposedList, opts...)
 
 		fillSpendLanes(spends, parentLanes)
 
@@ -503,6 +539,9 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			// moves are the slots that name the transaction at a position other than the one this
 			// round's create carries, which the create records as owed; nil with no race.
 			moves []SlotLaneRewrite
+			// listErr is why this round's create must not run: its list of its parents' positions
+			// could not be built.
+			listErr error
 		)
 
 		createOpts := opts
@@ -580,13 +619,17 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 				moves = AppendSlotLaneRewrites(nil, spends, proposed, spender)
 			}
 
-			// The child's copy of its parents' lane positions, from what its spends answered, when the
-			// caller brought none: the bulk paths spend parents they never read. A spend that carried no
-			// spender position asked for none, so lane positions off changes nothing here.
-			if spender != lane.None && options.ParentLanePositions == nil {
-				if parents := SpendLanePositions(tx, spends); parents != nil {
-					opts = append(opts[:len(opts):len(opts)], WithParentLanePositions(parents))
-				}
+			// The child's copy of its parents' lane positions, from what this round's spends answered,
+			// when the caller brought none, as the bulk paths spend parents they never read, or brought
+			// a list's proposals. A spend that carried no spender position asked for none, so lane
+			// positions off changes nothing here.
+			var parents []uint64
+
+			switch {
+			case proposedList:
+				parents, listErr = listInPlaceOfProposals(ctx, logger, s, tx, spends)
+			case spender != lane.None && options.ParentLanePositions == nil:
+				parents = SpendLanePositions(tx, spends)
 			}
 
 			// The create records the slots it leaves to move on its own record, so a pod that dies
@@ -597,12 +640,23 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 				createOpts = append(opts[:len(opts):len(opts)], WithSlotMovesOwed(SlotMoveInputs(moves)))
 			}
 
+			if parents != nil {
+				createOpts = append(createOpts[:len(createOpts):len(createOpts)], WithParentLanePositions(parents))
+			}
+
 			// crash-consistency seam: parents spent, child record not yet created.
 			// Inside the spend branch so create-only calls never fire it.
 			failpoint.Inject(failpoint.UTXOSpendBeforeCreate)
 		}
 
-		md, err := s.Create(ctx, tx, blockHeight, createOpts...)
+		var md *meta.Data
+
+		// A list that could not be built ends the call as a Create of unknown outcome does.
+		err := listErr
+		if err == nil {
+			md, err = s.Create(ctx, tx, blockHeight, createOpts...)
+		}
+
 		if err == nil {
 			if adoptedAway {
 				taker.BurnLanePosition(options.Caller, LaneBurnAdopted)
@@ -802,12 +856,50 @@ func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s Seque
 		return nil, true, err
 	}
 
-	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil)
+	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil, nil)
+	if isUnfinishedLoser(err) {
+		// The call does not go round after the rollback: a spend alone would spend inputs for a txid
+		// that holds only a hold. The create of the caller's retry clears the hold.
+		if _, rbErr := rollBackUnfinishedLoser(ctx, logger, s, tx, existing.Attempt, blockHeight); rbErr != nil {
+			return nil, true, rbErr
+		}
+
+		err = unfinishedLoserRetry(err)
+	}
+
 	if err == nil {
 		respend.follow(ctx, logger)
 	}
 
 	return spends, true, err
+}
+
+// unfinishedLoserRetry is the refusal of rollForwardCreating as a call that only passes it on
+// returns it: a storage error with the text of the refusal only, so that nothing above reads a
+// verdict on the transaction in it.
+func unfinishedLoserRetry(err error) error {
+	return errors.NewStorageError("SpendAndCreate: the stored transaction is not decided, retry: %s", err.Error())
+}
+
+// rollBackUnfinishedLoser rolls back the unfinished conflicting record that rollForwardCreating
+// refused, by the rule of SettleTentativeInTheWay: only when no spender of its attempt holds a live
+// lease. ended reports that this call left a hold in the record's place.
+func rollBackUnfinishedLoser(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, attempt []byte, blockHeight uint32) (ended bool, err error) {
+	hash := tx.TxIDChainHash()
+
+	live, err := s.SpendLeasesLive(ctx, hash, attempt)
+	if err != nil || live {
+		return false, err
+	}
+
+	logger.Warnf("SpendAndCreate: rolling back the unfinished conflicting record of %s", hash.String())
+
+	ended, err = rollBackCreating(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, attempt)
+	if err != nil {
+		return false, errors.NewStorageError("SpendAndCreate: rolling back the unfinished conflicting record of %s failed, it is left for a retry: %s", hash.String(), err.Error())
+	}
+
+	return ended, nil
 }
 
 // recordRespend is the re-spend of a roll-forward by a call that holds the store. It carries the
@@ -893,6 +985,8 @@ type rollbackInTheWay struct {
 	// carried holds the spends of an earlier round that may still be in effect: the round ended
 	// with the record out of the way, and the call went around to spend and create again.
 	carried []*Spend
+	// rolledBack says the call has rolled an unfinished conflicting record back, which it does once.
+	rolledBack bool
 	// txidSupplied says the caller named the txid. With WithTXID the transaction may not hash to
 	// it, or hash at all, as the seeder's does not; the call then finishes no rollback from it and
 	// leaves that to the sweep, which reads the transaction of the record. A call of a
@@ -963,7 +1057,9 @@ const (
 // A create-only call made no spend: it creates again over a hold it may clear and otherwise
 // returns existsErr. In block context it first finishes a rollback that its owner left open
 // (FinishRollBackCreating), which leaves a hold it then clears, so a block does not wait for the
-// pruner sweep with the create-first order on or off.
+// pruner sweep with the create-first order on or off. A call that spends does the same, waiting
+// while another holder is at work, and then spends again before it creates: the finish reversed its
+// spends too.
 func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext, createOnly bool, spends []*Spend, existsErr error) (bool, []*Spend, error) {
 
 	// The read runs under a context of its own: a caller whose context ended during the round
@@ -977,7 +1073,12 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 
 	switch {
 	case getErr == nil && existing.Creating && !existing.RollingBack && !createOnly:
-		return false, spends, r.rollForward(ctx, logger, s, tx, blockHeight, ignoreFlags, existing.Attempt, spends, existsErr)
+		again, rfErr := r.rollForward(ctx, logger, s, tx, blockHeight, ignoreFlags, existing.Attempt, spends, existsErr)
+		if again {
+			return true, nil, nil
+		}
+
+		return false, spends, rfErr
 	case errors.Is(getErr, errors.ErrTxNotFound), getErr == nil && !existing.RollingBack:
 		return false, spends, existsErr
 	case getErr != nil:
@@ -1031,11 +1132,21 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 		return false, spends, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and is not a stored transaction; retry after it completes", hash.String())
 	}
 
+	if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 && (!r.txidSupplied || hashesTo(tx, hash)) {
+		if r.finishAbandoned(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, hash, existing, clearHold) {
+			r.carried = spends
+
+			return true, nil, nil
+		}
+
+		expired = !time.Now().Before(r.deadline)
+	}
+
 	if expired {
 		return false, spends, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and the spends of this call could not be reversed under its hold within twice the rollback bound; they are left in place", hash.String())
 	}
 
-	outcome, err := r.settle(ctx, logger, s, hash, spends, clearHold)
+	outcome, err := r.settle(ctx, logger, s, tx, hash, spends, clearHold)
 
 	switch outcome {
 	case rollbackGone, rollbackHoldCleared:
@@ -1051,6 +1162,50 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 	}
 }
 
+// finishAbandoned finishes the open rollback at hash and clears the hold it leaves, for a create in
+// block context, and reports whether it did both. While another holder is at work it looks again,
+// with the waits of settle, until the deadline. It gives up when the record is no longer an open
+// rollback or the finish fails.
+func (r *rollbackInTheWay) finishAbandoned(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, existing *meta.Data, clearHold func() bool) bool {
+	wait := time.Duration(0)
+
+	for {
+		// The call spent, so the rollback of a shed transaction is opened again if it was reversed.
+		finished, err := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, existing.Reversed && !IsShedAttempt(existing.Attempt))
+		if err != nil {
+			logger.Warnf("SpendAndCreate: finishing the open rollback of %s failed: %v", hash.String(), err)
+
+			return false
+		}
+
+		if finished {
+			return clearHold()
+		}
+
+		if !time.Now().Before(r.deadline) {
+			return false
+		}
+
+		wait = min(max(wait*2, leasePollMin), holdPollMax)
+
+		timer := time.NewTimer(wait)
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return false
+		case <-timer.C:
+		}
+
+		existing = &meta.Data{}
+
+		if getErr := s.GetMeta(ctx, hash, existing); getErr != nil || !existing.RollingBack || existing.Hold || len(existing.Attempt) == 0 {
+			return false
+		}
+	}
+}
+
 // rollForward completes the creating record that a spend-first create found, with the rule the
 // create-first path and the sweep use, under this call's ignore flags. The returned error is
 // ErrTxExists marked as rolled forward when this call finalized the record, which tells the caller
@@ -1058,24 +1213,47 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 // otherwise the error of the roll-forward, which does not carry ErrTxExists, so a caller never reads
 // a record that is still creating as a stored transaction. The spends of this call stay in place in
 // every case: they are the spends of the record.
-func (r *rollbackInTheWay) rollForward(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, attempt []byte, spends []*Spend, existsErr error) error {
+//
+// The exception is an unfinished conflicting record, which is rolled back instead, once: again then
+// reports that the caller must run its spend and its create once more, since the rollback reversed
+// the spends of this call too.
+func (r *rollbackInTheWay) rollForward(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, attempt []byte, spends []*Spend, existsErr error) (again bool, err error) {
 	respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: ignoreFlags, fallback: lane.None}
 	if err := respend.read(ctx); err != nil {
-		return err
+		return false, err
 	}
 
-	_, completed, err := rollForwardCreating(ctx, logger, s, tx, attempt, respend.spend, nil)
+	_, completed, err := rollForwardCreating(ctx, logger, s, tx, attempt, respend.spend, func(rCtx context.Context) error {
+		return reverseCallSpends(rCtx, logger, s, tx.TxIDChainHash(), spends)
+	}, nil)
+	if isUnfinishedLoser(err) && !r.rolledBack {
+		ended, rbErr := rollBackUnfinishedLoser(ctx, logger, s, tx, attempt, blockHeight)
+		if rbErr != nil {
+			return false, rbErr
+		}
+
+		if ended {
+			r.rolledBack, r.carried = true, nil
+
+			return true, nil
+		}
+	}
+
+	if isUnfinishedLoser(err) {
+		return false, unfinishedLoserRetry(err)
+	}
+
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	respend.follow(ctx, logger)
 
 	if !completed {
-		return existsErr
+		return false, existsErr
 	}
 
-	return MarkRolledForward(errors.NewTxExistsError("SpendAndCreate: tx %s was creating and has been rolled forward", tx.TxIDChainHash().String()))
+	return false, MarkRolledForward(errors.NewTxExistsError("SpendAndCreate: tx %s was creating and has been rolled forward", tx.TxIDChainHash().String()))
 }
 
 // reverseCarried runs when the spend of a later round failed. The spends of the earlier round are
@@ -1131,7 +1309,7 @@ func (r *rollbackInTheWay) reverseCarried(ctx context.Context, logger ulogger.Lo
 	wait := claimRetryBackoffBase
 
 	for {
-		outcome, err := r.settle(WithReversalCallHeight(rbCtx, blockHeight), logger, s, hash, r.carried, nil)
+		outcome, err := r.settle(WithReversalCallHeight(rbCtx, blockHeight), logger, s, tx, hash, r.carried, nil)
 
 		// step is the step that failed with nothing written, and so is tried again.
 		step := "the look at the txid"
@@ -1223,10 +1401,15 @@ func claimAndRollBack(ctx context.Context, logger ulogger.Logger, s SequentialSt
 //     it. The reversal tolerates an input that is not spent by this txid, because the owner of the
 //     rollback may have reversed it already.
 //
+// The rollback of a shed transaction is claimed and acted on under its claim. An open or reversed one
+// is first finished to a hold with every input of tx (FinishRollBackCreating), which frees the spends
+// of this call with them; where tx does not hash to a supplied txid the call leaves it and waits. A
+// hold has the spends of this call freed by FinishShedRollback. A failure keeps the claim.
+//
 // While the hold is taken by the owner of the rollback, its cleanup or another holder, the call
 // looks again, at a slower pace than a lease poll, until the deadline. Each of those ends within
 // the rollback bound, and then the record is a hold that is free, or it is gone.
-func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s SequentialStore, hash *chainhash.Hash, spends []*Spend, clear func() bool) (besideRollback, error) {
+func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, spends []*Spend, clear func() bool) (besideRollback, error) {
 	wait := time.Duration(0)
 
 	for {
@@ -1247,21 +1430,46 @@ func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s 
 			return rollbackHoldCleared, nil
 		}
 
-		took, takeErr := s.TakeRollbackHold(ctx, hash, existing.Attempt)
-		if takeErr != nil {
-			return rollbackUndecided, takeErr
-		}
+		if IsShedAttempt(existing.Attempt) {
+			switch {
+			case existing.Hold:
+				step, finishErr := finishShedRollbackDetached(ctx, logger, s, hash, existing.Attempt, spends)
+				if finishErr != nil {
+					return rollbackUndecided, finishErr
+				}
 
-		if took {
-			unspendErr := unspendDetached(WithReversedRecord(ctx, hash), logger, tolerantReverser{s}, spends)
+				// Every step that was taken freed the spends given.
+				if step != ShedRollbackBusy {
+					return rollbackReversed, nil
+				}
+			case !r.txidSupplied || hashesTo(tx, hash):
+				finished, finishErr := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, false)
+				if finishErr != nil {
+					return rollbackUndecided, finishErr
+				}
 
-			releaseRollbackHold(ctx, logger, s, hash, existing.Attempt)
-
-			if unspendErr != nil {
-				return rollbackUndecided, unspendErr
+				if finished {
+					// Every input of tx is free, the ones this call spent among them.
+					return rollbackReversed, nil
+				}
+			}
+		} else {
+			took, takeErr := s.TakeRollbackHold(ctx, hash, existing.Attempt)
+			if takeErr != nil {
+				return rollbackUndecided, takeErr
 			}
 
-			return rollbackReversed, nil
+			if took {
+				unspendErr := unspendDetached(WithReversedRecord(ctx, hash), logger, tolerantReverser{s}, spends)
+
+				releaseRollbackHold(ctx, logger, s, hash, existing.Attempt)
+
+				if unspendErr != nil {
+					return rollbackUndecided, unspendErr
+				}
+
+				return rollbackReversed, nil
+			}
 		}
 
 		if !time.Now().Before(r.deadline) {
@@ -1492,6 +1700,7 @@ type CreatingRollbackFinisher interface {
 	ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
 	EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
 	SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 }
 
 // FinishRollBackCreating completes a rollback that its owner left marked: the owner crashed, or
@@ -1506,9 +1715,31 @@ type CreatingRollbackFinisher interface {
 // nothing, when the take fails (the record is gone, owned by another attempt, busy or already
 // reversed) or a lease is still live: a spend of the attempt may still land, and the caller tries
 // again later. The pruner sweep calls it, and so does a create-first SpendAndCreate that finds the
-// record in its way.
+// record in its way, a spend-first one in block context, and, for the rollback of a shed transaction,
+// settle.
+//
+// The rollback of a shed transaction is finished by the store's FinishShedRollback, which claims it
+// by itself. No spend lease can be live on it: the claim of the record required none, and none can
+// start on a record that is rolling back. With reversed set it is given no spends. A caller that spent
+// an input, which must be freed, passes false for a shed attempt: the rollback is then opened again.
 func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s CreatingRollbackFinisher, tx *bt.Tx, attempt []byte, reversed bool) (bool, error) {
 	hash := tx.TxIDChainHash()
+
+	if IsShedAttempt(attempt) {
+		var inputs []*Spend
+
+		if !reversed {
+			var err error
+
+			if inputs, err = inputSpends(tx); err != nil {
+				return false, err
+			}
+		}
+
+		step, err := finishShedRollbackDetached(ctx, logger, s, hash, attempt, inputs)
+
+		return step == ShedRollbackReversed || step == ShedRollbackCleaned, err
+	}
 
 	if !reversed {
 		took, err := s.TakeRollbackHold(ctx, hash, attempt)
@@ -1547,6 +1778,24 @@ func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s Creati
 	}
 
 	return true, nil
+}
+
+// finishShedRollbackDetached runs FinishShedRollback under rollbackContext. A context error from it is
+// therefore not the caller's: the rollback ran out of its own time or its claim ended. The retry
+// predicate refuses an error that holds one, matched by its text too, so it is replaced with a storage
+// error and its text goes to the log.
+func finishShedRollbackDetached(ctx context.Context, logger ulogger.Logger, s CreatingRollbackFinisher, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error) {
+	rbCtx, cancel := rollbackContext(ctx, s)
+	defer cancel()
+
+	step, err := s.FinishShedRollback(rbCtx, hash, attempt, spends)
+	if errors.IsContextError(err) {
+		logger.Errorf("the rollback of the shed transaction %s did not finish within its bound: %v", hash.String(), err)
+
+		return step, errors.NewStorageError("the rollback of the shed transaction %s did not finish in time, it is left for a later pass", hash.String())
+	}
+
+	return step, err
 }
 
 // leasePollMin and leasePollMax bound the wait between two tries of a write that a live spend
@@ -1688,6 +1937,8 @@ func releaseRollbackHold(ctx context.Context, logger ulogger.Logger, s rollbackH
 //     #1214 shape), and every rejected double-spend would leave a durable record. The per-input
 //     spends and the error are returned, with nil meta, so the caller can classify them. If the
 //     rollback fails, the returned error wraps both failures.
+//   - At lanes the record's list of its parents' positions cannot be made right after successful
+//     spends (correctCreatedParentList): as a failed finalize, without one being sent.
 //   - FinalizeTransaction fails after successful spends: it is retried up to 3 times with
 //     exponential backoff under a detached context. It clears only the record this call created,
 //     identified by the token Create returned. If every attempt fails, return an
@@ -1701,7 +1952,7 @@ func releaseRollbackHold(ctx context.Context, logger ulogger.Logger, s rollbackH
 //     finalizing before it cleared the first of them, so no rollback can claim it and delete
 //     those pages: it can only be completed (meta.Data.Finalizing).
 func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s SequentialStore,
-	tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext bool, spender uint64, taken takenPosition, opts ...CreateOption) (*meta.Data, []*Spend, error) {
+	tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext bool, spender uint64, taken takenPosition, proposedList bool, opts ...CreateOption) (*meta.Data, []*Spend, error) {
 	// Force WithCreating(true) last so it cannot be overridden by a caller option (belt and
 	// suspenders alongside the caller-supplied WithCreating rejection in SequentialSpendAndCreate).
 	createOpts := append(append([]CreateOption{}, opts...), WithCreating(true))
@@ -1812,8 +2063,31 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 			return nil, nil, readErr
 		}
 
-		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil)
+		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil, nil)
+		if isUnfinishedLoser(rfErr) && round == 0 {
+			ended, rbErr := rollBackUnfinishedLoser(ctx, logger, s, tx, existing.Attempt, blockHeight)
+			if rbErr != nil {
+				exists()
+
+				return nil, nil, rbErr
+			}
+
+			// A block goes round at once over the hold the rollback left. A clear that fails leaves
+			// the refusal, which is retryable.
+			if ended {
+				if cleared, clearErr := s.ClearCreateFirstHold(ctx, hash, blockContext); clearErr == nil && cleared {
+					positionClean = positionClean && proven
+
+					continue
+				}
+			}
+		}
+
 		exists()
+
+		if isUnfinishedLoser(rfErr) {
+			rfErr = unfinishedLoserRetry(rfErr)
+		}
 
 		if rfErr != nil {
 			return nil, spends, rfErr
@@ -1912,6 +2186,18 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 		return nil, spends, err
 	}
 
+	// At lanes the record's list of its parents' positions is right before the record is finished.
+	if listErr := correctCreatedParentList(ctx, s, tx, md.Attempt, spends, proposedList, createOpts); listErr != nil {
+		releaseSpendLease(ctx, logger, s, hash, md.Attempt, md.Attempt)
+
+		followRecord(false)
+
+		logger.Errorf("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery: %v", hash.String(), listErr)
+		prometheusCreateFirstFinalizeFailed.Inc()
+
+		return md, spends, errors.NewProcessingError("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery", hash.String(), parentListWriteError(hash, listErr))
+	}
+
 	// The lease of the call that creates a record is its attempt token.
 	if finErr := finalizeDetached(ctx, logger, s, tx, md.Attempt, md.Attempt); finErr != nil {
 		if IsAlreadyFinal(finErr) {
@@ -1940,6 +2226,123 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 	followRecord(true)
 
 	return md, spends, nil
+}
+
+// correctCreatedParentList writes, at lanes and before a create-first call finishes its record, the
+// record's list of its parents' positions when the create, with createOpts, carried another list or
+// none. proposedList says that a list it carried holds proposals, which answer for no parent. The
+// positions it resolves are also set on spends.
+func correctCreatedParentList(ctx context.Context, s any, tx *bt.Tx, attempt []byte, spends []*Spend, proposedList bool, createOpts []CreateOption) error {
+	w, ok := parentListsWriter(s)
+	if !ok || !laneStrictNow(s) {
+		return nil
+	}
+
+	options := &CreateOptions{}
+	for _, opt := range createOpts {
+		opt(options)
+	}
+
+	known := options.ParentLanePositions
+	if proposedList {
+		known = nil
+	}
+
+	writeCtx, cancel := rollbackContext(WithLeaseBound(ctx), s)
+	defer cancel()
+
+	lists, errs := wantedParentLanes(writeCtx, s, []parentListWant{{tx: tx, spends: spends, list: known}}, false)
+	if errs[0] != nil {
+		w.CountParentLaneListFailures(1)
+
+		return errs[0]
+	}
+
+	if lists[0] == nil || slices.Equal(lists[0], options.ParentLanePositions) {
+		return nil
+	}
+
+	return w.WriteCreatingParentLanePositions(writeCtx, []chainhash.Hash{*tx.TxIDChainHash()}, [][]byte{attempt}, lists)[0]
+}
+
+// parentListWriteError is what a caller is told of err, which stopped the list of txid from being
+// made right under a context of its own. A context error there is not the caller's, and the retry
+// predicate refuses it, so a storage error without its text replaces it. Any other error is returned
+// as it is.
+func parentListWriteError(txid *chainhash.Hash, err error) error {
+	if !errors.IsContextError(err) {
+		return err
+	}
+
+	return errors.NewStorageError("the parent lane positions of %s could not be written in time", txid.String())
+}
+
+// writeRecoveredParentList writes, before a recovery finishes a record, the record's list of its
+// parents' positions: the re-spend's answers, else the parents' own positions, else, for a parent
+// that is gone, its entry in the list the record holds. At lanes a list that cannot be made right
+// is an error, and the record is left creating; at shadow it is logged.
+func writeRecoveredParentList(ctx context.Context, logger ulogger.Logger, s any, tx *bt.Tx, attempt []byte, spends []*Spend) error {
+	w, ok := parentListsWriter(s)
+	if !ok {
+		return nil
+	}
+
+	writeCtx, cancel := rollbackContext(WithLeaseBound(ctx), s)
+	defer cancel()
+
+	hash := tx.TxIDChainHash()
+
+	lists, errs := wantedParentLanes(writeCtx, s, []parentListWant{{tx: tx, spends: spends}}, true)
+
+	err := errs[0]
+
+	switch {
+	case err != nil:
+		w.CountParentLaneListFailures(1)
+	case lists[0] != nil:
+		err = w.WriteCreatingParentLanePositions(writeCtx, []chainhash.Hash{*hash}, [][]byte{attempt}, lists)[0]
+	}
+
+	if err == nil {
+		return nil
+	}
+
+	logger.Errorf("RollForwardCreating: the parent lane positions of %s could not be written: %v", hash.String(), err)
+
+	if !laneStrictNow(s) {
+		return nil
+	}
+
+	// The cause is not passed on: it may be a context error, which the retry predicate refuses.
+	return errors.NewStorageError("RollForwardCreating: the parent lane positions of %s could not be written, it is left creating for a later pass", hash.String())
+}
+
+// listInPlaceOfProposals is the list of its parents' positions a spend-first create carries in
+// place of a netted list's proposals: what its spends answered, and, at lanes, the parents' own
+// positions read for those they did not. Nil leaves the proposals. At lanes a list that cannot be
+// built is an error, and the record must not be created. The error is marked as a create of unknown
+// outcome, so the call keeps its spends: with no create, nothing says whether the transaction is
+// already stored, and reversing would free the inputs of a finished record. A repeat completes it.
+func listInPlaceOfProposals(ctx context.Context, logger ulogger.Logger, s any, tx *bt.Tx, spends []*Spend) ([]uint64, error) {
+	writer, ok := parentListsWriter(s)
+	if !ok {
+		return nil, nil
+	}
+
+	if !laneStrictNow(s) {
+		return SpendLanePositions(tx, spends), nil
+	}
+
+	lists, errs := wantedParentLanes(ctx, s, []parentListWant{{tx: tx, spends: spends}}, false)
+	if errs[0] != nil {
+		writer.CountParentLaneListFailures(1)
+
+		logger.Errorf("[SpendAndCreate][%s] the parent lane positions could not be built: %v", tx.TxIDChainHash(), errs[0])
+
+		return nil, MarkCreateOutcomeUnknown(errors.NewStorageError("[SpendAndCreate] the parent lane positions of %s could not be built, it is not created", tx.TxIDChainHash().String()))
+	}
+
+	return lists[0], nil
 }
 
 // takenPosition is the lane position a SequentialSpendAndCreate call took from the source, which the
@@ -2140,6 +2543,9 @@ type CreatingRollForwarder interface {
 //     endConflicting. A record that is in a block (the markOwed stamp or a block ID), or that
 //     the caller of RollForwardCreatingUnlessMined says may be, is not completed: it is left
 //     creating, and the error is a storage error.
+//   - At lanes the record's list of its parents' positions cannot be made right before the
+//     finalize (writeRecoveredParentList): the lease is released, a storage error is returned and
+//     the record is still creating.
 //   - FinalizeTransaction fails with ErrTxNotFound: the record is gone, rolling back or owned by
 //     another attempt. The lease is released and the error is returned. The owner of the
 //     rollback, which was waiting for the lease, reverses every input of the transaction.
@@ -2192,7 +2598,7 @@ func RollForwardCreatingUnlessMined(ctx context.Context, logger ulogger.Logger, 
 		_, spends, err := s.SpendAndCreate(rfCtx, tx, blockHeight, append([]CreateOption{WithSpendOnly()}, opts...)...)
 
 		return spends, err
-	}, mayBeMined)
+	}, nil, mayBeMined)
 }
 
 // IsUnwinnableSpendError reports whether the error of a spend means that the transaction can never
@@ -2296,21 +2702,99 @@ type creatingFinisher interface {
 	ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error
 }
 
+// ConflictingChildNamer is a store that puts a stored conflicting record on its parents' lists
+// after the record is written, so a roll-forward that completes one does it too.
+type ConflictingChildNamer interface {
+	NameConflictingChild(ctx context.Context, tx *bt.Tx) error
+}
+
 // CreatingConflictEvictorProvider supplies the remote txmeta eviction callback for a
 // create-first recovery that marks a record and its descendants conflicting.
 type CreatingConflictEvictorProvider interface {
 	CreatingConflictEvictor() func([]chainhash.Hash)
 }
 
+// reverseCallSpends reverses what spend-first calls spent for the conflicting record of hash, before
+// they met it: made is the spends of the call at hand. It reverses those this call's write recorded,
+// and those an earlier such call left behind, which its match reports at a slot position that is
+// neither the record's own nor owed. Any other match is the spend of the record's creator and stays.
+func reverseCallSpends(ctx context.Context, logger ulogger.Logger, s SequentialStore, hash *chainhash.Hash, made []*Spend) error {
+	var (
+		reverse  []*Spend
+		position uint64
+		owed     OwedSlotMoves
+		read     bool
+	)
+
+	for _, sp := range made {
+		switch {
+		case sp == nil || sp.Err != nil:
+			continue
+		case sp.Written:
+			reverse = append(reverse, sp)
+			continue
+		case !sp.SlotLaneHeld || !lane.Valid(sp.SlotLanePosition) || sp.SpendingData == nil:
+			continue
+		}
+
+		if !read {
+			var err error
+			if position, owed, err = recordLanes(ctx, s, hash); err != nil {
+				return err
+			}
+
+			read = true
+		}
+
+		if lane.Valid(position) && sp.SlotLanePosition != position &&
+			!owed.All && !slices.Contains(owed.Inputs, uint32(sp.SpendingData.Vin)) { //nolint:gosec // an input index
+			reverse = append(reverse, sp)
+		}
+	}
+
+	if len(reverse) == 0 {
+		return nil
+	}
+
+	return unspendDetached(ctx, logger, s, reverse)
+}
+
 // rollForwardCreating is the single definition of the roll-forward rule; spend is the re-spend of
-// the caller's store. completed is true when this call spent and finalized the record, and false,
+// the caller's store, and reverseMade, nil for a caller that spent nothing before it met the record,
+// runs reverseCallSpends over what it did spend. completed is true when this call spent and finalized the record, and false,
 // with a nil error, when the record was already final and the call did nothing. mayBeMined is that of
 // RollForwardCreatingUnlessMined, and may be nil.
-func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingFinisher, tx *bt.Tx, attempt []byte, spend func(context.Context) ([]*Spend, error), mayBeMined func() bool) (spends []*Spend, completed bool, err error) {
+func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingFinisher, tx *bt.Tx, attempt []byte, spend func(context.Context) ([]*Spend, error), reverseMade func(context.Context) error, mayBeMined func() bool) (spends []*Spend, completed bool, err error) {
 	hash := tx.TxIDChainHash()
 
 	bCtx, cancel := boundedContext(WithLeaseBound(ctx), s)
 	defer cancel()
+
+	// On a store that holds losers a re-spend that succeeded would finish an unfinished conflicting
+	// record and hand its transaction on as a good one, so there a conflicting record is never spent
+	// for, unless a block owns it. One whose finalize has not begun is only ever rolled back: the
+	// refusal is a storage error for a caller that returns it and an unwinnable spend for one that
+	// rolls back. One whose finalize has begun can only be completed, and is completed as conflicting
+	// (endConflicting). One that a block owns is completed as any record is, once its parents' lists
+	// name it. A store that does not hold losers is not read here, and re-spends as for any record.
+	var conflicting, blockOwned bool
+
+	if holder, found := findIn[LoserHolder](s); found && holder.HoldsLosers() {
+		current := &meta.Data{}
+		getErr := s.GetMeta(bCtx, hash, current)
+
+		if getErr != nil && !errors.Is(getErr, errors.ErrTxNotFound) {
+			return nil, false, errors.NewStorageError("RollForwardCreating: the record of %s could not be read, retry: %s", hash.String(), getErr.Error())
+		}
+
+		conflicting = getErr == nil && current.Creating && current.Conflicting && !current.RollingBack && bytes.Equal(current.Attempt, attempt)
+		blockOwned = conflicting && (current.MarkOwed || len(current.BlockIDs) > 0)
+
+		if conflicting && !blockOwned && !current.Finalizing {
+			return nil, false, markUnfinishedLoser(errors.NewStorageError("RollForwardCreating: tx %s is an unfinished conflicting record, which is only ever rolled back", hash.String(),
+				errors.NewTxConflictingError("tx %s is conflicting", hash.String())))
+		}
+	}
 
 	lease, took, err := s.TakeSpendLease(bCtx, hash, attempt)
 	if err != nil {
@@ -2319,6 +2803,21 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 
 	if !took {
 		return leaseRefused(ctx, s, tx, attempt)
+	}
+
+	if conflicting && !blockOwned {
+		// Before the record is final: until then no conflict processing can make its transaction the
+		// winner of these outputs, and under the lease no one rolls it back or spends for it.
+		if reverseMade != nil {
+			if err = reverseMade(ctx); err != nil {
+				releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+
+				return nil, false, errors.NewStorageError("RollForwardCreating: the spends this call made for the conflicting tx %s could not be reversed, so it is not completed: %s", hash.String(), err.Error())
+			}
+		}
+
+		return nil, false, endConflicting(ctx, logger, s, tx, attempt, lease, false,
+			errors.NewTxConflictingError("its inputs are not spent again"))
 	}
 
 	spends, err = spend(bCtx)
@@ -2365,6 +2864,28 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 		logger.Warnf("RollForwardCreating: the re-spend of %s was refused, and its finalize had already begun, so the finalize is completed: %v", hash.String(), err)
 
 		spends, _ = inputSpends(tx)
+	}
+
+	if err = writeRecoveredParentList(ctx, logger, s, tx, attempt, spends); err != nil {
+		releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+
+		return spends, false, err
+	}
+
+	// A block owns this conflicting record, so it is completed. The create that stored it puts its
+	// name on its parents' lists before it finalizes it, and may have stopped before it did.
+	if blockOwned {
+		if namer, found := findIn[ConflictingChildNamer](s); found {
+			if err = namer.NameConflictingChild(bCtx, tx); err != nil {
+				// As for a spend, a name that may still be written keeps the lease, so that a
+				// rollback waits until it is stale, which is after the deadline of bCtx.
+				if !hasErrorData(err, createOutcomeUnknownKey) {
+					releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+				}
+
+				return spends, false, errors.NewStorageError("RollForwardCreating: tx %s belongs to a block and its parents' lists could not be given its name, it is left creating: %s", hash.String(), err.Error())
+			}
+		}
 	}
 
 	// The spends are done, so the finalize runs to its end whatever happens to the caller's
@@ -2466,6 +2987,12 @@ func endConflicting(ctx context.Context, logger ulogger.Logger, s creatingFinish
 		logger.Errorf("RollForwardCreating: tx %s can no longer be mined (%v) and could not be marked conflicting: %v", hash.String(), cause, err)
 
 		return errors.NewStorageError("RollForwardCreating: tx %s can no longer be mined and it, or a transaction that spends its outputs, could not be marked conflicting, it is left creating for a later pass", hash.String())
+	}
+
+	if err := writeRecoveredParentList(ctx, logger, s, tx, attempt, nil); err != nil {
+		releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+
+		return err
 	}
 
 	if err := finalizeDetached(ctx, logger, s, tx, attempt, lease); err != nil {
