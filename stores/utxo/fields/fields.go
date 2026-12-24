@@ -61,6 +61,8 @@ const (
 	// Reversed marks a rolling back record whose spends have all been reversed, so the rollback needs
 	// no transaction data to finish
 	Reversed FieldName = "reversed"
+	// BlockSeen marks a record that a block or announced subtree relies on (utxo.Store MarkBlockSeen)
+	BlockSeen FieldName = "blockSeen"
 	// Finalizing marks a creating master whose finalize has begun to clear its pagination children: every
 	// input of the attempt is spent, and no rollback may claim the record from then on
 	Finalizing FieldName = "finalizing"
@@ -103,6 +105,10 @@ const (
 	// When nil/not set, it indicates the transaction has been mined.
 	// This field replaces the combination of NotMined and StoredAtHeight for unmined transactions.
 	UnminedSince FieldName = "unminedSince"
+	// LoserSince is the unminedSince a conflict loser held when the claim of its removal replaced it
+	// with the height of the claim (Aerospike, at utxostore_laneMigration lanes). Its presence on a
+	// rolling-back record says the claim is a loser's.
+	LoserSince FieldName = "loserSince"
 	// PreserveUntil specifies a block height until which a transaction should be preserved from deletion.
 	// When set, it overrides DeleteAtHeight - the transaction won't be deleted until after this height.
 	// This is used to protect parent transactions of unmined transactions from being deleted.

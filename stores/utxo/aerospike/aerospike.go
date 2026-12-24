@@ -351,6 +351,10 @@ type Store struct {
 	// batchOperateFn is a test-only override for s.client.BatchOperate; nil means use the real client.
 	batchOperateFn func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error
 
+	// shedWriteFn is a test-only wrapper around each write of a shed rollback to the backend; nil
+	// means the write runs as it is.
+	shedWriteFn func(step string, write func() aerospike.Error) aerospike.Error
+
 	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()
@@ -418,6 +422,17 @@ func (s *Store) batchOperateWithin(ctx context.Context, policy *aerospike.BatchP
 	}
 
 	return true, s.batchOperate(policy, records)
+}
+
+// batchOperateInChunks is batchOperate in batches of at most maxBatchKeys.
+func (s *Store) batchOperateInChunks(records []aerospike.BatchRecordIfc) error {
+	for start := 0; start < len(records); start += maxBatchKeys {
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records[start:min(start+maxBatchKeys, len(records))]); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // resolveBatcherMaxConcurrent returns the effective per-batcher concurrency cap.
@@ -837,6 +852,11 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	return s, nil
 }
 
+// Logger is the store's logger, which a conflict run borrows to end a record it finds stopped.
+func (s *Store) Logger() ulogger.Logger {
+	return s.logger
+}
+
 // SetLogger updates the logger instance used by the store.
 // This method is safe to call concurrently.
 func (s *Store) SetLogger(logger ulogger.Logger) {
@@ -918,6 +938,21 @@ func (s *Store) deleteAtHeightFor(blockHeight uint32) (uint32, bool) {
 	}
 
 	return s.effectiveBlockHeight(blockHeight) + retention, true
+}
+
+// conflictingDeleteAtHeight is the delete height of a record marked conflicting, or held by a block
+// check, at blockHeight: deleteAtHeightFor's, and at utxostore_laneMigration lanes the loser delete
+// height, which is never below blockHeight plus the lane depth, nor below the height at which the
+// subtree files of blockHeight are gone. The second return is false when retention is 0.
+func (s *Store) conflictingDeleteAtHeight(blockHeight uint32) (uint32, bool) {
+	deleteAt, enabled := s.deleteAtHeightFor(blockHeight)
+	if !enabled || !s.lanesDAH() {
+		return deleteAt, enabled
+	}
+
+	height := s.effectiveBlockHeight(blockHeight)
+
+	return max(deleteAt, height+s.settings.LaneDepth(), height+s.settings.GetSubtreeValidationBlockHeightRetention()+1), true
 }
 
 // reportedDeleteAtHeight returns the master record's stamped DAH when the Lua package
