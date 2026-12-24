@@ -118,8 +118,9 @@ func (c laneWindowClient) GetBlockByID(_ context.Context, id uint64) (*model.Blo
 type laneWindowStore struct {
 	utxo.Store
 	records []utxo.LaneWindowRecord
-	// window is the last read's.
+	// window is the last read's, and reads every read's.
 	window utxo.LaneWindow
+	reads  []utxo.LaneWindow
 	// unreadable holds the records BatchDecorate fails to read, as against reporting them not found.
 	unreadable map[chainhash.Hash]bool
 }
@@ -137,10 +138,33 @@ func (s *laneWindowStore) BatchDecorate(ctx context.Context, items []*utxo.Unres
 }
 
 func (s *laneWindowStore) ReadLaneWindow(_ context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	s.reads = append(s.reads, w)
 	s.window = w
-	batch := make([]utxo.LaneWindowRecord, len(s.records))
 
-	for i, rec := range s.records {
+	records := s.records
+
+	// Only names the records to read: the ones the store holds, and a Missing record for the rest.
+	if len(w.Only) > 0 {
+		held := make(map[chainhash.Hash]utxo.LaneWindowRecord, len(s.records))
+		for _, rec := range s.records {
+			held[rec.Hash] = rec
+		}
+
+		records = nil
+
+		for _, hash := range w.Only {
+			rec, ok := held[hash]
+			if !ok {
+				rec = utxo.LaneWindowRecord{Hash: hash, Missing: true}
+			}
+
+			records = append(records, rec)
+		}
+	}
+
+	batch := make([]utxo.LaneWindowRecord, len(records))
+
+	for i, rec := range records {
 		if rec.Tx != nil {
 			tx := *rec.Tx
 			node := *tx.Node
@@ -463,16 +487,15 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			})
 			// Mid create-first, inside the cap: left out, as the unmined scan leaves it out.
 			creating := store.add(t, p, 14, lane.Pack(1, 45), false, func(r *utxo.LaneWindowRecord) { r.Creating = true })
-			// More distinct parents than a create carries positions for. The cap cannot tell whether a
-			// parent is over it, so it skips and locks it.
-			wide := store.add(t, p, 33, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
-				r.ParentLanePositions, r.ParentsNotCarried = nil, true
+			// A child of a capped parent, judged by the position it carries.
+			ofCapped := store.add(t, chainhash.HashH([]byte("capped-parent")), 33, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(2, 400)}
 			})
 			// Its descendants, each stamped before its parent: a record written again, or validators
-			// whose clocks disagree. Every one of them is skipped and locked with wide.
-			wideChild := store.add(t, wide, 32, lane.Pack(1, 47), false, nil)
-			wideGrandchild := store.add(t, wideChild, 31, lane.Pack(1, 48), false, nil)
-			wideGreatGrandchild := store.add(t, wideGrandchild, 30, lane.Pack(1, 49), false, nil)
+			// whose clocks disagree. Every one of them is skipped and locked with ofCapped.
+			ofCappedChild := store.add(t, ofCapped, 32, lane.Pack(1, 47), false, nil)
+			ofCappedGrandchild := store.add(t, ofCappedChild, 31, lane.Pack(1, 48), false, nil)
+			ofCappedGreatGrandchild := store.add(t, ofCappedGrandchild, 30, lane.Pack(1, 49), false, nil)
 			// Mined and still locked, by a row and below the floor: a crash after block assembly's move
 			// onto the block, before its queued unlock. At lanes no block unlocks it, so the reload does.
 			minedLocked := store.add(t, p, 15, lane.Pack(1, 62), true, nil)
@@ -505,13 +528,13 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			require.Equal(t, map[chainhash.Hash]int{subtree.CoinbasePlaceholderHashValue: 1, lost: 1, above: 1, quiet: 1, minedParentChild: 1}, copies,
 				"each loaded transaction is in the subtrees once")
 
-			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip, creating, wide, minedLocked, floorLocked} {
+			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip, creating, ofCapped, minedLocked, floorLocked} {
 				require.False(t, pool.Exists(h), "%s is not loaded", h)
 			}
 
-			require.True(t, laneWindowLocked(t, store, wide), "a record whose parents are not carried is locked where the cap acts")
+			require.True(t, laneWindowLocked(t, store, ofCapped), "a child of a capped parent is locked")
 
-			for _, h := range []chainhash.Hash{wideChild, wideGrandchild, wideGreatGrandchild} {
+			for _, h := range []chainhash.Hash{ofCappedChild, ofCappedGrandchild, ofCappedGreatGrandchild} {
 				require.False(t, pool.Exists(h), "a descendant of a skipped record is not loaded, whatever its timestamp: %s", h)
 				require.True(t, laneWindowLocked(t, store, h), "a descendant of a skipped record is locked, whatever its timestamp: %s", h)
 			}
@@ -608,15 +631,6 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 				r.ParentLanePositions = []uint64{lane.Pack(1, 22)}
 			})
 
-			// More distinct parents than a create carries positions for: the check cannot judge its
-			// parents, so it is left out with its children, as a record whose parents cannot be read.
-			wide := store.add(t, minedParent, 11, lane.Pack(1, 37), false, func(r *utxo.LaneWindowRecord) {
-				r.ParentLanePositions, r.ParentsNotCarried = nil, true
-			})
-			childOfWide := store.add(t, wide, 12, lane.Pack(1, 38), false, func(r *utxo.LaneWindowRecord) {
-				r.ParentLanePositions = []uint64{lane.Pack(1, 37)}
-			})
-
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false, tc.validate))
 
 			pool := ba.subtreeProcessor.GetCurrentTxMap()
@@ -628,9 +642,6 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 			require.False(t, pool.Exists(cappedChild), "a capped record does not load where the cap acts")
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(staleBlockIDs), "the rows, not its block IDs, say it is unmined")
 			require.False(t, pool.Exists(minedParent))
-			require.False(t, pool.Exists(wide), "a record whose parents are not carried is not judged on them")
-			require.False(t, pool.Exists(childOfWide))
-
 			// A record without its parents' lane positions cannot be judged at lanes.
 			if step == settings.LaneMigrationLanes {
 				view := idx.Snapshot().ViewOfIDs(map[uint32]bool{laneWindowBlockID(1003): true})
@@ -665,36 +676,6 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 
 		require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "cannot read a row that may take parent")
 	})
-
-	// Where the cap acts it routes a record whose parents are not carried to itself, whether or not the
-	// parent check judges parents by the rows and removes what it rejects: skipped and locked with its
-	// child, and the reload does not fail.
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
-		for _, remove := range []bool{false, true} {
-			t.Run(fmt.Sprintf("a record whose parents are not carried goes to the cap, %s, removing invalid %t", step, remove), func(t *testing.T) {
-				idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}})
-				ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
-				ba.settings.UtxoStore.LaneMigration = step
-				ba.settings.BlockAssembly.OnRestartValidateParentChain = true
-				ba.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = remove
-
-				p := chainhash.HashH([]byte("window-parent"))
-				wide := store.add(t, p, 1, lane.Pack(1, 37), false, func(r *utxo.LaneWindowRecord) {
-					r.ParentLanePositions, r.ParentsNotCarried = nil, true
-				})
-				childOfWide := store.add(t, wide, 2, lane.Pack(1, 38), false, func(r *utxo.LaneWindowRecord) {
-					r.ParentLanePositions = []uint64{lane.Pack(1, 37)}
-				})
-				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
-
-				pool := ba.subtreeProcessor.GetCurrentTxMap()
-				require.False(t, pool.Exists(wide))
-				require.False(t, pool.Exists(childOfWide))
-				require.True(t, laneWindowLocked(t, store, wide), "the cap locks it")
-				require.True(t, laneWindowLocked(t, store, childOfWide), "and its child")
-			})
-		}
-	}
 
 	// After a restart the overflow cache is empty: block 1003's row spilled, and the first lookup of
 	// a position it may hold only queues its read. The reload waits for it, and judges each record by

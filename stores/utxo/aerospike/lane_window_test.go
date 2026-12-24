@@ -110,6 +110,37 @@ func TestReadLaneWindowFiltersOnLastUpdate(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 6, all)
+
+	// Only reads the named records by hash whatever their last-update time, in batches of the chunk
+	// size, and gives a hash with no record back as Missing.
+	defer teranodeaerospike.SetLaneWindowOnlyChunk(2)()
+
+	unknown := *laneParent(t, 15, 2).TxIDChainHash()
+	named := []chainhash.Hash{*untouched.TxIDChainHash(), unknown, *fresh.TxIDChainHash()}
+
+	byHash := map[chainhash.Hash]utxo.LaneWindowRecord{}
+	batches := 0
+
+	st, err = store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Only: named}, func(batch []utxo.LaneWindowRecord) error {
+		batches++
+
+		for _, r := range batch {
+			byHash[r.Hash] = r
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, batches)
+	require.Len(t, byHash, 3)
+	require.Equal(t, uint64(3), st.Records)
+
+	require.False(t, byHash[*untouched.TxIDChainHash()].Missing, "written before the window")
+	require.Equal(t, lane.Pack(3, 1), byHash[*untouched.TxIDChainHash()].LanePosition)
+	require.NotNil(t, byHash[*untouched.TxIDChainHash()].Tx)
+	require.True(t, byHash[*fresh.TxIDChainHash()].Coinbase)
+	require.True(t, byHash[unknown].Missing)
+	require.Nil(t, byHash[unknown].Tx)
 }
 
 // A cancel during the read returns at once with the cancel, and hands the caller no more batches,
@@ -184,8 +215,8 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	_, err = store.Create(ctx, creating, 101, utxo.WithLanePosition(lane.Pack(3, 4)), utxo.WithCreating(true))
 	require.NoError(t, err)
 
-	// Two distinct parents, over a lowered bound on the positions a create carries: the record
-	// is stored without its parent positions. The read judges by the same bound.
+	// Two distinct parents, over a lowered bound on the positions one record holds: the list is
+	// stored in part records, and the read returns it whole.
 	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(1))
 	wide := laneChild(t, parent, 1)
 	require.NoError(t, wide.FromUTXOs(&bt.UTXO{TxIDHash: child.TxIDChainHash(), Vout: 0, LockingScript: child.Outputs[0].LockingScript, Satoshis: child.Outputs[0].Satoshis}))
@@ -197,7 +228,10 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 
 		st, err := store.ReadLaneWindow(ctx, w, func(batch []utxo.LaneWindowRecord) error {
 			for _, r := range batch {
-				got[r.Hash] = r
+				// A page, or a part of a parent list, comes with its transaction's hash.
+				if !r.NotMaster {
+					got[r.Hash] = r
+				}
 			}
 
 			return nil
@@ -222,12 +256,10 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	c := got[*child.TxIDChainHash()]
 	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, c.Tx.TxInpoints.ParentTxHashes)
 	require.Equal(t, []uint64{lane.Pack(3, 1)}, c.ParentLanePositions)
-	require.False(t, c.ParentsNotCarried)
 
 	wr := got[*wide.TxIDChainHash()]
 	require.Len(t, wr.Tx.TxInpoints.ParentTxHashes, 2)
-	require.Nil(t, wr.ParentLanePositions)
-	require.True(t, wr.ParentsNotCarried, "parents over the bound are not carried, not lost")
+	require.Equal(t, []uint64{lane.Pack(3, 1), lane.Pack(3, 2)}, wr.ParentLanePositions, "parents over the bound are read from their parts")
 
 	b := got[*broken.TxIDChainHash()].Tx
 	require.True(t, b.Skip)
@@ -254,7 +286,6 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow}, got[*child.TxIDChainHash()].Answer)
 	require.Equal(t, lane.Answer{Via: lane.ViaRow}, got[*parent.TxIDChainHash()].Answer)
 	require.False(t, got[*creating.TxIDChainHash()].Asked, "a record mid create-first is not asked")
-	require.False(t, got[*wide.TxIDChainHash()].ParentsNotCarried, "nor flagged when its parents were not read")
 	require.Equal(t, []uint64{lane.Pack(3, 1)}, got[*child.TxIDChainHash()].ParentLanePositions)
 	require.False(t, got[*broken.TxIDChainHash()].Tx.Skip)
 	require.Equal(t, uint64(1), st.ExternalRead)

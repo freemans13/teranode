@@ -31,7 +31,11 @@ const laneConversionCommand = "convert-lane-history"
 
 const laneConversionLongHelp = `Converts the lane history of a stopped node, or with --count-only numbers it without recording a
 segment. Completion makes lane input strict at utxostore_laneMigration shadow from the next start of
-every process, and lets a node start at rows once a build allows that step.
+every process. Run it to completion before moving a store that holds records to lanes: no process
+checks that at start, and records without lane positions then stall block validation and block
+assembly. On Aerospike a store that holds records completes only if it was synced from genesis at
+shadow, so reset a node whose store was seeded or holds records written at off. A node starting from nothing needs no
+conversion; on utxoset, run prepare-lane-schema before its first start at lanes.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
 the main chain from genesis. And it numbers it: every readable transaction without a lane position,
@@ -119,11 +123,18 @@ rows, or with only lane 254 and 255 rows, below the first block with lane 0 to 2
 main-chain blocks with mined_set and no rows above it that no record or coin names a position in
 (such as a block of only a coinbase, mined before coinbases took lane 254).
 
+On both stores, every main-chain block except genesis whose lane map rows list no lane 254 position
+gets one before the segment is recorded complete: the position of its coinbase, which is its block
+ID. A block whose mined step has not run is left, since that step writes its rows. Running the
+command again on a store already recorded complete adds them and leaves the segment complete. Every
+teranode process must be stopped while it runs. --dry-run and --count-only add none.
+
 When the store is complete it writes the assignment manifest at --manifest, records the segment
-in the blockchain database, reads the best block again, and records the segment complete with a
-digest of the audit's counts. Each step can be repeated: run again after a failure at any point
-and it continues. A segment already complete at the same best block is left as it is: the run,
-with or without --dry-run or --count-only, stops before the scan. If the best block moved after a
+in the blockchain database, adds those coinbase rows, reads the best block again, and records the
+segment complete with a digest of the audit's counts. Each step can be repeated: run again after a
+failure at any point and it continues. A segment already complete at the same best block stays
+complete: a run adds any coinbase rows that are missing and stops before the scan; with --dry-run or
+--count-only it reports how many are missing and stops there too. If the best block moved after a
 segment that assigns nothing was recorded but before it completed, the run records a new segment
 above it, and needs a new --manifest path. On utxoset a segment that assigned positions is not
 replaced: the node is reset (step 2).
@@ -165,8 +176,9 @@ as complete, since they would create records without lane positions. A teranode 
 whatever the error, until a read succeeds, and counts a service too old to have the call as not
 converted; a seeder import and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run,
-and refuses --count-only. Every process then reads the conversion as not finished: off may start, and shadow is not strict
-until a run without --reopen completes a segment again. Do not run an older build on a store whose
+and refuses --count-only. A process at off or shadow then reads the conversion as not finished: off may start, and shadow is
+not strict until a run without --reopen completes a segment again. A process at lanes does not read
+it and stays strict. Do not run an older build on a store whose
 conversion is complete: at off it does not read the conversion record, and at shadow it rejects
 the empty segment and fails to start.
 
@@ -874,7 +886,26 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if plan.done != nil {
-		_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; nothing to do\n", plan.done.ID, tip.Hash, tip.Height)
+		// A build before the coinbase rows were written may have recorded this segment, so its blocks
+		// may lack the row. The segment stays complete while they are added.
+		fill, fillErr := fillCoinbaseRows(ctx, src, chain.Blocks, !opts.dryRun && !opts.countOnly, out)
+		if fillErr != nil {
+			return fillErr
+		}
+
+		if err = sameBestBlock(ctx, src, tip, "the coinbase row fill"); err != nil {
+			return err
+		}
+
+		switch {
+		case fill.added == 0:
+			_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; nothing to do\n", plan.done.ID, tip.Hash, tip.Height)
+		case opts.dryRun || opts.countOnly:
+			_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; a run would add the coinbase row of %d blocks\n", plan.done.ID, tip.Hash, tip.Height, fill.added)
+		default:
+			_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; added the coinbase row of %d blocks\n", plan.done.ID, tip.Hash, tip.Height, fill.added)
+		}
+
 		return nil
 	}
 
@@ -1102,6 +1133,11 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if opts.dryRun {
+		// A dry run counts the coinbase rows the run would add before it completes the segment.
+		if _, err = fillCoinbaseRows(ctx, src, chain.Blocks, false, out); err != nil {
+			return err
+		}
+
 		if r := plan.resume; r != nil {
 			_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d complete: positions %d to %d, at best block %s at height %d; nothing recorded\n",
 				r.ID, r.First, r.Last, tip.Hash, tip.Height)
@@ -1135,6 +1171,16 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if err = sameBestBlock(ctx, src, tip, "recording the segment"); err != nil {
+		return err
+	}
+
+	// Every main-chain block gets its coinbase row before the segment completes, so a run killed
+	// here leaves the segment unfinished and the next run finishes it.
+	if _, err = fillCoinbaseRows(ctx, src, chain.Blocks, true, out); err != nil {
+		return err
+	}
+
+	if err = sameBestBlock(ctx, src, tip, "the coinbase row fill"); err != nil {
 		return err
 	}
 
@@ -1259,9 +1305,9 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 }
 
 // runLaneReopen records an empty segment above a complete newest one and leaves it unfinished, so
-// every process reads the conversion as not finished: a process may start at off, and shadow is
-// lenient until a later run of the command audits the store and completes a segment. It reads no
-// UTXO store record.
+// a process at off or shadow reads the conversion as not finished: a process may start at off, and
+// shadow is lenient until a later run of the command audits the store and completes a segment. It
+// reads no UTXO store record.
 func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConversionOptions, out io.Writer) error {
 	header, meta, err := src.GetBestBlockHeaderUncached(ctx)
 	if err != nil {

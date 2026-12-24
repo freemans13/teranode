@@ -3,6 +3,7 @@ package utxo
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,8 @@ type fakeSequentialStore struct {
 	// finalizeErrs is popped once per FinalizeTransaction call; finalizeErr applies when exhausted.
 	finalizeErrs []error
 	deleteErr    error
+	// holds is what HoldsLosers answers.
+	holds bool
 	// beginDeclined makes BeginCreateFirstRollback report that the record was no longer creating.
 	beginDeclined bool
 	beginErr      error
@@ -40,6 +43,13 @@ type fakeSequentialStore struct {
 	// spendsSeq and spendErrs are popped once per Spend call; spends and spendErr apply when exhausted.
 	spendsSeq [][]*Spend
 	spendErrs []error
+	// shedSeq is popped once per FinishShedRollback call; ShedRollbackBusy applies when exhausted.
+	// shedErr is the error of every call, and shedSpends records the spends each call was given.
+	shedSeq    []ShedRollbackStep
+	shedErr    error
+	shedSpends [][]*Spend
+	// shedDetached: the last call had a live context with a deadline.
+	shedDetached bool
 	// takeSeq is popped once per TakeRollbackHold call; takeDeclined applies when exhausted.
 	takeSeq []bool
 	// clearSeq is popped once per ClearCreateFirstHold call; clearResult applies when exhausted.
@@ -271,6 +281,8 @@ func (f *fakeSequentialStore) FinalizeTransaction(_ context.Context, _ *bt.Tx, a
 	return f.finalizeErr
 }
 
+func (f *fakeSequentialStore) HoldsLosers() bool { return f.holds }
+
 func (f *fakeSequentialStore) SetConflicting(_ context.Context, _ []chainhash.Hash, _ bool) ([]*Spend, []chainhash.Hash, error) {
 	f.callSeq = append(f.callSeq, "conflicting")
 
@@ -372,6 +384,20 @@ func (f *fakeSequentialStore) TakeRollbackHold(_ context.Context, _ *chainhash.H
 	}
 
 	return !f.takeDeclined, nil
+}
+
+func (f *fakeSequentialStore) FinishShedRollback(ctx context.Context, _ *chainhash.Hash, _ []byte, spends []*Spend) (ShedRollbackStep, error) {
+	_, bounded := ctx.Deadline()
+	f.shedDetached = bounded && ctx.Err() == nil
+	f.shedSpends = append(f.shedSpends, spends)
+	f.callSeq = append(f.callSeq, "finishShed")
+
+	step := ShedRollbackBusy
+	if len(f.shedSeq) > 0 {
+		step, f.shedSeq = f.shedSeq[0], f.shedSeq[1:]
+	}
+
+	return step, f.shedErr
 }
 
 func (f *fakeSequentialStore) ReleaseRollbackHold(_ context.Context, _ *chainhash.Hash, _ []byte) error {
@@ -1295,6 +1321,51 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		require.Equal(t, [][]byte{{4}}, f.beginTokens)
 	})
 
+	t.Run("outside block context no create takes over the hold of a shed rollback", func(t *testing.T) {
+		shed, err := NewShedAttempt()
+		require.NoError(t, err)
+
+		held := meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed}
+		open := meta.Data{Creating: true, RollingBack: true, Attempt: shed}
+
+		for name, tc := range map[string]struct {
+			createFirst bool
+			opts        []CreateOption
+			existing    meta.Data
+			seq         []string
+		}{
+			"spend first over a hold": {existing: held, seq: []string{"spend", "create", "getmeta", "getmeta", "clear", "finishShed"}},
+			// A spend-first call finishes an open rollback, which frees its own spends too.
+			"spend first over an open rollback": {existing: open, seq: []string{"spend", "create", "getmeta", "getmeta", "finishShed"}},
+			"create first over a hold":          {createFirst: true, existing: held, seq: []string{"create", "getmeta", "clear"}},
+			"create first over an open rollback": {createFirst: true, existing: open,
+				seq: []string{"create", "getmeta", "finishShed", "clear"}},
+			"create only over a hold": {opts: []CreateOption{WithCreateOnly()}, existing: held,
+				seq: []string{"create", "getmeta", "clear"}},
+			"create only over an open rollback": {opts: []CreateOption{WithCreateOnly()}, existing: open,
+				seq: []string{"create", "getmeta"}},
+		} {
+			step := ShedRollbackReversed
+			if tc.existing.Hold {
+				step = ShedRollbackFreed
+			}
+
+			f := &fakeSequentialStore{
+				spends:     []*Spend{{}},
+				createErrs: []error{errors.NewTxExistsError("held")},
+				createMeta: &meta.Data{},
+				existing:   tc.existing,
+				shedSeq:    []ShedRollbackStep{step},
+			}
+
+			_, _, err := SequentialSpendAndCreate(ctx, logger, f, scriptedTwoInputTx(t), 100, tc.createFirst, tc.opts...)
+			require.True(t, errors.IsRetryableError(err), "%s: %v", name, err)
+			require.NotErrorIs(t, err, errors.ErrTxExists, name)
+			require.Equal(t, tc.seq, f.callSeq, name)
+			require.NotContains(t, f.clearAdopt, true, name)
+		}
+	})
+
 	t.Run("create over a hold adopts it in block context only", func(t *testing.T) {
 		for name, tc := range map[string]struct {
 			opts  []CreateOption
@@ -1512,6 +1583,20 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			require.NoError(t, err, "%s, as a list's call", name)
 			require.Equal(t, tc.seq, inList.callSeq, "%s: a list's create-only call finishes the rollback too", name)
 		}
+	})
+
+	t.Run("a spend-first call in block context finishes the open rollback of a failed create, and spends again", func(t *testing.T) {
+		f := &fakeSequentialStore{
+			createErrs:  []error{errors.NewTxExistsError("rolling back")},
+			createMeta:  &meta.Data{},
+			existing:    meta.Data{Creating: true, RollingBack: true, Attempt: []byte{7}},
+			clearResult: true,
+			spends:      []*Spend{{}},
+		}
+
+		_, _, err := SequentialSpendAndCreate(ctx, logger, f, scriptedTwoInputTx(t), 100, false, WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Equal(t, []string{"spend", "create", "getmeta", "take", "leases", "unspend", "release", "delete", "clear", "spend", "create"}, f.callSeq)
 	})
 
 	t.Run("a create-only call in block context that cannot finish the open rollback returns a transient error, not ErrTxExists", func(t *testing.T) {
@@ -1829,12 +1914,15 @@ type fakeRollForwarder struct {
 	conflictingMarked   [][]chainhash.Hash
 	conflictEvicted     [][]chainhash.Hash
 	conflictingCtxErr   error
-	spends              []*Spend
-	spendErr            error
-	finalizeErr         error
-	finalizeErrs        []error
-	finalizeLease       []byte
-	finalizeCalls       int
+	// holds is what HoldsLosers answers.
+	holds         bool
+	spends        []*Spend
+	spendErr      error
+	nameErr       error
+	finalizeErr   error
+	finalizeErrs  []error
+	finalizeLease []byte
+	finalizeCalls int
 	// finalizeCtxErr and finalizeLeaseBound describe the context of the finalize. afterSpend runs
 	// when the spend has returned.
 	finalizeCtxErr     error
@@ -1968,6 +2056,14 @@ func (f *fakeRollForwarder) SetConflicting(ctx context.Context, txHashes []chain
 	return nil, children, nil
 }
 
+func (f *fakeRollForwarder) HoldsLosers() bool { return f.holds }
+
+func (f *fakeRollForwarder) NameConflictingChild(context.Context, *bt.Tx) error {
+	f.callSeq = append(f.callSeq, "name")
+
+	return f.nameErr
+}
+
 func (f *fakeRollForwarder) CreatingConflictEvictor() func([]chainhash.Hash) {
 	return func(hashes []chainhash.Hash) {
 		f.conflictEvicted = append(f.conflictEvicted, append([]chainhash.Hash(nil), hashes...))
@@ -1980,6 +2076,138 @@ func twoInputTx() *bt.Tx {
 	tx.Inputs = append(tx.Inputs, &bt.Input{}, &bt.Input{})
 
 	return tx
+}
+
+var _ CreatingParentLanesWriter = (*listingRollForwarder)(nil)
+
+// listingRollForwarder is a fakeRollForwarder whose store writes records' lists of their parents'
+// positions, at lanes when strict.
+type listingRollForwarder struct {
+	*fakeRollForwarder
+	strict    bool
+	writeErr  error
+	positions map[chainhash.Hash]uint64 // the own positions of the parents there are
+	stored    StoredListLanes
+	written   [][]uint64
+}
+
+func (l *listingRollForwarder) LaneStrict() bool                { return l.strict }
+func (l *listingRollForwarder) ParentLaneListsOn() bool         { return true }
+func (l *listingRollForwarder) CountParentLaneListFailures(int) {}
+
+func (l *listingRollForwarder) ReadLanePositions(_ context.Context, txids []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	found := make(map[chainhash.Hash]uint64, len(txids))
+
+	for _, txid := range txids {
+		if position, ok := l.positions[txid]; ok {
+			found[txid] = position
+		}
+	}
+
+	return found, nil
+}
+
+func (l *listingRollForwarder) ReadListLanes(context.Context, []chainhash.Hash) ([]StoredListLanes, error) {
+	return []StoredListLanes{l.stored}, nil
+}
+
+func (l *listingRollForwarder) WriteCreatingParentLanePositions(_ context.Context, txids []chainhash.Hash, _ [][]byte, parents [][]uint64) []error {
+	l.callSeq = append(l.callSeq, "list")
+	l.written = append(l.written, parents...)
+
+	errs := make([]error, len(txids))
+	for i := range errs {
+		errs[i] = l.writeErr
+	}
+
+	return errs
+}
+
+// Every roll-forward writes the record's list of its parents' positions before it finalizes it. At
+// lanes a record whose list it cannot write stays creating.
+func TestRollForwardWritesTheParentListBeforeTheFinalize(t *testing.T) {
+	tx := scriptedTwoInputTx(t)
+	parents := distinctParents(tx)
+	first, second := lane.Pack(7, 1), lane.Pack(7, 2)
+	both := map[chainhash.Hash]uint64{parents[0]: first, parents[1]: second}
+	oneGone := map[chainhash.Hash]uint64{parents[0]: first}
+	want := []uint64{first, second}
+	attempt := []byte{1}
+
+	answered := func() []*Spend { return []*Spend{{ParentLanePosition: first}, {ParentLanePosition: second}} }
+	begun := meta.Data{Creating: true, Finalizing: true, Attempt: attempt}
+	locked := errors.NewUtxoError("spend failed", errors.ErrTxLocked)
+	taken := errors.NewUtxoError("spend failed", errors.ErrSpent)
+
+	for _, tc := range []struct {
+		name      string
+		spends    []*Spend
+		spendErr  error
+		existing  meta.Data
+		positions map[chainhash.Hash]uint64
+		stored    StoredListLanes
+		lenient   bool
+		writeErr  error
+		written   []uint64
+		finalized bool
+	}{
+		{name: "the re-spend answers the positions", spends: answered(), written: want, finalized: true},
+		{
+			name: "a refused re-spend whose finalize had begun reads the parents", spends: []*Spend{{}, {Err: errors.ErrTxLocked}},
+			spendErr: locked, existing: begun, positions: both, written: want, finalized: true,
+		},
+		{
+			name: "a record completed as conflicting reads the parents", spends: []*Spend{{}, {Err: errors.ErrSpent}},
+			spendErr: taken, existing: begun, positions: both, written: want, finalized: true,
+		},
+		{
+			name: "a gone parent's entry comes from the stored list", spends: []*Spend{{}, {Err: errors.ErrTxLocked}},
+			spendErr: locked, existing: begun, positions: oneGone,
+			stored:  StoredListLanes{Parents: []uint64{lane.Pack(7, 9), second}, Read: true},
+			written: want, finalized: true,
+		},
+		{
+			name: "a gone parent and no whole stored list", spends: []*Spend{{}, {Err: errors.ErrTxLocked}},
+			spendErr: locked, existing: begun, positions: oneGone,
+		},
+		{name: "the write fails", spends: answered(), writeErr: errors.NewStorageError("refused"), written: want},
+		{
+			name: "a record completed as conflicting whose list write fails", spends: []*Spend{{}, {Err: errors.ErrSpent}},
+			spendErr: taken, existing: begun, positions: both, writeErr: errors.NewStorageError("refused"), written: want,
+		},
+		{name: "the write fails at shadow", spends: answered(), lenient: true, writeErr: errors.NewStorageError("refused"), written: want, finalized: true},
+		{name: "a parent without a position at shadow", spends: []*Spend{{}, {}}, lenient: true, finalized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &listingRollForwarder{
+				fakeRollForwarder: &fakeRollForwarder{spends: tc.spends, spendErr: tc.spendErr, existing: tc.existing},
+				strict:            !tc.lenient, writeErr: tc.writeErr, positions: tc.positions, stored: tc.stored,
+			}
+
+			_, _, err := RollForwardCreating(context.Background(), ulogger.TestLogger{}, f, tx, attempt, 100)
+
+			if tc.written == nil {
+				require.Empty(t, f.written)
+			} else {
+				require.Equal(t, [][]uint64{tc.written}, f.written)
+			}
+
+			if !tc.finalized {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.False(t, errors.IsContextError(err))
+				require.Zero(t, f.finalizeCalls, "the record stays creating")
+				require.Equal(t, 1, f.unleaseCalls)
+
+				return
+			}
+
+			require.Equal(t, 1, f.finalizeCalls)
+
+			if tc.written != nil {
+				require.Less(t, slices.Index(f.callSeq, "list"), slices.Index(f.callSeq, "finalize"))
+			}
+		})
+	}
 }
 
 // TestRollForwardCreating pins the fail-closed contract every roll-forward site
@@ -2179,6 +2407,66 @@ func TestRollForwardCreating(t *testing.T) {
 			require.Contains(t, err.Error(), "spend failed", name)
 			require.False(t, completed, name)
 			require.Equal(t, tc.seq, f.callSeq, "%s: the mark is repeated for a record that is marked already, and then it is finalized", name)
+		}
+	})
+
+	t.Run("on a store that holds losers a conflicting record is completed without a re-spend", func(t *testing.T) {
+		attempt := []byte{1}
+		hash := *tx.TxIDChainHash()
+		child := chainhash.HashH([]byte("child"))
+
+		for name, children := range map[string][][]chainhash.Hash{
+			"it has no descendant": nil,
+			"a mark stopped short": {{child}, {child}},
+		} {
+			f := &fakeRollForwarder{holds: true, spends: []*Spend{{}, {}}, existing: meta.Data{Creating: true, Finalizing: true, Conflicting: true, Attempt: attempt}, conflictingChildren: children}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, attempt, 100)
+			require.True(t, IsEndedConflicting(err), "%s: %v", name, err)
+			require.ErrorIs(t, err, errors.ErrTxConflicting, name)
+			require.False(t, completed, name)
+			require.Zero(t, f.spendCalls, "%s: nothing is spent", name)
+
+			want := [][]chainhash.Hash{{hash}}
+			seq := []string{"getmeta", "lease", "conflicting", "finalize"}
+			if children != nil {
+				want = append(want, []chainhash.Hash{child})
+				seq = []string{"getmeta", "lease", "conflicting", "conflicting", "finalize"}
+			}
+
+			require.Equal(t, want, f.conflictingMarked, name)
+			require.Equal(t, seq, f.callSeq, name)
+		}
+	})
+
+	t.Run("on a store that holds losers a record that cannot be read before the lease is not spent for", func(t *testing.T) {
+		f := &fakeRollForwarder{holds: true, spends: []*Spend{{}, {}}, getMetaErr: errors.NewStorageError("read failed")}
+
+		_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+		require.True(t, errors.IsRetryableError(err), "it may be an unfinished conflicting record: %v", err)
+		require.False(t, completed)
+		require.Equal(t, []string{"getmeta"}, f.callSeq)
+	})
+
+	t.Run("a block's conflicting record keeps the lease while its name may still be written", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			nameErr error
+			seq     []string
+		}{
+			"the name is written":   {nil, []string{"getmeta", "lease", "spend", "name", "finalize"}},
+			"the name is refused":   {errors.NewStorageError("refused"), []string{"getmeta", "lease", "spend", "name", "unlease"}},
+			"the answer is unknown": {MarkCreateOutcomeUnknown(errors.NewStorageError("lost")), []string{"getmeta", "lease", "spend", "name"}},
+		} {
+			f := &fakeRollForwarder{
+				holds:    true,
+				spends:   []*Spend{{}, {}},
+				nameErr:  tc.nameErr,
+				existing: meta.Data{Creating: true, Conflicting: true, MarkOwed: true, Attempt: []byte{1}},
+			}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+			require.Equal(t, tc.nameErr == nil, completed, "%s: %v", name, err)
+			require.Equal(t, tc.seq, f.callSeq, name)
 		}
 	})
 
@@ -3694,6 +3982,156 @@ func TestFinishRollBackCreating(t *testing.T) {
 		})
 	}
 
+	t.Run("the rollback of a shed transaction is finished under its claim", func(t *testing.T) {
+		shed, err := NewShedAttempt()
+		require.NoError(t, err)
+
+		// A reversed rollback is given no spends, so it is only ended; an open one is given every input.
+		for reversed, given := range map[bool]int{false: 2, true: 0} {
+			for step, finished := range map[ShedRollbackStep]bool{ShedRollbackReversed: true, ShedRollbackCleaned: true, ShedRollbackBusy: false} {
+				f := &fakeSequentialStore{shedSeq: []ShedRollbackStep{step}}
+
+				got, err := FinishRollBackCreating(ctx, logger, f, tx, shed, reversed)
+				require.NoError(t, err)
+				require.Equal(t, finished, got, "step %d", step)
+				require.Equal(t, []string{"finishShed"}, f.callSeq, "no hold take and no lease read")
+				require.Len(t, f.shedSpends[0], given, "reversed %t", reversed)
+			}
+		}
+
+		f := &fakeSequentialStore{shedErr: errors.NewStorageError("claim kept")}
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		got, err := FinishRollBackCreating(cancelled, logger, f, tx, shed, false)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.False(t, got)
+		require.True(t, f.shedDetached, "the rollback has its own bound, not the caller's cancel")
+
+		// The rollback runs on its own time, so running out of it is a retryable error for the
+		// caller, whose context is live, on both routes to FinishShedRollback.
+		outOfTime := errors.NewStorageError("claim kept", context.DeadlineExceeded)
+
+		f = &fakeSequentialStore{shedErr: outOfTime}
+		got, err = FinishRollBackCreating(ctx, logger, f, tx, shed, false)
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+		require.False(t, got)
+
+		f = &fakeSequentialStore{
+			createErrs: []error{errors.NewTxExistsError("rolling back")},
+			existing:   meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed},
+			shedErr:    outOfTime,
+			spends:     []*Spend{{}},
+		}
+		_, _, err = SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
+		require.Len(t, f.shedSpends, 1, "settle had the spends freed on the hold")
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+
+		// A block that finds another holder at work looks again until the rollback ends, then
+		// clears the hold and spends again.
+		// The call spent, so a reversed rollback is opened again to free what it spent.
+		for _, reversed := range []bool{false, true} {
+			waiting := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				createMeta:  &meta.Data{},
+				existing:    meta.Data{Creating: true, RollingBack: true, Reversed: reversed, Attempt: shed},
+				shedSeq:     []ShedRollbackStep{ShedRollbackBusy, ShedRollbackReversed},
+				clearResult: true,
+				spends:      []*Spend{{}},
+			}
+
+			_, _, err = SequentialSpendAndCreate(ctx, logger, waiting, tx, 100, false, WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.Equal(t, []string{"spend", "create", "getmeta", "finishShed", "getmeta", "finishShed", "clear", "spend", "create"}, waiting.callSeq)
+			require.Len(t, waiting.shedSpends[0], 2, "every input of the tx, reversed %t", reversed)
+			require.Len(t, waiting.shedSpends[1], 2, "every input of the tx, reversed %t", reversed)
+		}
+
+		// An open or reversed rollback is finished only with every input of the transaction, which frees
+		// the call's own spends, here one of two, with them. A txid the transaction does not hash to
+		// finishes nothing: the call waits for the hold and has its own spends freed on it.
+		open := meta.Data{Creating: true, RollingBack: true, Attempt: shed}
+		reversed := meta.Data{Creating: true, RollingBack: true, Reversed: true, Attempt: shed}
+		hold := meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed}
+
+		for name, tc := range map[string]struct {
+			opts  []CreateOption
+			found meta.Data
+			steps []ShedRollbackStep
+			seq   []string
+			given []int // the number of spends of each FinishShedRollback
+		}{
+			"an open rollback of its own txid": {
+				found: open,
+				steps: []ShedRollbackStep{ShedRollbackReversed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed"},
+				given: []int{2},
+			},
+			"a reversed rollback of its own txid": {
+				found: reversed,
+				steps: []ShedRollbackStep{ShedRollbackReversed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed"},
+				given: []int{2},
+			},
+			"a txid it does not hash to": {
+				opts:  []CreateOption{WithTXID(&chainhash.Hash{1})},
+				found: reversed,
+				steps: []ShedRollbackStep{ShedRollbackFreed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "getmeta", "clear", "finishShed"},
+				given: []int{1},
+			},
+		} {
+			f := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				existingSeq: []meta.Data{hold, tc.found, hold},
+				shedSeq:     tc.steps,
+				createMeta:  &meta.Data{},
+				spends:      []*Spend{{}},
+			}
+
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, tc.opts...)
+			require.ErrorIs(t, err, errors.ErrStorageError, name)
+			require.Nil(t, spends, "%s: nothing is left for the caller to reverse", name)
+			require.Equal(t, tc.seq, f.callSeq, name)
+
+			given := make([]int, 0, len(f.shedSpends))
+			for _, spends := range f.shedSpends {
+				given = append(given, len(spends))
+			}
+
+			require.Equal(t, tc.given, given, name)
+		}
+
+		// While a live holder keeps the hold, the call has its own spends freed under the claim and is
+		// told to retry.
+		for name, steps := range map[string][]ShedRollbackStep{
+			"beside a hold":            {ShedRollbackFreed},
+			"behind another holder":    {ShedRollbackBusy, ShedRollbackFreed},
+			"beside a finished unwind": {ShedRollbackReversed},
+		} {
+			f := &fakeSequentialStore{
+				createErrs: []error{errors.NewTxExistsError("rolling back")},
+				existing:   meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed},
+				shedSeq:    steps,
+				spends:     []*Spend{{}},
+			}
+			calls := len(steps)
+
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
+			require.ErrorIs(t, err, errors.ErrStorageError, name)
+			require.True(t, errors.IsRetryableError(err), "%s: %v", name, err)
+			require.Nil(t, spends, "%s: nothing is left for the caller to reverse", name)
+			require.NotContains(t, f.clearAdopt, true, "%s: outside block context no hold is taken over", name)
+			require.NotEmpty(t, f.clearAdopt, name)
+			require.Len(t, f.shedSpends, calls, name)
+			require.Equal(t, f.spends, f.shedSpends[0], "%s: the spends of this call", name)
+			require.Zero(t, f.unspendCalls, "%s: nothing is freed outside the claim", name)
+		}
+	})
+
 	t.Run("a reversed record is only ended", func(t *testing.T) {
 		f := &fakeSequentialStore{takeDeclined: true, leasesLive: -1}
 
@@ -4227,6 +4665,16 @@ func TestSettleTentativeInTheWay(t *testing.T) {
 		}
 	})
 
+	t.Run("on a store that holds losers a conflicting record is settled without a re-spend", func(t *testing.T) {
+		existing := meta.Data{Creating: true, Finalizing: true, Conflicting: true, Attempt: attempt}
+		f := &fakeSequentialStore{holds: true, spends: []*Spend{{}, {}}, existing: existing, beginDeclined: true}
+
+		settled, err := settle(f, &existing)
+		require.NoError(t, err)
+		require.True(t, settled, "the record is final, and the conflicting fallback of the block finds it")
+		require.Equal(t, []string{"getmeta", "lease", "conflicting", "finalize"}, f.callSeq)
+	})
+
 	t.Run("a failed read of the leases is an error and nothing is rolled back", func(t *testing.T) {
 		f := &fakeSequentialStore{spends: []*Spend{{}, {Err: errors.ErrSpent}}, spendErr: errors.NewUtxoError("spend failed", errors.ErrSpent), leasesErr: errors.NewStorageError("read failed")}
 
@@ -4352,6 +4800,87 @@ func TestSequentialSpendAndCreateCopiesTheParentsPositionsFromItsSpends(t *testi
 	}
 }
 
+// listingSpenderStore is a laneSpenderStore at lanes that keeps records' parent lists and whose
+// read of the parents' positions fails with readErr.
+type listingSpenderStore struct {
+	laneSpenderStore
+	readErr      error
+	writeErr     error
+	listFailures int
+}
+
+func (l *listingSpenderStore) LaneStrict() bool                  { return true }
+func (l *listingSpenderStore) ParentLaneListsOn() bool           { return true }
+func (l *listingSpenderStore) CountParentLaneListFailures(n int) { l.listFailures += n }
+
+func (l *listingSpenderStore) ReadLanePositions(context.Context, []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	return nil, l.readErr
+}
+
+func (l *listingSpenderStore) WriteCreatingParentLanePositions(_ context.Context, txids []chainhash.Hash, _ [][]byte, _ [][]uint64) []error {
+	errs := make([]error, len(txids))
+	for i := range errs {
+		errs[i] = l.writeErr
+	}
+
+	return errs
+}
+
+// A create-first list write runs on a context of its own, so one that ran out of it is retryable.
+// Every other error keeps what callers read in it.
+func TestSequentialSpendAndCreateCreateFirstListWriteError(t *testing.T) {
+	parent := chainhash.Hash{0xa}
+
+	for _, tc := range []struct {
+		name          string
+		writeErr      error
+		parentMissing bool
+	}{
+		{name: "the write ran out of time", writeErr: errors.NewStorageError("write", context.DeadlineExceeded)},
+		{name: "a lane refusal is passed on", writeErr: NewLaneParentMissingError(&parent, 0), parentMissing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &listingSpenderStore{writeErr: tc.writeErr}
+			f.spends = []*Spend{{TxID: &parent, ParentLanePosition: lane.Pack(3, 2)}}
+			f.createMeta = &meta.Data{Attempt: []byte{1}}
+			f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f,
+				childOf(t, []chainhash.Hash{parent}, []uint32{0}), 100, true)
+			require.Error(t, err)
+
+			if !tc.parentMissing {
+				require.True(t, errors.IsRetryableError(err), "%v", err)
+			}
+
+			require.False(t, errors.IsContextError(err), "%v", err)
+			require.Equal(t, tc.parentMissing, IsLaneParentMissing(err), "%v", err)
+			require.Zero(t, f.finalizeCalls, "the record stays creating")
+		})
+	}
+}
+
+// A spend-first create at lanes that cannot read a parent writes no record and keeps its spends,
+// because the transaction may already be stored and own them.
+func TestSequentialSpendAndCreateKeepsItsSpendsWhenAParentCannotBeRead(t *testing.T) {
+	parent := chainhash.Hash{0xa}
+	tx := childOf(t, []chainhash.Hash{parent}, []uint32{0})
+
+	f := &listingSpenderStore{readErr: errors.NewStorageError("refused")}
+	f.spends = []*Spend{{TxID: &parent}}
+	f.createMeta = &meta.Data{}
+	f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+
+	_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, tx, 100, false,
+		WithProposedLanePosition(lane.Pack(3, 1)), WithProposedParentLanePositions([]uint64{lane.Pack(3, 2)}))
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.True(t, IsCreateOutcomeUnknown(err), "%v", err)
+	require.Len(t, spends, 1, "the live spends are returned")
+	require.Zero(t, f.createCalls)
+	require.Zero(t, f.unspendCalls)
+	require.Equal(t, 1, f.listFailures)
+}
+
 // endConflicting leaves the text of a failed finalize out of the error it returns, for the same
 // reason its mark branch does: the retry predicate reads a context error in the text and would
 // classify a timeout of the finalize's own bound as not retryable, so the pass would not repeat.
@@ -4397,8 +4926,8 @@ type positionedRollForwarder struct {
 	readErr  error
 }
 
-func (p positionedRollForwarder) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
-	return p.position, nil, p.readErr
+func (p positionedRollForwarder) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, OwedSlotMoves, error) {
+	return p.position, OwedSlotMoves{}, p.readErr
 }
 
 // Every roll-forward re-spends at the position the record holds and moves a slot that another spend
@@ -4564,10 +5093,12 @@ type adoptingStore struct {
 	// readErr fails every ReadRecordLanes.
 	readErr error
 	// recordOwed is the slot moves the record lists as owed, which ReadRecordLanes answers.
-	recordOwed []uint32
+	recordOwed OwedSlotMoves
 	reads      int
-	// settled are the inputs each settle removed, and settledAt the position it named.
-	settled   [][]uint32
+	// refused is a rewrite that lands nothing and fails nothing, as a filtered write does.
+	refused bool
+	// settled is what each settle named, and settledAt the position it named.
+	settled   []OwedSlotMoves
 	settledAt []uint64
 	// calls are the store calls in order: create, rewrite, read, settle.
 	calls []string
@@ -4579,21 +5110,21 @@ func (a *adoptingStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	return a.fakeSequentialStore.Create(ctx, tx, blockHeight, opts...)
 }
 
-func (a *adoptingStore) RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) error {
+func (a *adoptingStore) RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) (bool, error) {
 	a.calls = append(a.calls, "rewrite")
 	a.rewrites = append(a.rewrites, rewrites)
 	a.rewrittenTo = append(a.rewrittenTo, rewrites[0].To)
 	a.rewriteCtxErrs = append(a.rewriteCtxErrs, ctx.Err())
 
-	return a.rewriteErr
+	return a.rewriteErr == nil && !a.refused, a.rewriteErr
 }
 
-func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
+func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, OwedSlotMoves, error) {
 	a.calls = append(a.calls, "read")
 	a.reads++
 
 	if a.readErr != nil {
-		return lane.None, nil, a.readErr
+		return lane.None, OwedSlotMoves{}, a.readErr
 	}
 
 	if len(a.recordPositions) > 0 {
@@ -4606,9 +5137,9 @@ func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint6
 	return a.recordPosition, a.recordOwed, nil
 }
 
-func (a *adoptingStore) SettleSlotLaneMoves(_ context.Context, _ *chainhash.Hash, position uint64, inputs []uint32) error {
+func (a *adoptingStore) SettleSlotLaneMoves(_ context.Context, _ *chainhash.Hash, position uint64, moved OwedSlotMoves) error {
 	a.calls = append(a.calls, "settle")
-	a.settled = append(a.settled, inputs)
+	a.settled = append(a.settled, moved)
 	a.settledAt = append(a.settledAt, position)
 
 	return nil
@@ -4668,7 +5199,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: proposed, To: other}}, a.rewrites[0])
 		require.Equal(t, &[]uint32{1}, a.createOptions.SlotMovesOwed, "the create records the move it leaves")
 		require.Equal(t, []string{"create", "rewrite", "settle"}, a.calls, "the rewrite never holds the create, and its move is settled after it")
-		require.Equal(t, [][]uint32{{1}}, a.settled)
+		require.Equal(t, []OwedSlotMoves{{All: true, Inputs: []uint32{1}}}, a.settled)
 		require.Equal(t, []uint64{other}, a.settledAt)
 		require.Zero(t, a.reads, "the create wrote the record, so nothing is read")
 		require.Equal(t, burned+1, burnCount("adopttest", LaneBurnAdopted, CallerUnknown), "the proposal burns as adopted")
@@ -4878,33 +5409,71 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		a := newStore(t, held(other), fresh())
 		a.createErr = errors.NewTxExistsError("exists")
 		a.recordPosition = record
-		a.recordOwed = []uint32{0, 1}
+		a.recordOwed = OwedSlotMoves{Inputs: []uint32{0, 1}}
 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "rewrite", "settle"}, a.calls)
-		require.Equal(t, [][]uint32{{0}}, a.settled, "only the input whose repeat answered its slot")
+		require.Equal(t, []OwedSlotMoves{{Inputs: []uint32{0}}}, a.settled, "only the input whose repeat answered its slot")
 		require.Equal(t, []uint64{record}, a.settledAt)
 
 		b := newStore(t, held(record), held(record))
 		b.createErr = errors.NewTxExistsError("exists")
 		b.recordPosition = record
-		b.recordOwed = []uint32{1}
+		b.recordOwed = OwedSlotMoves{Inputs: []uint32{1}}
 
 		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, b, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "settle"}, b.calls, "a slot already moved is settled with nothing to send")
-		require.Equal(t, [][]uint32{{1}}, b.settled)
+		require.Equal(t, []OwedSlotMoves{{Inputs: []uint32{1}}}, b.settled)
 
 		c := newStore(t, held(other), held(other))
 		c.createErr = errors.NewTxExistsError("exists")
 		c.recordPosition = record
-		c.recordOwed = []uint32{0, 1}
+		c.recordOwed = OwedSlotMoves{Inputs: []uint32{0, 1}}
 		c.rewriteErr = errors.NewStorageError("down")
 
 		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, c, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "rewrite"}, c.calls, "a failed move settles nothing")
+	})
+
+	// A record that owes every input is settled only when every input answered, and a refused move is
+	// still owed, listed by its index or not.
+	t.Run("an existing record that owes every move", func(t *testing.T) {
+		all := OwedSlotMoves{All: true}
+		listed := OwedSlotMoves{Inputs: []uint32{0, 1}}
+
+		for name, tc := range map[string]struct {
+			spends  []*Spend
+			owed    OwedSlotMoves
+			refused bool
+			want    []OwedSlotMoves
+		}{
+			"every input answered":   {spends: []*Spend{held(record), held(other)}, owed: all, want: []OwedSlotMoves{{All: true, Inputs: []uint32{0, 1}}}},
+			"one input not answered": {spends: []*Spend{held(other), fresh()}, owed: all},
+			"a move refused":         {spends: []*Spend{held(record), held(other)}, owed: all, refused: true},
+			"a listed move refused":  {spends: []*Spend{held(record), held(other)}, owed: listed, refused: true},
+		} {
+			a := newStore(t, tc.spends...)
+			a.createErr = errors.NewTxExistsError("exists")
+			a.recordPosition = record
+			a.recordOwed = tc.owed
+			a.refused = tc.refused
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
+			require.ErrorIs(t, err, errors.ErrTxExists, name)
+			require.Equal(t, tc.want, a.settled, name)
+		}
+	})
+
+	t.Run("a create whose own move is refused settles nothing", func(t *testing.T) {
+		a := newStore(t, held(other), fresh())
+		a.refused = true
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
+		require.NoError(t, err)
+		require.Empty(t, a.settled)
 	})
 
 	// A taken proposal the spends carried into the parents' slots never goes back for reuse, adopted

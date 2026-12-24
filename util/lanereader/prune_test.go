@@ -381,6 +381,104 @@ func TestPruneJudgeEachReason(t *testing.T) {
 	}
 }
 
+// A conflict loser is removed only when no block the index holds took its position. A block that did
+// keeps it, and an answer that cannot be judged, or a snapshot behind the pruner, retries.
+func TestPruneJudgeLoser(t *testing.T) {
+	loser := lane.Pack(7, 500)
+
+	cases := []struct {
+		name   string
+		chain  func(p *pruneIndex) *pruneIndex
+		noPos  bool
+		height uint32
+		fate   LoserFate
+		want   PruneVerdict
+	}{
+		{
+			name:  "no block took it",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)) },
+			fate:  LoserRemove,
+			want:  PruneVerdict{PruneDelete, ReasonConflicting},
+		},
+		{
+			name:  "a main chain block took it deep",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			fate:  LoserKeep,
+			want:  PruneVerdict{PruneKeep, ReasonSettled},
+		},
+		{
+			name:  "a main chain block took it shallow",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(250, laneRows(t, 7, 500)) },
+			fate:  LoserKeep,
+			want:  PruneVerdict{PruneKeep, ReasonParentShallow},
+		},
+		{
+			name: "only a fork block took it",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(150, laneRows(t, 7, 499)).fork(5000, 249, 250, laneRows(t, 7, 500))
+			},
+			fate: LoserKeep,
+			want: PruneVerdict{PruneKeep, ReasonConflicting},
+		},
+		{
+			name:   "no block took it, in a snapshot behind the pruner",
+			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)) },
+			height: 301,
+			fate:   LoserRetry,
+			want:   PruneVerdict{PruneKeep, ReasonConflicting},
+		},
+		{
+			name:  "no position",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)) },
+			noPos: true,
+			fate:  LoserRetry,
+			want:  PruneVerdict{PruneCannotJudge, ReasonNoPosition},
+		},
+		{
+			name:  "a position below anything the index loaded",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 900)) },
+			fate:  LoserRetry,
+			want:  PruneVerdict{PruneCannotJudge, ReasonNotLoaded},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pos, height := loser, uint32(300)
+			if tc.noPos {
+				pos = lane.None
+			}
+
+			if tc.height != 0 {
+				height = tc.height
+			}
+
+			j := tc.chain(newPruneIndex(t, testFoldDepth)).build(300).PruneJudge(PruneStoreAerospike)
+
+			fate, verdict := j.JudgeLoser(pos, height)
+			require.Equal(t, tc.fate, fate)
+			require.Equal(t, tc.want, verdict)
+		})
+	}
+
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
+	r.idx.Store(lane.NewIndex(testFoldDepth))
+
+	j := r.PruneJudge(PruneStoreAerospike)
+	before := verdictCount(PruneStoreAerospike, "delete", PruneCannotJudge, ReasonNotReady)
+
+	fate, verdict := j.JudgeLoser(loser, 300)
+	require.Equal(t, LoserRetry, fate, "no snapshot")
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, verdict)
+
+	j.Done()
+	require.InDelta(t, before+1, verdictCount(PruneStoreAerospike, "delete", PruneCannotJudge, ReasonNotReady), 0, "counted beside today's delete")
+
+	fate, verdict = (*PruneJudge)(nil).JudgeLoser(loser, 300)
+	require.Equal(t, LoserRetry, fate)
+	require.Equal(t, PruneVerdict{}, verdict)
+}
+
 // What a store at rows or lanes does with each verdict on a record today deletes: a conflict loser
 // goes whatever the lane rule says, a keep or a fault is pushed back, a passing reason retries.
 func TestPruneVerdictFate(t *testing.T) {
@@ -637,6 +735,46 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 	parent := &PruneCandidate{Parent: chainhash.Hash{0x42}, ParentPos: lane.Pack(9, 41)}
 	j.Judge(TodayDelete, parent)
 	require.Contains(t, log.last(), "decided by parent "+parent.Parent.String())
+}
+
+// TestPruneJudgeDecideCountsLikeJudgeSpenderAndNeverLogs: Decide gives JudgeSpender's verdict and
+// spender and counts it the same, but logs no disagreement in either direction, where JudgeSpender
+// does.
+func TestPruneJudgeDecideCountsLikeJudgeSpenderAndNeverLogs(t *testing.T) {
+	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)).build(300)
+	log := &warnLogger{}
+	r.logger = log
+
+	settled := candidate(lane.Pack(7, 500), lane.Pack(9, 40))
+	unmined := candidate(lane.Pack(7, 500), lane.Pack(9, 41))
+
+	j := r.PruneJudge(PruneStoreAerospike)
+	count := func(today, lanes, reason string) float64 {
+		return verdictCount(PruneStoreAerospike, today, lanes, reason)
+	}
+	before := count(PruneDelete, PruneKeep, ReasonSpenderUnmined)
+
+	for range disagreementsLogged + 1 {
+		v, spender := j.Decide(TodayDelete, unmined)
+		require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, v)
+		require.Same(t, &unmined.Spenders[0], spender, "the spender that kept the parent, as JudgeSpender returns it")
+	}
+
+	v, _ := j.Decide(TodayKeep, settled)
+	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, v)
+	require.Empty(t, log.warns, "Decide never logs")
+
+	j.Done()
+	require.Equal(t, before+float64(disagreementsLogged+1), count(PruneDelete, PruneKeep, ReasonSpenderUnmined), "and counts as JudgeSpender does")
+
+	gotJudged, _ := j.JudgeSpender(TodayDelete, unmined)
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, gotJudged)
+	require.Len(t, log.warns, 1, "JudgeSpender logs the same disagreement")
+
+	var none *PruneJudge
+	noneVerdict, noneSpender := none.Decide(TodayDelete, unmined)
+	require.Equal(t, PruneVerdict{}, noneVerdict)
+	require.Nil(t, noneSpender)
 }
 
 // TestPruneJudgeRetire walks each answer the identity rule gives transaction T at lane 7 position 500,

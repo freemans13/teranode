@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -43,8 +44,7 @@ import (
 // after a restart is read back. A record it still cannot judge (no lane position, a row the index
 // cannot read back, or a record to load that came without its parents) fails the reload, as do a
 // store that cannot read the window and a cap that cannot be read, which leaves the window nowhere
-// to start. A record with more parents than the store carries positions for
-// cannot be judged by the rows, so the running cap skips and locks it (laneWindowLoad.parentsNotCarried). A failed reload is retried as today: a reset's reload by
+// to start. A failed reload is retried as today: a reset's reload by
 // its retry, a start's by the start failing, except a start whose target is not worth waiting for
 // (laneReloadNeedsNewTarget), which leaves the load to a reset onto the current tip
 // (BlockAssembler.loadUnminedAtStart).
@@ -204,10 +204,6 @@ func laneCapGrants(c *lane.Cap) map[uint8]lane.CapGrant {
 	return caps
 }
 
-// laneRecParentsNotCarried: the reload's own outcome, never the dry run's, for a record whose parents
-// are more than the store carries positions for (laneWindowLoad.parentsNotCarried).
-const laneRecParentsNotCarried = "parents_not_carried"
-
 // laneWindowLoad is the reload's UnminedTxIterator at rows and lanes: the window read, judged.
 type laneWindowLoad struct {
 	judge  laneWindowJudge
@@ -217,9 +213,6 @@ type laneWindowLoad struct {
 	repairsUnminedSince bool
 	// capActs is reloadCap.acts: the cap skips and locks what is over it, and does not only count it.
 	capActs bool
-	// parentsByRows: the reload's parent check judges each parent by the position the record carries
-	// for it (parentRows), at lanes with blockassembly_onRestartValidateParentChain on.
-	parentsByRows bool
 	// rc is the reload's cap, given minedLocked once the read ends.
 	rc *reloadCap
 	// minedLocked holds, at lanes where the cap acts, the records the rows call mined that were read
@@ -228,6 +221,14 @@ type laneWindowLoad struct {
 	// the window reads.
 	minedLocked []chainhash.Hash
 	handedOver  bool
+
+	// poolable is the copy of BlockAssembler.skippedForkPoolable the load took when it opened, and
+	// seen the ones of it the window read returned. The others are read by hash after the window
+	// (utxo.LaneWindow.Only). Only the read's goroutine touches seen.
+	poolable map[chainhash.Hash]struct{}
+	seen     map[chainhash.Hash]struct{}
+	// onLoaded is called once, when the read has ended without an error.
+	onLoaded func()
 
 	batches chan []*utxo.UnminedTransaction
 	cancel  context.CancelFunc
@@ -283,7 +284,6 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		}},
 		repairsUnminedSince: !stopsMinedWrites,
 		capActs:             rc.acts,
-		parentsByRows:       stopsMinedWrites && b.settings.BlockAssembly.OnRestartValidateParentChain,
 		cancel:              cancel,
 		rc:                  rc,
 		batches:             make(chan []*utxo.UnminedTransaction, 4),
@@ -295,13 +295,25 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	window.Wants = l.judge.wants
 	l.window = window
 
+	// The set is read here, while the loop that owns it waits for the load. A load that does not
+	// finish leaves nothing for clearSkippedForkReload.
+	b.skippedForkPoolableLoaded.Store(nil)
+
+	l.poolable = maps.Clone(b.skippedForkPoolable)
+	l.seen = make(map[chainhash.Hash]struct{}, len(l.poolable))
+	l.onLoaded = func() {
+		if len(l.poolable) > 0 {
+			b.skippedForkPoolableLoaded.Store(&l.poolable)
+		}
+	}
+
 	b.logger.Infof("[loadUnminedTransactions] reading the lane window from %s (height %d) for target at %d", window.From.UTC().Format(time.RFC3339Nano), window.FromHeight, rc.height)
 
 	go func() {
 		defer close(l.done)
 		defer close(l.batches)
 
-		l.stats, l.err = reader.ReadLaneWindow(readCtx, window, func(batch []utxo.LaneWindowRecord) error {
+		judge := func(batch []utxo.LaneWindowRecord) error {
 			out, err := l.judgeBatch(batch)
 			if err != nil {
 				return err
@@ -317,7 +329,26 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 			case <-readCtx.Done():
 				return readCtx.Err()
 			}
-		})
+		}
+
+		l.stats, l.err = reader.ReadLaneWindow(readCtx, window, judge)
+
+		// The window may not hold every record a skipped fork block's transactions are in (on Aerospike,
+		// one last updated before its start), so those it did not return are read by hash. On utxoset
+		// the window reads every body still on disk, so this reads only what it did not return.
+		if unseen := l.unseenPoolable(); l.err == nil && len(unseen) > 0 {
+			b.logger.Infof("[loadUnminedTransactions] the lane window did not return %d transactions of skipped fork blocks, reading them by hash", len(unseen))
+
+			var only utxo.LaneWindowStats
+
+			only, l.err = reader.ReadLaneWindow(readCtx, utxo.LaneWindow{Only: unseen, Wants: window.Wants, SkipMissingExternal: window.SkipMissingExternal}, judge)
+
+			l.stats.Records += only.Records
+			l.stats.Bytes += only.Bytes
+			l.stats.External += only.External
+			l.stats.ExternalRead += only.ExternalRead
+			l.stats.Duration += only.Duration
+		}
 
 		if l.err == nil {
 			b.logger.Infof("[loadUnminedTransactions] read the lane window: %d records, %d bytes, in %s (%d external, %d of them read); by outcome %v",
@@ -328,6 +359,19 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	return l, nil
 }
 
+// unseenPoolable is the transactions of the poolable set no record of the window read has named.
+func (l *laneWindowLoad) unseenPoolable() []chainhash.Hash {
+	var unseen []chainhash.Hash
+
+	for hash := range l.poolable {
+		if _, ok := l.seen[hash]; !ok {
+			unseen = append(unseen, hash)
+		}
+	}
+
+	return unseen
+}
+
 // judgeBatch judges one batch of the window read into what the reload loads. It skips a transaction it
 // already passed on: the store can return one twice, and the batch load would put both in a subtree.
 func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.UnminedTransaction, error) {
@@ -335,6 +379,11 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 
 	for i := range batch {
 		rec := &batch[i]
+
+		// A pagination record carries its master's txid but not its transaction, so it does not count.
+		if _, ok := l.poolable[rec.Hash]; ok && !rec.NotMaster {
+			l.seen[rec.Hash] = struct{}{}
+		}
 
 		if _, repeat := l.passed[rec.Hash]; repeat {
 			continue
@@ -396,17 +445,6 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane window's record %s came without its parents, so the reload cannot load it", rec.Hash.String())
 			}
 
-			if rec.ParentsNotCarried && !rec.Tx.Skip {
-				var err error
-				if outcome, err = l.parentsNotCarried(rec); err != nil {
-					return nil, err
-				}
-
-				out = append(out, rec.Tx)
-
-				break
-			}
-
 			if parentPositionsMissing(rec) {
 				lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
 
@@ -442,30 +480,6 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 	return out, nil
 }
 
-// parentsNotCarried routes a record the reload would load whose parents are more than the store carries
-// positions for (utxo.LaneWindowRecord.ParentsNotCarried), so nothing can judge them by the rows.
-// Where the cap acts it cannot tell whether a parent is over the cap, so it skips and locks the record
-// as one spending a record over it. Where the parent check judges parents by the rows, it leaves the
-// record out as a Skip record, its children with it, as one whose parents cannot be read; a load that
-// keeps the children of what it leaves out fails instead, as the store's read fails for such a record.
-// Elsewhere nothing reads the positions, and it loads. The window reload runs at rows and lanes, where
-// lane input is strict and the cap always acts, so only the first route runs there today.
-func (l *laneWindowLoad) parentsNotCarried(rec *utxo.LaneWindowRecord) (string, error) {
-	switch {
-	case l.capActs:
-		rec.Tx.ParentOverCap = true
-	case !l.parentsByRows:
-	case !l.window.SkipMissingExternal:
-		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
-
-		return "", errors.NewProcessingError("[loadUnminedTransactions] the lane window's record %s carries no lane positions for its %d parents, more than a record carries, and the load keeps the children of what it leaves out", rec.Hash.String(), len(rec.Tx.TxInpoints.ParentTxHashes))
-	default:
-		rec.Tx.Skip = true
-	}
-
-	return laneRecParentsNotCarried, nil
-}
-
 // parentRows is the view the reload's parent check judges parents by: the target's chain at lanes,
 // where nothing clears a mined parent's unmined_since or writes its block IDs; nil otherwise, for the
 // check's own reading of those fields.
@@ -497,6 +511,10 @@ func (l *laneWindowLoad) Next(ctx context.Context) ([]*utxo.UnminedTransaction, 
 	if !l.handedOver {
 		l.handedOver = true
 		l.rc.minedLocked = append(l.rc.minedLocked, l.minedLocked...)
+
+		if l.onLoaded != nil {
+			l.onLoaded()
+		}
 	}
 
 	return nil, nil
