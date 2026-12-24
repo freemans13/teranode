@@ -665,11 +665,13 @@ type listLaneStore interface {
 }
 
 // ParentLanePositionsRepairer is a store that rewrites the copy of their parents' lane positions on
-// records it already holds: txids[i] gets parents[i]. A below-checkpoint list calls it for a child
-// whose copy turned out missing or wrong. A nil parents[i] removes the copy. Each write goes
-// through only while the record still holds own[i] as its own lane position (lane.None: none) and
-// held[i] as its copy (nil: none), the ones the list wrote or read, so a record deleted and created
-// again, or a copy another attempt wrote, since the list saw it is left as it is.
+// records it already holds: txids[i] gets parents[i]. A list calls it when it ends (listLanes.settle),
+// below the checkpoint or netted, for a child whose copy turned out missing or wrong. A nil parents[i]
+// removes the copy. A record is rewritten only if it still holds own[i] as its own lane position
+// (lane.None: none) and held[i] as its copy (nil: none), the ones the list wrote or read, so a record
+// deleted and created again, or a copy another attempt wrote, since the list saw it is left as it is.
+// A replacement that fails or stops leaves a record naming one whole copy, the old one or the new.
+// Aerospike compares a copy stored in parts under its creation lock, not in the write itself.
 type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }
@@ -697,7 +699,9 @@ const listLaneRepairTimeout = 10 * time.Second
 // position, give the copy that settle then writes with one more write: a parent that was already
 // stored keeps its older position, a parent whose combined call adopted another validator's
 // position holds that one, and a child that also spends a parent from outside the list cannot know
-// that parent's position at its create.
+// that parent's position at its create. A netted list's chained record, and a combined call's record
+// at lanes, hold the right copy by the time they are finished, and settle writes none for them
+// (right).
 type listLanes struct {
 	// createFirst is set when the store writes a record before spending its inputs, so a
 	// transaction with no parent in the list has no copy of its parents' positions until
@@ -712,6 +716,12 @@ type listLanes struct {
 	// wrote[i] is whether the first wave created record i. The record holds positions[i] unless its
 	// combined call adopted another position, which its result's Meta then names.
 	wrote []bool
+	// right[i] is set once record i is known to hold its parents' own positions, so settle writes
+	// no copy for it.
+	right []bool
+	// callsWriteLists is set when a combined call's record holds its parents' own positions by the
+	// time it is finished: at lanes, in either order.
+	callsWriteLists bool
 	// stored[i] is the copy of its parents' positions an already stored chained child was read
 	// with, for every one whose record was read.
 	stored map[int][]uint64
@@ -743,11 +753,14 @@ func takeListLanes(ctx context.Context, s SpendAndCreateMultiStore, list *SpendA
 	}
 
 	l := &listLanes{store: store, list: list, txs: txs, positions: positions,
-		copies: make([][]uint64, len(txs)), wrote: make([]bool, len(txs))}
+		copies: make([][]uint64, len(txs)), wrote: make([]bool, len(txs)), right: make([]bool, len(txs))}
 
 	if cf, ok := s.(createFirstOrderStore); ok {
 		l.createFirst = cf.CreateFirstOrder()
 	}
+
+	_, writes := parentListsWriter(s)
+	l.callsWriteLists = writes && laneStrictNow(s)
 
 	for i, parents := range list.ParentsInList {
 		l.copies[i] = inListParentLanes(txs[i], parents, positions)
@@ -886,8 +899,8 @@ func (l *listLanes) copyOption(i int, checked bool, opts ...CreateOption) []Crea
 	return append(opts, WithParentLanePositions(l.copies[i]))
 }
 
-// options returns opts with transaction i's position and, for a chained child, its copy. Without
-// list lanes it returns opts as they are.
+// options returns opts with transaction i's position and its copy when the list has one, marked as
+// proposals when a parent is in the list. Without list lanes it returns opts as they are.
 func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 	if l == nil {
 		return opts
@@ -898,7 +911,11 @@ func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 	// nothing, so it keeps it.
 	opts = append(opts, WithProposedLanePosition(l.positions[i]))
 
-	if l.copies[i] != nil {
+	switch {
+	case l.copies[i] == nil:
+	case len(l.list.ParentsInList[i]) > 0:
+		opts = append(opts, WithProposedParentLanePositions(l.copies[i]))
+	default:
 		opts = append(opts, WithParentLanePositions(l.copies[i]))
 	}
 
@@ -941,6 +958,13 @@ func (l *listLanes) created(i int, ok bool) {
 	}
 }
 
+// finished records that a combined call finished transaction i's record.
+func (l *listLanes) finished(i int) {
+	if l != nil && l.callsWriteLists {
+		l.right[i] = true
+	}
+}
+
 // position is the lane position the list took for transaction i, lane.None without list lanes.
 func (l *listLanes) position(i int) uint64 {
 	if l == nil {
@@ -980,6 +1004,10 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 				}
 
 				counts[LaneBurnAdopted]++
+			}
+
+			if l.right[i] {
+				continue
 			}
 
 			// A transaction with a parent in the list was created with a copy built from the
@@ -1122,6 +1150,7 @@ func (l *listItems) option(i int) CreateOption {
 		o.SubtreeIdxs = nil
 		o.BelowCheckpoint = false
 		o.ParentLanePositions = nil
+		o.proposedParentLanes = false
 		o.TxID = &l.txids[i]
 		o.MinedBlockInfos = l.base.MinedBlockInfos[:l.k:l.k]
 
@@ -1628,7 +1657,7 @@ func spendWaveGrouped(ctx context.Context, bound time.Duration, multi MultiSpend
 
 			// One batch for the whole call, nothing with no race. A failed rewrite is counted by the
 			// store and changes no result.
-			_ = SendSlotLaneRewrites(callCtx, multi, rewrites)
+			_, _ = SendSlotLaneRewrites(callCtx, multi, rewrites)
 
 			cancel()
 		}

@@ -43,6 +43,17 @@ func SetChildDAHBeforeWrite(f func()) {
 	childDAHBeforeWrite = f
 }
 
+// SetAfterParentLanePartsWritten and SetAfterParentLaneMasterWritten install the hooks that run
+// after a create has written the parts of a parent list, and then its master record, and clear them
+// when given nil.
+func SetAfterParentLanePartsWritten(f func() error) {
+	afterParentLanePartsWritten = f
+}
+
+func SetAfterParentLaneMasterWritten(f func() error) {
+	afterParentLaneMasterWritten = f
+}
+
 // SetAfterChildAdoptionFailure installs the hook that runs after a create fails to give the surviving
 // pagination children its attempt token, and clears it when given nil.
 func SetAfterChildAdoptionFailure(f func()) {
@@ -112,8 +123,8 @@ func SetLaneWindowOnlyChunk(n int) (restore func()) {
 	return func() { laneWindowOnlyChunk = was }
 }
 
-// SetMaxParentLanePositions lowers the most parent lane positions a create writes, and returns the
-// function that puts it back.
+// SetMaxParentLanePositions lowers the most parent lane positions one record holds, past which a
+// list is stored in parts, and returns the function that puts it back.
 func SetMaxParentLanePositions(n int) (restore func()) {
 	was := maxParentLanePositions
 	maxParentLanePositions = n
@@ -310,6 +321,15 @@ func SetSentinelRowTimeout(d time.Duration) (restore func()) {
 	sentinelRowTimeout = d
 
 	return func() { sentinelRowTimeout = was }
+}
+
+// SetMaxSlotMovesOwed lowers the most owed slot moves a create records as input indexes, and
+// returns the restore.
+func SetMaxSlotMovesOwed(n int) (restore func()) {
+	old := maxSlotMovesOwed
+	maxSlotMovesOwed = n
+
+	return func() { maxSlotMovesOwed = old }
 }
 
 // SetMaxBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
