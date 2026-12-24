@@ -414,7 +414,7 @@ func (c *Client) Put(policy *aerospike.WritePolicy, key *aerospike.Key, binMap a
 		c.stats.stat.NewStat(sb.String()).AddTime(start)
 	}()
 
-	return c.retryOnOverload(func() aerospike.Error {
+	return c.retryOnOverload(true, func() aerospike.Error {
 		return c.Client.Put(policy, key, binMap)
 	})
 }
@@ -430,7 +430,7 @@ func (c *Client) PutBins(policy *aerospike.WritePolicy, key *aerospike.Key, bins
 
 	defer c.addPutBinsStat(start, bins)
 
-	return c.retryOnOverload(func() aerospike.Error {
+	return c.retryOnOverload(true, func() aerospike.Error {
 		return c.Client.PutBins(policy, key, bins...)
 	})
 }
@@ -474,7 +474,7 @@ func (c *Client) Delete(policy *aerospike.WritePolicy, key *aerospike.Key) (bool
 
 	var existed bool
 
-	err := c.retryOnOverload(func() aerospike.Error {
+	err := c.retryOnOverload(true, func() aerospike.Error {
 		var aerr aerospike.Error
 		existed, aerr = c.Client.Delete(policy, key)
 		return aerr
@@ -512,7 +512,7 @@ func (c *Client) Get(policy *aerospike.BasePolicy, key *aerospike.Key, binNames 
 
 	var record *aerospike.Record
 
-	err := c.retryOnOverload(func() aerospike.Error {
+	err := c.retryOnOverload(false, func() aerospike.Error {
 		var aerr aerospike.Error
 		record, aerr = c.Client.Get(policy, key, binNames...)
 		return aerr
@@ -535,7 +535,7 @@ func (c *Client) Operate(policy *aerospike.WritePolicy, key *aerospike.Key, oper
 
 	var record *aerospike.Record
 
-	err := c.retryOnOverload(func() aerospike.Error {
+	err := c.retryOnOverload(true, func() aerospike.Error {
 		var aerr aerospike.Error
 		record, aerr = c.Client.Operate(policy, key, operations...)
 		return aerr
@@ -565,7 +565,7 @@ func (c *Client) Execute(policy *aerospike.WritePolicy, key *aerospike.Key, pack
 
 	var ret any
 
-	err := c.retryOnOverload(func() aerospike.Error {
+	err := c.retryOnOverload(true, func() aerospike.Error {
 		var aerr aerospike.Error
 		ret, aerr = c.Client.Execute(policy, key, packageName, functionName, args...)
 		return aerr
