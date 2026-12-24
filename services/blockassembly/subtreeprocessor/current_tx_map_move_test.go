@@ -167,7 +167,7 @@ func TestCapturedHalfIsSafeWhileTheOwnerSwapsAndClears(t *testing.T) {
 							}
 						}
 
-						if b, found, err := m.AppendMetaInpoints(nil, h); found && err == nil {
+						if b, _, found, err := m.AppendMetaInpoints(nil, h); found && err == nil {
 							want, _ := inpointsFor(h).Serialize()
 							if string(b) != string(want) {
 								t.Errorf("AppendMetaInpoints returned a wrong record for %s", h)
@@ -233,6 +233,8 @@ func TestMoveForwardBlock_RemainderKeepsInpointsExactly(t *testing.T) {
 
 			go func() {
 				for req := range newSubtreeChan {
+					req.Done()
+
 					if req.ErrChan != nil {
 						req.ErrChan <- nil
 					}

@@ -3,6 +3,8 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,18 +13,23 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
 	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -462,20 +469,52 @@ type flakyReads struct {
 }
 
 func (m *flakyReads) GetWithErr(hash chainhash.Hash) (*subtreepkg.TxInpoints, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.reads++
-
-	if m.fails > 0 {
-		m.fails--
-
+	if m.fail() {
 		return nil, false, errors.NewStorageError("disk tx map read failed")
 	}
 
 	inpoints, found := m.TxInpointsMap.Get(hash)
 
 	return inpoints, found, nil
+}
+
+// fail counts a read and reports whether it is one of those that fail.
+func (m *flakyReads) fail() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.reads++
+
+	if m.fails == 0 {
+		return false
+	}
+
+	m.fails--
+
+	return true
+}
+
+// flakySerializedReads is flakyReads for a map that keeps inpoints serialized.
+type flakySerializedReads struct {
+	*subtreeprocessor.SplitTxInpointsMap
+
+	flaky *flakyReads
+}
+
+func (m *flakySerializedReads) AppendSerialized(dst []byte, hash chainhash.Hash) ([]byte, uint64, bool, error) {
+	if m.flaky.fail() {
+		return dst, 0, false, errors.NewStorageError("disk tx map read failed")
+	}
+
+	return m.SplitTxInpointsMap.AppendSerialized(dst, hash)
+}
+
+func (m *flakySerializedReads) AppendMetaInpoints(dst []byte, hash chainhash.Hash) ([]byte, uint64, bool, error) {
+	if m.flaky.fail() {
+		return dst, 0, false, errors.NewStorageError("disk tx map read failed")
+	}
+
+	return m.SplitTxInpointsMap.AppendMetaInpoints(dst, hash)
 }
 
 // noParents is a ParentTxMap that finds no parent, and counts the reads.
@@ -495,10 +534,13 @@ func TestSubtreeStoreResult_MetaReadFailures(t *testing.T) {
 	tests := []struct {
 		name       string
 		fails      int
+		serialized bool
 		wantStored bool
 	}{
 		{name: "fails then succeeds: meta stored", fails: 1, wantStored: true},
 		{name: "always fails: failed after the retries", fails: 1 << 30},
+		{name: "serialized map fails then succeeds: meta stored", fails: 1, serialized: true, wantStored: true},
+		{name: "serialized map always fails: failed after the retries", fails: 1 << 30, serialized: true},
 	}
 
 	for _, tt := range tests {
@@ -511,8 +553,17 @@ func TestSubtreeStoreResult_MetaReadFailures(t *testing.T) {
 			before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
 			reads := &flakyReads{TxInpointsMap: txMap, fails: tt.fails}
 
+			var parents subtreeprocessor.TxInpointsMap = reads
+
+			if tt.serialized {
+				split, ok := txMap.(*subtreeprocessor.SplitTxInpointsMap)
+				require.True(t, ok)
+
+				parents = &flakySerializedReads{SplitTxInpointsMap: split, flaky: reads}
+			}
+
 			p := startStorePipeline(t, server)
-			result := awaitResult(t, p.store(subtree, reads, false))
+			result := awaitResult(t, p.store(subtree, parents, false))
 
 			if tt.wantStored {
 				require.True(t, result.OK(), "%+v", result)
@@ -966,33 +1017,542 @@ func TestSubtreeStoreOutcome_FailureCountedOncePerRequestAndNothingSettlesAfterT
 	}
 }
 
-// Shutdown during a retry's backoff settles the part as cancelled instead of leaving the result open.
+// Shutdown during a retry's backoff settles each part the entry holds as cancelled instead of
+// leaving the result open.
 func TestSubtreeStoreResult_ShutdownDuringRetryBackoff_Cancelled(t *testing.T) {
-	server, _, _, _ := setup(t)
-	setForTest(t, &subtreeRetryBackoffUnit, time.Hour)
+	for _, tc := range []struct {
+		name          string
+		entry         subtreeRetrySend
+		subtreeStored bool
+	}{
+		{name: "meta only", entry: subtreeRetrySend{subtreeMetaBytes: []byte{1}}, subtreeStored: true},
+		{name: "positions and meta", entry: subtreeRetrySend{subtreePositionsBytes: []byte{1}, subtreeMetaBytes: []byte{1}}, subtreeStored: true},
+		{name: "subtree, positions and meta", entry: subtreeRetrySend{subtreeBytes: []byte{1}, subtreePositionsBytes: []byte{1}, subtreeMetaBytes: []byte{1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, _ := setup(t)
+			setForTest(t, &subtreeRetryBackoffUnit, time.Hour)
 
-	outcome, resultChan := outcomeWithResult()
-	outcome.subtreeStored(false)
+			outcome, resultChan := outcomeWithResult()
+			if tc.subtreeStored {
+				outcome.subtreeStored(false)
+			}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	retryChan := make(chan *subtreeRetrySend, 1)
-	entry := &subtreeRetrySend{subtreeMetaBytes: []byte{1}, outcome: outcome, lastErr: errors.NewStorageError("write failed")}
+			retryChan := make(chan *subtreeRetrySend, 1)
+			entry := tc.entry
+			entry.outcome, entry.lastErr = outcome, errors.NewStorageError("write failed")
 
-	server.handleRetryLogic(ctx, entry, retryChan, "subtree meta")
-	cancel()
+			server.handleRetryLogic(ctx, &entry, retryChan, "subtree meta")
+			cancel()
 
-	result := awaitResult(t, resultChan)
+			result := awaitResult(t, resultChan)
 
-	require.True(t, result.Cancelled, "%+v", result)
-	require.Error(t, result.Err)
-	require.Empty(t, retryChan, "a cancelled entry is not queued again")
+			require.True(t, result.Cancelled, "%+v", result)
+			require.Error(t, result.Err)
+			require.Empty(t, retryChan, "a cancelled entry is not queued again")
+		})
+	}
+}
+
+// reorgFileStore records when each Set starts and whether it stored, and the delete-at height each
+// file was last given. It can refuse delete-at updates of a file type.
+type reorgFileStore struct {
+	blob.Store
+
+	mu        sync.Mutex
+	events    []string
+	dahs      map[fileformat.FileType]uint32
+	refuseDAH map[fileformat.FileType]int
+}
+
+func (s *reorgFileStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	s.mu.Lock()
+	s.events = append(s.events, "begin "+fileType.String())
+	s.mu.Unlock()
+
+	err := s.Store.Set(ctx, key, fileType, value, opts...)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err == nil {
+		s.events = append(s.events, "stored "+fileType.String())
+		s.dahs[fileType] = options.NewFileOptions(opts...).DAH
+	}
+
+	return err
+}
+
+func (s *reorgFileStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	s.mu.Lock()
+	refuse := s.refuseDAH[fileType] > 0
+	if refuse {
+		s.refuseDAH[fileType]--
+	}
+	s.mu.Unlock()
+
+	if refuse {
+		return errors.NewStorageError("delete-at update refused for the test")
+	}
+
+	err := s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+	if err == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		// an extend-only update leaves a permanent file or a later height as it is
+		current, known := s.dahs[fileType]
+		if !options.MergeOptions(nil, opts).ExtendOnly || !known || (current != 0 && dah > current) {
+			s.dahs[fileType] = dah
+		}
+	}
+
+	return err
+}
+
+func (s *reorgFileStore) dah(fileType fileformat.FileType) uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.dahs[fileType]
+}
+
+func (s *reorgFileStore) recorded() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.events)
+}
+
+// requireReorgFilesFirst requires that the positions and meta files were stored before the first
+// write of the subtree file started.
+func (s *reorgFileStore) requireReorgFilesFirst(t *testing.T) {
+	t.Helper()
+
+	events := s.recorded()
+	subtree := slices.Index(events, "begin "+fileformat.FileTypeSubtree.String())
+	require.Positive(t, subtree, "%v", events)
+	require.Contains(t, events[:subtree], "stored "+fileformat.FileTypeSubtreeLanePositions.String(), "%v", events)
+	require.Contains(t, events[:subtree], "stored "+fileformat.FileTypeSubtreeMeta.String(), "%v", events)
+}
+
+// reorgFileServer is a server at migration with the subtree meta setting off, over a subtree store
+// that can be told to refuse writes and records the ones it takes.
+func reorgFileServer(t *testing.T, migration settings.LaneMigration) (*BlockAssembly, *blobfault.Store, *reorgFileStore) {
+	t.Helper()
+
+	server, memoryStore := setupServerWithSettings(t, func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = migration
+		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
+	})
+
+	faults := blobfault.New(memoryStore)
+	store := &reorgFileStore{Store: faults, dahs: map[fileformat.FileType]uint32{}, refuseDAH: map[fileformat.FileType]int{}}
+	server.subtreeStore = store
+
+	return server, faults, store
+}
+
+// positionedSubtree is a block's first subtree, the coinbase placeholder and 7 txs that depend on
+// seed, with the inpoints and lane position of each tx in the map, and the positions in node order.
+func positionedSubtree(t *testing.T, seed int) (*subtreepkg.Subtree, *subtreeprocessor.SplitTxInpointsMap, []uint64) {
+	t.Helper()
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(8)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+
+	txMap := subtreeprocessor.NewSplitTxInpointsMap(16)
+	positions := []uint64{lane.None}
+
+	for i := 1; i < 8; i++ {
+		txHash := chainhash.HashH([]byte(fmt.Sprintf("positioned%d-tx%d", seed, i)))
+		require.NoError(t, subtree.AddNode(txHash, 1, 1))
+
+		inpoints := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{chainhash.HashH(txHash[:])}, []uint32{1, 0})
+		position := lane.Pack(2, uint64(seed*100+i)) //nolint:gosec // small test values
+
+		txMap.SetAt(txHash, &inpoints, position)
+		positions = append(positions, position)
+	}
+
+	return subtree, txMap, positions
+}
+
+// reorgFileFailures reads teranode_lane_reorg_file_failures_total.
+func reorgFileFailures(t *testing.T, fileLabel, reason string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		if f.GetName() != "teranode_lane_reorg_file_failures_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["file"] == fileLabel && labels["reason"] == reason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
+}
+
+// At lanes the positions and meta files are stored before the subtree file with the meta setting
+// off, a tx removed from the pool meanwhile included; at shadow neither is written.
+func TestStoreSubtreeData_ReorgFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		disk      bool
+		class     subtreeprocessor.StoreClass
+		oneSlot   bool // one meta slot and one writer slot
+		want      bool
+	}{
+		{name: "lanes", migration: settings.LaneMigrationLanes, want: true},
+		{name: "lanes, snapshot", migration: settings.LaneMigrationLanes, class: subtreeprocessor.StoreClassSnapshot, want: true},
+		{name: "lanes, one slot of each stage", migration: settings.LaneMigrationLanes, oneSlot: true, want: true},
+		{name: "lanes, disk tx map", migration: settings.LaneMigrationLanes, disk: true, want: true},
+		{name: "shadow", migration: settings.LaneMigrationShadow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, store := reorgFileServer(t, tc.migration)
+			subtree, held, positions := positionedSubtree(t, 1)
+
+			if tc.oneSlot {
+				server.metaSem, server.writeSem = make(chan struct{}, 1), make(chan struct{}, 1)
+			}
+
+			var txMap subtreeprocessor.TxInpointsMap = held
+
+			if tc.disk {
+				disk, err := subtreeprocessor.NewDiskTxMap(subtreeprocessor.DiskTxMapOptions{BasePaths: []string{t.TempDir()}})
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, disk.Close()) })
+
+				for i, node := range subtree.Nodes[1:] {
+					inpoints, ok := held.Get(node.Hash)
+					require.True(t, ok)
+					disk.SetAt(node.Hash, inpoints, positions[i+1])
+				}
+
+				txMap = disk
+			}
+
+			// a tx removed from the pool while its subtree was being stored
+			removed := subtree.Nodes[3].Hash
+			removedInpoints, ok := txMap.Get(removed)
+			require.True(t, ok)
+
+			deleted := txmap.NewSyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx]()
+			deleted.Set(removed, subtreeprocessor.DeletedTx{Inpoints: *removedInpoints, LanePosition: positions[3]})
+			txMap.Delete(removed)
+
+			p := startStorePipeline(t, server)
+			resultChan := make(chan subtreeprocessor.StoreResult, 1)
+			p.in <- subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, DeletedTxs: deleted, ErrChan: make(chan error, 1), Result: resultChan, Class: tc.class}
+
+			result := awaitResult(t, resultChan)
+			require.True(t, result.OK(), "%+v", result)
+			require.Equal(t, tc.want, result.MetaStored)
+			require.Equal(t, !tc.want, result.MetaNotApplicable)
+			p.requireAnnounced(t, subtree.RootHash())
+
+			require.Equal(t, tc.want, exists(t, store, subtree, fileformat.FileTypeSubtreeLanePositions))
+			require.Equal(t, tc.want, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
+
+			if !tc.want {
+				return
+			}
+
+			data, err := store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
+			require.NoError(t, err)
+
+			got, err := lane.SubtreePositionsFor(data, subtree)
+			require.NoError(t, err)
+			require.Equal(t, positions, got)
+
+			data, err = store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta)
+			require.NoError(t, err)
+
+			meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, data)
+			require.NoError(t, err)
+			require.Equal(t, removedInpoints.ParentTxHashes, meta.TxInpoints[3].ParentTxHashes)
+
+			store.requireReorgFilesFirst(t)
+			require.Equal(t, store.dah(fileformat.FileTypeSubtree), store.dah(fileformat.FileTypeSubtreeLanePositions))
+		})
+	}
+}
+
+// A positions or meta write the store does not take holds back the subtree file and its
+// announcement until a retry lands it, and fails the store when the retries run out.
+func TestSubtreeStoreResult_ARefusedReorgFileHoldsTheSubtree(t *testing.T) {
+	const positionsType, metaType = fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta
+
+	for _, tc := range []struct {
+		name      string
+		fileType  fileformat.FileType
+		file      string
+		refusals  int
+		refuseDAH bool // the file is already there and its delete-at update is what is refused
+	}{
+		{name: "positions once", fileType: positionsType, file: lane.ReorgFilePositions, refusals: 1},
+		{name: "positions for ever", fileType: positionsType, file: lane.ReorgFilePositions, refusals: blobfault.Always},
+		{name: "meta once", fileType: metaType, file: lane.ReorgFileMeta, refusals: 1},
+		{name: "meta for ever", fileType: metaType, file: lane.ReorgFileMeta, refusals: blobfault.Always},
+		{name: "the delete-at update of a meta already there, once", fileType: metaType, file: lane.ReorgFileMeta, refusals: 1, refuseDAH: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, faults, store := reorgFileServer(t, settings.LaneMigrationLanes)
+			subtree, txMap, _ := positionedSubtree(t, 2)
+
+			if tc.refuseDAH {
+				require.NoError(t, faults.Set(t.Context(), subtree.RootHash()[:], tc.fileType, []byte{1}))
+				store.refuseDAH[tc.fileType] = tc.refusals
+			} else {
+				faults.OnSetAny(tc.fileType, blobfault.Rule{FailTimes: tc.refusals})
+			}
+
+			p := startStorePipeline(t, server)
+			setForTest(t, &subtreeRetryLimit, 2)
+
+			before := reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed)
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			if tc.refusals == blobfault.Always {
+				require.Error(t, result.Err, "%+v", result)
+				require.False(t, result.SubtreeStored)
+				require.False(t, result.MetaStored)
+				require.NotContains(t, store.recorded(), "begin "+fileformat.FileTypeSubtree.String())
+				require.Greater(t, reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed), before)
+				p.requireNoAnnouncement(t)
+
+				return
+			}
+
+			require.True(t, result.OK(), "%+v", result)
+			require.True(t, result.MetaStored)
+			require.Equal(t, before+1, reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed))
+			p.requireAnnounced(t, subtree.RootHash())
+			require.True(t, exists(t, store, subtree, positionsType))
+			require.True(t, exists(t, store, subtree, metaType))
+
+			if !tc.refuseDAH {
+				store.requireReorgFilesFirst(t)
+			}
+		})
+	}
+}
+
+// Files that cannot be built do not stop the subtree: it is stored and announced without either,
+// counted under both, and the request reports failed.
+func TestSubtreeStoreResult_ReorgFilesThatCannotBeBuilt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spoil func(txMap *subtreeprocessor.SplitTxInpointsMap, hash chainhash.Hash)
+	}{
+		{name: "a tx in neither map", spoil: func(txMap *subtreeprocessor.SplitTxInpointsMap, hash chainhash.Hash) {
+			txMap.Delete(hash)
+		}},
+		{name: "a tx without a lane position", spoil: func(txMap *subtreeprocessor.SplitTxInpointsMap, hash chainhash.Hash) {
+			inpoints, _ := txMap.Get(hash)
+			txMap.Delete(hash)
+			txMap.Set(hash, inpoints)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, store := reorgFileServer(t, settings.LaneMigrationLanes)
+			subtree, txMap, _ := positionedSubtree(t, 3)
+			tc.spoil(txMap, subtree.Nodes[4].Hash)
+
+			p := startStorePipeline(t, server)
+
+			positionsBefore := reorgFileFailures(t, lane.ReorgFilePositions, lane.ReorgFileBuildFailed)
+			metaBefore := reorgFileFailures(t, lane.ReorgFileMeta, lane.ReorgFileBuildFailed)
+
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			require.Error(t, result.Err, "%+v", result)
+			require.False(t, result.Cancelled)
+			require.True(t, result.SubtreeStored)
+			require.False(t, result.MetaStored)
+			p.requireAnnounced(t, subtree.RootHash())
+			require.False(t, exists(t, store, subtree, fileformat.FileTypeSubtreeLanePositions))
+			require.False(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
+			require.Equal(t, positionsBefore+1, reorgFileFailures(t, lane.ReorgFilePositions, lane.ReorgFileBuildFailed))
+			require.Equal(t, metaBefore+1, reorgFileFailures(t, lane.ReorgFileMeta, lane.ReorgFileBuildFailed))
+		})
+	}
+}
+
+// At lanes a subtree found already stored gets both files written when either is missing, and
+// their delete-at heights extended with its own, never shortened, with or without a waiter.
+func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtree(t *testing.T) {
+	const positionsType, metaType = fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta
+
+	// later is a delete-at height past any the server gives
+	const later = uint32(1_000_000)
+
+	for _, tc := range []struct {
+		name      string
+		there     []fileformat.FileType
+		later     bool // the files already there have a later delete-at height
+		newBlock  bool // the subtree file itself is not there
+		refuse    fileformat.FileType
+		refuseDAH fileformat.FileType
+		noResult  bool
+	}{
+		{name: "both there with a later height", there: []fileformat.FileType{positionsType, metaType}, later: true},
+		{name: "both there with a later height, the positions update refused once", there: []fileformat.FileType{positionsType, metaType}, later: true, refuseDAH: positionsType},
+		{name: "only the positions there with a later height", there: []fileformat.FileType{positionsType}, later: true},
+		{name: "only the meta there with a later height", there: []fileformat.FileType{metaType}, later: true},
+		{name: "positions there with a later height, the meta refused once", there: []fileformat.FileType{positionsType}, later: true, refuse: metaType},
+		{name: "meta there with a later height, the positions refused once", there: []fileformat.FileType{metaType}, later: true, refuse: positionsType},
+		{name: "a new subtree, both there with a later height", there: []fileformat.FileType{positionsType, metaType}, later: true, newBlock: true},
+		{name: "neither file there"},
+		{name: "neither file there, no result wanted", noResult: true},
+		{name: "only the meta there", there: []fileformat.FileType{metaType}},
+		{name: "only the positions there", there: []fileformat.FileType{positionsType}},
+		{name: "both there", there: []fileformat.FileType{positionsType, metaType}},
+		{name: "the positions refused once", refuse: positionsType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, faults, store := reorgFileServer(t, settings.LaneMigrationLanes)
+			subtree, txMap, _ := positionedSubtree(t, 4)
+
+			if !tc.newBlock {
+				require.NoError(t, faults.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtree, []byte{1}, options.WithDeleteAt(1)))
+			}
+
+			seeded := uint32(1)
+			if tc.later {
+				seeded = later
+			}
+
+			for _, fileType := range tc.there {
+				require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileType, []byte{1}, options.WithDeleteAt(seeded)))
+			}
+
+			if tc.refuse != "" {
+				faults.OnSetAny(tc.refuse, blobfault.Rule{FailTimes: 1})
+			}
+
+			if tc.refuseDAH != "" {
+				store.refuseDAH[tc.refuseDAH] = 1
+			}
+
+			p := startStorePipeline(t, server)
+
+			if tc.noResult {
+				errChan := make(chan error, 1)
+				p.in <- subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, ErrChan: errChan}
+
+				select {
+				case err := <-errChan:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("the request was never answered")
+				}
+			} else {
+				result := awaitResult(t, p.store(subtree, txMap, false))
+				require.True(t, result.OK(), "%+v", result)
+				require.Equal(t, !tc.newBlock, result.ExistedAlready)
+				require.True(t, result.MetaStored)
+			}
+
+			// the worker announces a subtree found stored; a retry of its files does not
+			p.requireAnnounced(t, subtree.RootHash())
+
+			dah := server.blockAssembler.utxoStore.GetBlockHeight() + server.settings.GlobalBlockHeightRetention
+
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, positionsType, metaType} {
+				require.True(t, exists(t, store, subtree, fileType), fileType.String())
+
+				want := dah
+				if tc.later && slices.Contains(tc.there, fileType) {
+					want = later
+				}
+
+				require.Equal(t, want, store.dah(fileType), fileType.String())
+			}
+		})
+	}
+}
+
+// At lanes a stored subtree whose positions or meta file cannot be checked, or whose delete-at
+// update is refused twice, is a failed result: neither file is reported stored.
+func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtreeThatCannotBeKept(t *testing.T) {
+	const positionsType, metaType = fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta
+
+	for _, tc := range []struct {
+		name      string
+		fileType  fileformat.FileType
+		file      string
+		existsErr bool // Exists errors; otherwise the delete-at update and its retry are refused
+	}{
+		{name: "the positions cannot be checked", fileType: positionsType, file: lane.ReorgFilePositions, existsErr: true},
+		{name: "the meta cannot be checked", fileType: metaType, file: lane.ReorgFileMeta, existsErr: true},
+		{name: "the positions delete-at update refused for good", fileType: positionsType, file: lane.ReorgFilePositions},
+		{name: "the meta delete-at update refused for good", fileType: metaType, file: lane.ReorgFileMeta},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, faults, store := reorgFileServer(t, settings.LaneMigrationLanes)
+			subtree, txMap, _ := positionedSubtree(t, 5)
+
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, positionsType, metaType} {
+				require.NoError(t, faults.Set(t.Context(), subtree.RootHash()[:], fileType, []byte{1}))
+			}
+
+			if tc.existsErr {
+				server.subtreeStore = &existsFaultStore{Store: store, failType: tc.fileType, err: errors.NewStorageError("head object failed")}
+			} else {
+				store.refuseDAH[tc.fileType] = 1 << 30
+			}
+
+			p := startStorePipeline(t, server)
+			before := reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed)
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			require.ErrorIs(t, result.Err, errors.ErrStorageError, "%+v", result)
+			require.False(t, result.OK())
+			require.False(t, result.MetaStored)
+			require.True(t, result.ExistedAlready)
+
+			if !tc.existsErr {
+				require.Greater(t, reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed), before)
+			}
+		})
+	}
 }
 
 // A reset clears the tx map that the store requests of the state it retires were built from. A meta
 // build of such a request that finds no parent is the reset's own side effect: it is cancelled, not
 // failed (issue 2269, PR 4a).
+
+// replaceSubtreeProcessor stops the assembly's subtree processor and makes one, not yet started, that
+// has the assembly's stores and sends its store requests on requests.
+func replaceSubtreeProcessor(t *testing.T, items *baTestItems, requests chan subtreeprocessor.NewSubtreeRequest, opts ...subtreeprocessor.Options) *subtreeprocessor.SubtreeProcessor {
+	t.Helper()
+
+	items.blockAssembler.subtreeProcessor.Stop(t.Context())
+
+	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, requests, opts...)
+	require.NoError(t, err)
+
+	return stp
+}
 
 // supersedeHarness is a real subtree processor whose subtree requests the test takes off the channel
 // and feeds to a store pipeline itself.
@@ -1002,16 +1562,13 @@ type supersedeHarness struct {
 	seq      int
 }
 
-func newSupersedeHarness(t *testing.T) *supersedeHarness {
+func newSupersedeHarness(t *testing.T, opts ...func(*settings.Settings)) *supersedeHarness {
 	t.Helper()
 
 	initPrometheusMetrics()
 
-	items := setupBlockAssemblyTest(t)
-	items.blockAssembler.subtreeProcessor.Stop(t.Context())
-
-	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, items.newSubtreeChan)
-	require.NoError(t, err)
+	items := setupBlockAssemblyTest(t, opts...)
+	stp := replaceSubtreeProcessor(t, items, items.newSubtreeChan)
 
 	stp.Start(t.Context())
 
@@ -1033,7 +1590,12 @@ func (h *supersedeHarness) complete(t *testing.T) subtreeprocessor.NewSubtreeReq
 		inpoints = append(inpoints, &subtreepkg.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}})
 	}
 
-	h.stp.AddBatch(nodes, inpoints)
+	positions := make([]uint64, len(nodes))
+	for i := range positions {
+		positions[i] = lane.Pack(1, uint64(h.seq+i)) //nolint:gosec // small test values
+	}
+
+	h.stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, positions)
 
 	select {
 	case req := <-h.requests:
@@ -1078,8 +1640,32 @@ func (m *pausedParents) Get(hash chainhash.Hash) (*subtreepkg.TxInpoints, bool) 
 }
 
 func TestSubtreeStoreSuperseded_ResetWhileTheMetaBuildIsPaused_ResetDoesNotWaitAndTheBuildIsCancelled(t *testing.T) {
-	server, _, _, _ := setup(t)
-	h := newSupersedeHarness(t)
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+	}{
+		{name: "lanes off", migration: settings.LaneMigrationOff},
+		{name: "lanes", migration: settings.LaneMigrationLanes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server *BlockAssembly
+
+			if tc.migration == settings.LaneMigrationLanes {
+				server, _, _ = reorgFileServer(t, tc.migration)
+			} else {
+				server, _, _, _ = setup(t)
+			}
+
+			requireSupersededBuildIsCancelled(t, server, newSupersedeHarness(t, withLaneMigration(tc.migration)))
+		})
+	}
+}
+
+// requireSupersededBuildIsCancelled resets the processor while server builds the meta of one of its
+// subtrees, and requires the request cancelled and nothing counted as failed.
+func requireSupersededBuildIsCancelled(t *testing.T, server *BlockAssembly, h *supersedeHarness) {
+	t.Helper()
+
 	p := startStorePipeline(t, server)
 
 	req := h.complete(t)
@@ -1096,6 +1682,8 @@ func TestSubtreeStoreSuperseded_ResetWhileTheMetaBuildIsPaused_ResetDoesNotWaitA
 	}
 
 	failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+	positionsBefore := reorgFileFailures(t, lane.ReorgFilePositions, lane.ReorgFileBuildFailed)
+	metaBefore := reorgFileFailures(t, lane.ReorgFileMeta, lane.ReorgFileBuildFailed)
 
 	// the build is blocked inside the map: a reset that waited for it would not return
 	resetDone := make(chan error, 1)
@@ -1116,6 +1704,8 @@ func TestSubtreeStoreSuperseded_ResetWhileTheMetaBuildIsPaused_ResetDoesNotWaitA
 	require.True(t, got.Cancelled, "%+v", got)
 	require.False(t, got.OK())
 	require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed), "a superseded build is not a store failure")
+	require.Equal(t, positionsBefore, reorgFileFailures(t, lane.ReorgFilePositions, lane.ReorgFileBuildFailed))
+	require.Equal(t, metaBefore, reorgFileFailures(t, lane.ReorgFileMeta, lane.ReorgFileBuildFailed))
 }
 
 func TestSubtreeStoreSuperseded_RequestMadeAfterTheReset_StillFailsWhenItsParentIsMissing(t *testing.T) {
@@ -1481,4 +2071,550 @@ func (s existingKeepsDAHStore) Set(ctx context.Context, key []byte, fileType fil
 	}
 
 	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+// blockMoveHarness is a started subtree processor that a test moves block by block, holding every
+// store request it sends. maps records every parent map a request has carried.
+type blockMoveHarness struct {
+	stp      *subtreeprocessor.SubtreeProcessor
+	client   blockchain.ClientI
+	store    blob.Store
+	requests chan subtreeprocessor.NewSubtreeRequest
+	tip      *chainhash.Hash
+	blocks   uint32
+	txs      []chainhash.Hash
+	parents  map[chainhash.Hash]chainhash.Hash
+	maps     map[subtreeprocessor.TxInpointsMap]struct{}
+	dirs     []string
+}
+
+// blockMoveTxCount fills three 4-leaf subtrees behind the coinbase placeholder and leaves the open one empty.
+const blockMoveTxCount = 11
+
+var blockMoveModes = []struct {
+	name string
+	disk bool
+}{{name: "memory map"}, {name: "disk map", disk: true}}
+
+func newBlockMoveHarness(t *testing.T, disk bool) *blockMoveHarness {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	items := setupBlockAssemblyTest(t, func(s *settings.Settings) {
+		s.BlockAssembly.DoubleSpendWindow = 0
+		s.BlockAssembly.TxMapDirs = nil
+		s.BlockAssembly.SubtreeMmapDir = ""
+	})
+
+	h := &blockMoveHarness{
+		client:   items.blockchainClient,
+		store:    items.blobStore,
+		requests: make(chan subtreeprocessor.NewSubtreeRequest, 100),
+		parents:  make(map[chainhash.Hash]chainhash.Hash),
+		maps:     make(map[subtreeprocessor.TxInpointsMap]struct{}),
+	}
+
+	var opts []subtreeprocessor.Options
+	if disk {
+		h.dirs = []string{t.TempDir()}
+		opts = append(opts, subtreeprocessor.WithTxMapDirs(h.dirs))
+	}
+
+	stp := replaceSubtreeProcessor(t, items, h.requests, opts...)
+
+	genesis, _, err := items.blockchainClient.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+
+	h.tip = genesis.Hash()
+	stp.SetCurrentBlockHeader(genesis)
+	stp.Start(t.Context())
+	t.Cleanup(func() { stp.Stop(context.Background()) })
+
+	h.stp = stp
+
+	return h
+}
+
+// heldStores fills the processor, moves two blocks, and returns the requests of the first block's
+// subtrees, still to be read, with the old map kept for them.
+func (h *blockMoveHarness) heldStores(t *testing.T) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	done(h.fill(t))
+	queued := h.move(t)
+	require.Len(t, queued, 3)
+	done(h.move(t))
+	require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+	return queued
+}
+
+// next takes one request off the processor.
+func (h *blockMoveHarness) next(t *testing.T) subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	select {
+	case req := <-h.requests:
+		h.maps[req.ParentTxMap] = struct{}{}
+
+		return req
+	case <-time.After(10 * time.Second):
+		t.Fatal("the processor sent no subtree")
+
+		return subtreeprocessor.NewSubtreeRequest{}
+	}
+}
+
+// taken takes every request already sent.
+func (h *blockMoveHarness) taken(t *testing.T) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	var reqs []subtreeprocessor.NewSubtreeRequest
+
+	for len(h.requests) > 0 {
+		reqs = append(reqs, h.next(t))
+	}
+
+	return reqs
+}
+
+// done ends requests no test reads, as a worker does when it has finished with one.
+func done(reqs []subtreeprocessor.NewSubtreeRequest) {
+	for _, req := range reqs {
+		req.Done()
+	}
+}
+
+// fill queues the pending transactions and returns the requests their subtrees made.
+func (h *blockMoveHarness) fill(t *testing.T) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	nodes := make([]subtreepkg.Node, 0, blockMoveTxCount)
+	inpoints := make([]*subtreepkg.TxInpoints, 0, blockMoveTxCount)
+
+	for i := range blockMoveTxCount {
+		hash := chainhash.HashH([]byte(fmt.Sprintf("block-move-tx-%d", i)))
+		parent := chainhash.HashH([]byte(fmt.Sprintf("block-move-parent-%d", i)))
+
+		in := &bt.Input{PreviousTxOutIndex: 0}
+		require.NoError(t, in.PreviousTxIDAdd(&parent))
+
+		ti, err := subtreepkg.NewTxInpointsFromInputs([]*bt.Input{in})
+		require.NoError(t, err)
+
+		h.txs = append(h.txs, hash)
+		h.parents[hash] = parent
+		nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 100})
+		inpoints = append(inpoints, &ti)
+	}
+
+	h.stp.AddBatch(nodes, inpoints)
+
+	return []subtreeprocessor.NewSubtreeRequest{h.next(t), h.next(t), h.next(t)}
+}
+
+// block is the next block on the tip, with one subtree holding mined, or a transaction block
+// assembly does not have when none is given.
+func (h *blockMoveHarness) block(t *testing.T, mined ...chainhash.Hash) *model.Block {
+	t.Helper()
+
+	h.blocks++
+
+	if len(mined) == 0 {
+		mined = []chainhash.Hash{chainhash.HashH([]byte(fmt.Sprintf("foreign-tx-%d", h.blocks)))}
+	}
+
+	leaves := 2
+	for leaves < len(mined)+1 {
+		leaves *= 2
+	}
+
+	st, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	require.NoError(t, st.AddCoinbaseNode())
+
+	for _, hash := range mined {
+		require.NoError(t, st.AddNode(hash, 1, 100))
+	}
+
+	stBytes, err := st.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, h.store.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
+
+	coinbase, err := bt.NewTxFromString("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff03510101ffffffff0100f2052a01000000232103656065e6886ca1e947de3471c9e723673ab6ba34724476417fa9fcef8bafa604ac00000000")
+	require.NoError(t, err)
+
+	block := &model.Block{
+		Header: &model.BlockHeader{
+			Version:        1,
+			HashPrevBlock:  h.tip,
+			HashMerkleRoot: st.RootHash(),
+			Timestamp:      uint32(time.Now().Unix()), //nolint:gosec // test time
+			Bits:           model.NBit{0xff, 0xff, 0x7f, 0x20},
+			Nonce:          h.blocks,
+		},
+		CoinbaseTx:       coinbase,
+		TransactionCount: uint64(len(mined) + 1),
+		Subtrees:         []*chainhash.Hash{st.RootHash()},
+		Height:           h.blocks,
+	}
+
+	require.NoError(t, h.client.AddBlock(t.Context(), block, "", blockchainoptions.WithMinedSet(true)))
+
+	h.tip = block.Header.Hash()
+
+	return block
+}
+
+// move moves one block forward, waits for the work that follows the answer, and returns the requests it sent.
+func (h *blockMoveHarness) move(t *testing.T, mined ...chainhash.Hash) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	require.NoError(t, h.stp.MoveForwardBlock(h.block(t, mined...)))
+	h.stp.GetCurrentLength()
+
+	return h.taken(t)
+}
+
+// reset resets the processor onto a block with nothing to move or reload.
+func (h *blockMoveHarness) reset(t *testing.T) {
+	t.Helper()
+
+	require.NoError(t, h.stp.Reset(&model.BlockHeader{
+		Version:        1,
+		HashPrevBlock:  &chainhash.Hash{},
+		HashMerkleRoot: &chainhash.Hash{},
+		Nonce:          2269,
+	}, nil, nil, false, func() error { return nil }).Err)
+}
+
+// populatedMaps is how many of the parent maps the requests have carried still hold entries.
+func (h *blockMoveHarness) populatedMaps() int {
+	n := 0
+
+	for m := range h.maps {
+		if m.Length() > 0 {
+			n++
+		}
+	}
+
+	return n
+}
+
+// feed sends held requests into a store pipeline and returns their results.
+func (p *storePipeline) feed(reqs []subtreeprocessor.NewSubtreeRequest) []chan subtreeprocessor.StoreResult {
+	results := make([]chan subtreeprocessor.StoreResult, len(reqs))
+
+	for i, req := range reqs {
+		results[i] = make(chan subtreeprocessor.StoreResult, 1)
+		req.Result = results[i]
+		p.in <- req
+	}
+
+	return results
+}
+
+// requireStoredMeta asserts the stored meta of subtree holds every transaction's parent.
+func (h *blockMoveHarness) requireStoredMeta(t *testing.T, store blob.Store, subtree *subtreepkg.Subtree) {
+	t.Helper()
+
+	metaBytes, err := store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta)
+	require.NoError(t, err)
+
+	meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, metaBytes)
+	require.NoError(t, err)
+
+	for i, node := range subtree.Nodes {
+		if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			continue
+		}
+
+		got, err := meta.GetParentTxHashes(i)
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{h.parents[node.Hash]}, got)
+	}
+}
+
+// A store still queued when the next block commits reads the parents it was made with, so its
+// subtree keeps its meta file.
+func TestSubtreeStoreQueued_ReadAfterTheNextBlockCommits_WritesTheMeta(t *testing.T) {
+	nextBlock := func(t *testing.T, h *blockMoveHarness) []subtreeprocessor.NewSubtreeRequest {
+		return h.heldStores(t)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		disk  bool
+		queue func(t *testing.T, h *blockMoveHarness) []subtreeprocessor.NewSubtreeRequest
+	}{
+		{name: "next block, memory map", queue: nextBlock},
+		{name: "next block, disk map", disk: true, queue: nextBlock},
+		// a catch-up of one block keeps the map from before it, which is that block's input
+		{name: "one-block catch-up, disk map", disk: true, queue: func(t *testing.T, h *blockMoveHarness) []subtreeprocessor.NewSubtreeRequest {
+			queued := h.fill(t)
+			require.NoError(t, h.stp.Reorg([]*model.Block{}, []*model.Block{h.block(t)}))
+			done(h.taken(t))
+			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+			return queued
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			h := newBlockMoveHarness(t, tc.disk)
+			p := startStorePipeline(t, server)
+
+			queued := tc.queue(t, h)
+			require.NotEmpty(t, queued)
+
+			for i, result := range p.feed(queued) {
+				got := awaitResult(t, result)
+				require.True(t, got.OK(), "%+v", got)
+				require.True(t, got.MetaStored)
+				h.requireStoredMeta(t, store, queued[i].Subtree)
+			}
+
+			require.Equal(t, 1, h.populatedMaps(), "the last build empties the old map")
+		})
+	}
+}
+
+// A store still queued when the processor takes the old map back is cancelled, not failed: its
+// subtree file is written and its meta file is not.
+func TestSubtreeStoreQueued_TheMapIsTakenBack_CancelledNotFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		takeBack func(t *testing.T, h *blockMoveHarness)
+	}{
+		{name: "by a later block", takeBack: func(t *testing.T, h *blockMoveHarness) {
+			// this block mines them all, so the map that is filled again does not hold them
+			done(h.move(t, h.txs...))
+			require.LessOrEqual(t, h.populatedMaps(), 2, "never a third copy")
+		}},
+		{name: "by a reset", takeBack: func(t *testing.T, h *blockMoveHarness) {
+			h.reset(t)
+			require.Zero(t, h.populatedMaps(), "a reset empties both maps at once")
+		}},
+	} {
+		for _, mode := range blockMoveModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				server, store, _, _ := setup(t)
+				h := newBlockMoveHarness(t, mode.disk)
+				p := startStorePipeline(t, server)
+
+				queued := h.heldStores(t)
+				tc.takeBack(t, h)
+
+				failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+
+				for i, result := range p.feed(queued) {
+					got := awaitResult(t, result)
+					require.True(t, got.Cancelled, "%+v", got)
+					require.True(t, got.SubtreeStored)
+					require.False(t, got.MetaStored)
+					require.False(t, exists(t, store, queued[i].Subtree, fileformat.FileTypeSubtreeMeta))
+				}
+
+				require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+			})
+		}
+	}
+}
+
+// metaGate is a subtree store whose meta writes wait until release is closed. With heldDAH set, the
+// delete-at-height updates of that file type wait instead, after failFirstDAH has failed a key's first.
+type metaGate struct {
+	blob.Store
+
+	heldDAH      fileformat.FileType
+	failFirstDAH bool
+	failed       sync.Map
+	entered      chan struct{}
+	release      chan struct{}
+}
+
+func (g *metaGate) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if g.heldDAH == "" && fileType == fileformat.FileTypeSubtreeMeta {
+		g.entered <- struct{}{}
+		<-g.release
+	}
+
+	return g.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+func (g *metaGate) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == g.heldDAH {
+		if _, failed := g.failed.LoadOrStore(string(key), true); g.failFirstDAH && !failed {
+			return errors.NewStorageError("set DAH failed")
+		}
+
+		g.entered <- struct{}{}
+		<-g.release
+	}
+
+	return g.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
+// The old map is emptied once no store will build from it, so a slow subtree store does not keep a
+// copy of it.
+func TestSubtreeStoreQueued_MapEmptiedBeforeTheSlowWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// existing is stored for each subtree before its request is read
+		existing     []fileformat.FileType
+		heldDAH      fileformat.FileType
+		failFirstDAH bool
+		storedSet    bool
+		metaStored   bool
+	}{
+		{name: "meta write", metaStored: true},
+		{
+			name:     "meta write of an existing subtree without one",
+			existing: []fileformat.FileType{fileformat.FileTypeSubtree}, storedSet: true, metaStored: true,
+		},
+		{
+			name:     "DAH update of an existing subtree",
+			existing: []fileformat.FileType{fileformat.FileTypeSubtree},
+			heldDAH:  fileformat.FileTypeSubtree,
+		},
+		{
+			name:     "second DAH update of an existing meta",
+			existing: []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeMeta},
+			heldDAH:  fileformat.FileTypeSubtreeMeta, failFirstDAH: true, storedSet: true, metaStored: true,
+		},
+	} {
+		for _, mode := range blockMoveModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				server, store, _, _ := setup(t)
+				h := newBlockMoveHarness(t, mode.disk)
+
+				gate := &metaGate{Store: store, heldDAH: tc.heldDAH, failFirstDAH: tc.failFirstDAH, entered: make(chan struct{}, 3), release: make(chan struct{})}
+				server.subtreeStore = gate
+
+				if tc.storedSet {
+					server.storedSet = subtreeprocessor.NewStoredSet()
+				}
+
+				p := startStorePipeline(t, server)
+				release := sync.OnceFunc(func() { close(gate.release) })
+				t.Cleanup(release)
+
+				queued := h.heldStores(t)
+
+				for _, req := range queued {
+					subtreeBytes, err := req.Subtree.Serialize()
+					require.NoError(t, err)
+
+					for _, fileType := range tc.existing {
+						require.NoError(t, store.Set(t.Context(), req.Subtree.RootHash()[:], fileType, subtreeBytes))
+					}
+				}
+
+				results := p.feed(queued)
+
+				for range queued {
+					select {
+					case <-gate.entered:
+					case <-time.After(10 * time.Second):
+						t.Fatal("a held write never started")
+					}
+				}
+
+				require.Equal(t, 1, h.populatedMaps(), "no store will build from the old map, so it is empty while the write is held")
+				release()
+
+				for _, result := range results {
+					got := awaitResult(t, result)
+					require.NoError(t, got.Err)
+					require.True(t, got.SubtreeStored, "%+v", got)
+					require.Equal(t, tc.metaStored, got.MetaStored, "%+v", got)
+				}
+			})
+		}
+	}
+}
+
+// After a reorg over several blocks only the last step's input stays open for its stores, an older
+// map is closed though they are queued, and Stop removes every map's directory, read or not.
+func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		read  bool
+		reset bool
+	}{{name: "stores read after the reorg", read: true}, {name: "stores never read"}, {name: "stores never read before a reset", reset: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			h := newBlockMoveHarness(t, true)
+			p := startStorePipeline(t, server)
+
+			preReorg := h.fill(t)
+			blocks := []*model.Block{h.block(t), h.block(t), h.block(t)}
+			require.NoError(t, h.stp.Reorg([]*model.Block{}, blocks))
+
+			sent := h.taken(t)
+			require.GreaterOrEqual(t, len(sent), 9, "three subtrees from each step")
+			firstStep, secondStep := sent[:3], sent[3:6]
+			require.NotSame(t, firstStep[0].ParentTxMap, secondStep[0].ParentTxMap, "each step has its own map")
+			done(sent[6:])
+
+			require.Zero(t, firstStep[0].ParentTxMap.Length(), "the third step's reset closes a map still held")
+			require.True(t, firstStep[0].Superseded())
+			done(firstStep)
+
+			require.Equal(t, 2, h.populatedMaps(), "the last step's input and the current map")
+			require.True(t, preReorg[0].Superseded(), "the map from before the reorg is closed")
+			done(preReorg)
+
+			if tc.read {
+				for i, result := range p.feed(secondStep) {
+					got := awaitResult(t, result)
+					require.True(t, got.OK(), "%+v", got)
+					h.requireStoredMeta(t, store, secondStep[i].Subtree)
+				}
+
+				require.Zero(t, secondStep[0].ParentTxMap.Length(), "the last build closes the step's map")
+			}
+
+			if tc.reset {
+				h.reset(t)
+				require.Zero(t, secondStep[0].ParentTxMap.Length(), "a reset closes a map still held")
+			}
+
+			h.stp.Stop(context.Background())
+
+			for _, dir := range h.dirs {
+				left, err := filepath.Glob(filepath.Join(dir, "ba-txmap*"))
+				require.NoError(t, err)
+				require.Empty(t, left)
+			}
+		})
+	}
+}
+
+// A catch-up that fails leaves only the map it restores: the maps of the blocks it takes back are
+// closed though their stores are still queued, which supersedes them.
+func TestSubtreeStoreQueued_DiskCatchUpRolledBack_ClosesTheAbandonedMaps(t *testing.T) {
+	h := newBlockMoveHarness(t, true)
+
+	preCatchUp := h.fill(t)
+	blocks := []*model.Block{h.block(t), h.block(t), h.block(t)}
+	// the third block cannot be read, so the catch-up fails after two were applied
+	require.NoError(t, h.store.Del(t.Context(), blocks[2].Subtrees[0][:], fileformat.FileTypeSubtree))
+
+	require.Error(t, h.stp.Reorg([]*model.Block{}, blocks))
+
+	abandoned := h.taken(t)
+	require.Len(t, abandoned, 6, "three subtrees from each block that was applied")
+
+	require.Equal(t, 1, h.populatedMaps(), "only the restored map")
+	require.NotZero(t, preCatchUp[0].ParentTxMap.Length())
+	require.False(t, preCatchUp[0].Superseded())
+
+	for _, req := range abandoned {
+		require.True(t, req.Superseded())
+	}
+
+	done(abandoned)
+	done(preCatchUp)
 }
