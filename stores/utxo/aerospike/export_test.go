@@ -146,6 +146,19 @@ func (s *Store) RestoreBatchOperate() {
 	s.batchOperateFn = nil
 }
 
+// FailMasterRead makes the master reads that find the lane position for the pages fail.
+// RestoreMasterRead undoes it.
+func (s *Store) FailMasterRead() {
+	s.masterReadFn = func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error) {
+		return nil, aerospike.ErrTimeout
+	}
+}
+
+// RestoreMasterRead removes the override that FailMasterRead installed.
+func (s *Store) RestoreMasterRead() {
+	s.masterReadFn = nil
+}
+
 // SetBatcherWait sets how long a submitter waits for a batcher to deliver.
 func (s *Store) SetBatcherWait(d time.Duration) {
 	s.batcherWait = d
@@ -156,6 +169,12 @@ func (s *Store) SetBatcherWait(d time.Duration) {
 // with an unwinnable sibling failure so no transient window suppresses it.
 func (s *Store) RollbackIdempotentMatchesForTest(tx *bt.Tx, idempotent []*utxo.Spend) {
 	s.rollbackPartialSpends(tx, &spendCompletionResult{idempotentSpends: idempotent, rollbackNeeded: true, sawUnwinnable: true}, "test")
+}
+
+// RollbackPartialSpendsForTest runs the rollback of a failed spend by tx that wrote the given
+// spends, as a spend-first call whose batch failed on another input runs it.
+func (s *Store) RollbackPartialSpendsForTest(tx *bt.Tx, written []*utxo.Spend) {
+	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, sawUnwinnable: true}, "test")
 }
 
 // SetRollbackBeforeProbeForTest installs the hook rollbackPartialSpends runs right before its
@@ -346,3 +365,10 @@ func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Re
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
+
+// SetBeforeUnspendHook sets beforeUnspendHook and returns the function that clears it.
+func SetBeforeUnspendHook(hook func()) (restore func()) {
+	beforeUnspendHook = hook
+
+	return func() { beforeUnspendHook = nil }
+}
