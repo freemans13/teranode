@@ -1614,7 +1614,7 @@ func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	case state.rollingBack && state.hasLoserSince && !state.reversed:
 		ownSlot := item.spend.SlotLaneHeld && lane.Valid(state.lanePosition) && item.spend.SlotLanePosition == state.lanePosition
 
-		owed := item.spend.SpendingData != nil && slices.Contains(state.slotMovesOwed, uint32(item.spend.SpendingData.Vin)) //nolint:gosec // an input index
+		owed := item.spend.SpendingData != nil && (state.slotMovesOwed.All || slices.Contains(state.slotMovesOwed.Inputs, uint32(item.spend.SpendingData.Vin))) //nolint:gosec // an input index
 
 		return ownSlot || owed || (state.loserSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.loserSince))
 	case state.rollingBack:

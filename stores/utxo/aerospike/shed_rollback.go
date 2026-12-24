@@ -285,7 +285,7 @@ func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash) error
 type loserClaim struct {
 	position uint64
 	// owed is the input indexes whose slot moves the record lists as owed.
-	owed []uint32
+	owed utxo.OwedSlotMoves
 	// height is the height the parents it releases are judged due at.
 	height uint32
 	pages  int
@@ -801,7 +801,7 @@ func (s *Store) splitOwnSpends(spends []*utxo.Spend, loser *loserClaim) (own, ot
 
 		slot := slotAt(batchRec.Record.Bins[fields.SpendingLanePositions.String()], int(s.calculateOffsetForOutput(spend.Vout)))
 
-		owed := slices.Contains(loser.owed, uint32(spend.SpendingData.Vin)) //nolint:gosec // an input index
+		owed := loser.owed.All || slices.Contains(loser.owed.Inputs, uint32(spend.SpendingData.Vin)) //nolint:gosec // an input index
 
 		if owed || (lane.Valid(loser.position) && slot == loser.position) {
 			own = append(own, spend)

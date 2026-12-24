@@ -55,6 +55,8 @@ func (s *Store) prunerOptions() aeropruner.Options {
 		},
 		MoveOwedSlots: s.MoveOwedSlots,
 		RemoveLoser:   s.removeLoser,
+
+		MaxInlineParentLanePositions: maxParentLanePositions,
 	}
 }
 

@@ -42,6 +42,17 @@ func SetChildDAHBeforeWrite(f func()) {
 	childDAHBeforeWrite = f
 }
 
+// SetAfterParentLanePartsWritten and SetAfterParentLaneMasterWritten install the hooks that run
+// after a create has written the parts of a parent list, and then its master record, and clear them
+// when given nil.
+func SetAfterParentLanePartsWritten(f func() error) {
+	afterParentLanePartsWritten = f
+}
+
+func SetAfterParentLaneMasterWritten(f func() error) {
+	afterParentLaneMasterWritten = f
+}
+
 // SetAfterChildAdoptionFailure installs the hook that runs after a create fails to give the surviving
 // pagination children its attempt token, and clears it when given nil.
 func SetAfterChildAdoptionFailure(f func()) {
@@ -102,13 +113,22 @@ func SetLaneWindowBatch(n int) (restore func()) {
 	return func() { laneWindowBatch = was }
 }
 
-// SetMaxParentLanePositions lowers the most parent lane positions a create writes, and returns the
-// function that puts it back.
+// SetMaxParentLanePositions lowers the most parent lane positions one record holds, past which a
+// list is stored in parts, and returns the function that puts it back.
 func SetMaxParentLanePositions(n int) (restore func()) {
 	was := maxParentLanePositions
 	maxParentLanePositions = n
 
 	return func() { maxParentLanePositions = was }
+}
+
+// SetCreationLockLife makes every bound on the writes under a creation lock end life after the lock
+// was taken, and returns the function that puts it back. The lock record keeps its own expiry.
+func SetCreationLockLife(life time.Duration) (restore func()) {
+	was := creationLockLife
+	creationLockLife = func(int) time.Duration { return life }
+
+	return func() { creationLockLife = was }
 }
 
 // ConflictWALFallbackScans is the number of this store's WAL reads that scanned the set.
@@ -306,6 +326,15 @@ func SetSentinelRowTimeout(d time.Duration) (restore func()) {
 	sentinelRowTimeout = d
 
 	return func() { sentinelRowTimeout = was }
+}
+
+// SetMaxSlotMovesOwed lowers the most owed slot moves a create records as input indexes, and
+// returns the restore.
+func SetMaxSlotMovesOwed(n int) (restore func()) {
+	old := maxSlotMovesOwed
+	maxSlotMovesOwed = n
+
+	return func() { maxSlotMovesOwed = old }
 }
 
 // SetMaxBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
