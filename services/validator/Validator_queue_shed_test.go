@@ -53,6 +53,10 @@ type unlockSpy struct {
 	unlockCalls  int
 	unspendCalls int
 
+	// unwindErr, when set, is what DeleteCompleteAndUnspend returns, as a store that names its own
+	// outcome would.
+	unwindErr error
+
 	// deleteErr, when set, is returned by Delete instead of delegating.
 	deleteErr error
 
@@ -155,6 +159,16 @@ func (s *unlockSpy) Delete(ctx context.Context, hash *chainhash.Hash) error {
 // deletedHash knobs would go dead — the call would promote straight to the
 // embedded real store and the failure-path and verify-after-delete tests would
 // silently stop testing what they claim.
+// DeleteCompleteAndUnspend runs the stepwise unwind through the spy, so its delete, read and
+// unspend knobs reach every step.
+func (s *unlockSpy) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxostore.Spend, created bool) error {
+	if s.unwindErr != nil {
+		return s.unwindErr
+	}
+
+	return utxostore.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 func (s *unlockSpy) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	if s.beforeDeleteComplete != nil {
 		s.beforeDeleteComplete()
@@ -857,6 +871,79 @@ func TestValidate_ShedUnwindCountsOneFailurePerUnwind(t *testing.T) {
 	require.Contains(t, logger.joined(), outpointOf(parentTx, 0), "the failed unspend names the outpoints to recover")
 }
 
+// Each outcome a store can name moves its own counters. Residue counts whenever the delete failed
+// after a read showed the master gone, including when the unwind then stopped; every error wraps a
+// cause, as a real store's does.
+func TestUnwindShedCountsEachOutcome(t *testing.T) {
+	cause := func(msg string) error {
+		return errors.NewStorageError(msg, errors.NewNetworkError("connection reset"))
+	}
+
+	type counts struct{ failures, residue, aborted, unverified, reappeared, unowned, refused, large float64 }
+
+	read := func() counts {
+		return counts{
+			testutil.ToFloat64(prometheusValidatorShedUnwindFailures),
+			testutil.ToFloat64(prometheusValidatorShedUnwindResidue),
+			testutil.ToFloat64(prometheusValidatorShedUnwindAborted),
+			testutil.ToFloat64(prometheusValidatorShedUnwindUnverified),
+			testutil.ToFloat64(prometheusValidatorShedUnwindReappeared),
+			testutil.ToFloat64(prometheusValidatorShedUnwindUnownedRecord),
+			testutil.ToFloat64(prometheusValidatorShedUnwindRefused.WithLabelValues("block_or_child")),
+			testutil.ToFloat64(prometheusValidatorShedUnwindRefused.WithLabelValues("large")),
+		}
+	}
+
+	rows := []struct {
+		name string
+		err  *utxostore.UnwindError
+		want counts
+	}{
+		{"residue", &utxostore.UnwindError{Outcome: utxostore.UnwindResidue, DeleteErr: cause("child"), Err: cause("child")}, counts{failures: 1, residue: 1}},
+		{"unspend failed after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindUnspendFailed, DeleteErr: cause("child"), Err: cause("unspend")}, counts{failures: 1, residue: 1}},
+		{"reappeared after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, DeleteErr: cause("child"), Err: cause("back")}, counts{failures: 1, residue: 1, reappeared: 1}},
+		{"absence unverified after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, DeleteErr: cause("child"), Err: cause("read")}, counts{failures: 1, residue: 1, unverified: 1}},
+		{"delete failed, record present", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, DeleteErr: cause("master"), Err: cause("master")}, counts{failures: 1}},
+		{"delete failed before the delete ran", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, Err: cause("request")}, counts{failures: 1}},
+		{"delete unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteUnverified, DeleteErr: cause("master"), Err: cause("read")}, counts{failures: 1, unverified: 1}},
+		{"reappeared", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, Err: cause("back")}, counts{reappeared: 1}},
+		{"absence unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, Err: cause("read")}, counts{unverified: 1}},
+		{"unowned record", &utxostore.UnwindError{Outcome: utxostore.UnwindUnownedRecord, Err: cause("present")}, counts{unowned: 1}},
+		{"record survived", &utxostore.UnwindError{Outcome: utxostore.UnwindRecordSurvived, Err: cause("survived")}, counts{aborted: 1}},
+		{"unspend failed", &utxostore.UnwindError{Outcome: utxostore.UnwindUnspendFailed, Err: cause("unspend")}, counts{failures: 1}},
+		{"refused, a block or a child relies on it", &utxostore.UnwindError{Outcome: utxostore.UnwindRefused, Err: cause("marked")}, counts{refused: 1}},
+		{"kept, too large to delete", &utxostore.UnwindError{Outcome: utxostore.UnwindKeptLarge, Err: cause("pages")}, counts{large: 1}},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			v, spy, _, _, childTx, _ := recoverySetup(t, "queue_shed_outcome_counts")
+			spy.unwindErr = row.err
+
+			initPrometheusMetrics()
+
+			before := read()
+			err := v.unwindShed(context.Background(), childTx, childTx.TxID(), nil, true)
+			require.ErrorIs(t, err, row.err)
+
+			after := read()
+			require.Equal(t, row.want, counts{
+				after.failures - before.failures, after.residue - before.residue, after.aborted - before.aborted,
+				after.unverified - before.unverified, after.reappeared - before.reappeared, after.unowned - before.unowned,
+				after.refused - before.refused, after.large - before.large,
+			})
+
+			// Only a refused transaction is left for the recovery check: nothing will bring a large
+			// one back into block assembly.
+			v.shedRecovery.mu.Lock()
+			defer v.shedRecovery.mu.Unlock()
+
+			_, tracked := v.shedRecovery.hashes[*childTx.TxIDChainHash()]
+			require.Equal(t, row.err.Outcome == utxostore.UnwindRefused, tracked)
+		})
+	}
+}
+
 // Test 11c — the verify-after-delete guard. A store whose Delete returns nil while
 // leaving the record readable (exactly TxMetaCache's documented cache-only
 // behaviour) must NOT get its inputs unspent: that is the one intermediate state
@@ -907,7 +994,7 @@ func TestValidate_ShedUnwindFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	// Fail every read-back, so the bounded retry is exhausted.
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()
@@ -2288,7 +2375,7 @@ func TestValidate_SpendOnlyShedFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	spy.verifyHashOverride = childTx.TxIDChainHash()
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()
@@ -2637,26 +2724,50 @@ func TestValidate_InBlockShedDoesNotWarnPerTransactionAboutTheKeptLock(t *testin
 	require.NotContains(t, logged, "tx stays locked, it was not delivered", "the kept lock is deliberate, not an undelivered error")
 }
 
-func TestValidate_InBlockShedStillLockedLaterResetsBlockAssembly(t *testing.T) {
-	ctx := context.Background()
-	v, _, baStore, realStore, childTx, _ := recoverySetup(t, "inblock_shed_recovery_reset")
-	v.inBlockShedRecoveryDelay = 50 * time.Millisecond
-	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
+// A shed that leaves the record locked and outside the template, in a block or by a refused unwind,
+// makes the validator reset block assembly when no block unlocks it.
+func TestValidate_ShedStillLockedLaterResetsBlockAssembly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// db names the case's own database.
+		db      string
+		inBlock bool
+		// unwindErr, when set, is the store's answer to the unwind.
+		unwindErr error
+		// shed: the submission is refused.
+		shed bool
+	}{
+		{name: "in-block shed", db: "inblock_shed_recovery_reset", inBlock: true},
+		{name: "refused unwind", db: "refused_unwind_recovery_reset", shed: true,
+			unwindErr: &utxostore.UnwindError{Outcome: utxostore.UnwindRefused, Err: errors.NewStorageError("marked")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			v, spy, baStore, realStore, childTx, _ := recoverySetup(t, tc.db)
+			v.inBlockShedRecoveryDelay = 50 * time.Millisecond
+			baStore.err = errors.NewThresholdExceededError("block assembly queue full")
+			spy.unwindErr = tc.unwindErr
 
-	initPrometheusMetrics()
+			initPrometheusMetrics()
 
-	resetsBefore := testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets)
+			resetsBefore := testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets)
 
-	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithInBlock(true))
-	require.NoError(t, err)
+			_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithInBlock(tc.inBlock))
+			if tc.shed {
+				require.Error(t, err, "the submission is still shed")
+			} else {
+				require.NoError(t, err)
+			}
 
-	data := &meta.Data{}
-	require.NoError(t, realStore.GetMeta(ctx, childTx.TxIDChainHash(), data))
-	require.True(t, data.Locked, "the in-block shed keeps the record Locked")
+			data := &meta.Data{}
+			require.NoError(t, realStore.GetMeta(ctx, childTx.TxIDChainHash(), data))
+			require.True(t, data.Locked, "the record is kept Locked")
 
-	require.Eventually(t, func() bool { return baStore.resets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
-		"a record no block unlocked makes the validator reset block assembly")
-	require.Equal(t, resetsBefore+1, testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets))
+			require.Eventually(t, func() bool { return baStore.resets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
+				"a record no block unlocked makes the validator reset block assembly")
+			require.Equal(t, resetsBefore+1, testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets))
+		})
+	}
 }
 
 func TestValidate_InBlockShedUnlockedByABlockDoesNotResetBlockAssembly(t *testing.T) {

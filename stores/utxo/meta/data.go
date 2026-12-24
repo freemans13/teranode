@@ -67,6 +67,11 @@ type Data struct {
 	// of the serialized form. It sits in the same padding as Finalizing.
 	MarkOwed bool `json:"markOwed,omitempty"`
 
+	// BlockSeen marks a record that a block or announced subtree relies on (utxo.Store
+	// MarkBlockSeen). Read only when the field is named. Not part of the serialized form. It sits in
+	// the same padding as Finalizing.
+	BlockSeen bool `json:"-"`
+
 	// LockTime is the block height or timestamp until which this transaction is locked.
 	// This can differ from the transaction's own locktime, especially for coinbase transactions.
 	LockTime uint32 `json:"lockTime"`
@@ -76,9 +81,13 @@ type Data struct {
 	// When 0, it indicates the transaction has been mined on the longest chain.
 	UnminedSince uint32 `json:"unminedSince"`
 
-	// CreatedAt is the wall-clock time (Unix milliseconds) when the tx record was
-	// first inserted into the UTXO store. Set once at Create and never updated.
-	// Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
+	// CreatedAt is when the tx record was first inserted into the UTXO store, in Unix
+	// milliseconds on the clock of the pod that wrote it. Set once at Create and never
+	// updated. A record the validator created singly on a store that honours
+	// utxo.WithCreatedAfter (Aerospike, utxoset) is stamped after every parent the validator
+	// read, so it can run ahead of the wall clock by that parent's lead. Other writers
+	// (SpendAndCreateMulti on the block path, quick validate, reorg restores) stamp with the
+	// local clock only, so readers must not assume a child is later than its parents. Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
 	// — the lowest-CreatedAt entry in parent.ConflictingChildren is the original
 	// canonical spender that an earlier ProcessConflicting demoted.
 	CreatedAt int64 `json:"createdAt,omitempty"`

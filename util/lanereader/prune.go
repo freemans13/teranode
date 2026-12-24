@@ -12,15 +12,18 @@ import (
 // The pruner's lane rule. At utxostore_laneMigration shadow it is judged beside today's rule and
 // only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
 // says. At rows and lanes the Aerospike store makes it a second gate: a record today deletes goes
-// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides;
-// PruneVerdict.Fate says what it does with each. The utxoset store still only counts it there.
+// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides
+// at rows (PruneVerdict.Fate says what it does with each) and which JudgeLoser decides at lanes. The utxoset store counts it on its journal rows at
+// shadow; at lanes it deletes an identity row on the rule alone, judging the transaction's own
+// position (Retire).
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
-// settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
-// below its lane's floor, which only holds positions at least 100 deep. Take parent P at lane 7
-// position 500, spent by C at lane 9 position 40, with the tip at 1,300 and retention 288, so the
-// depth is 100. Block 1,150 took P and block 1,190 took C: both are more than 100 deep, so P may go.
-// Had block 1,250 taken C, C would be 50 deep: P stays, counted spender_shallow. Had only a fork block
+// settled, meaning a row of a main-chain block at least the lane depth deep takes it, or it is below
+// its lane's floor, which only holds positions that deep. The lane depth (settings.LaneDepth) is the
+// one the index folds at: the larger of the UTXO store retention and the coinbase maturity, 288 at
+// the default retention. Take parent P at lane 7 position 500, spent by C at lane 9 position 40, with
+// the tip at 1,500. Block 1,150 took P and block 1,190 took C: both are more than 288 deep, so P may
+// go. Had block 1,250 taken C, C would be 250 deep: P stays, counted spender_shallow. Had only a fork block
 // taken C, P stays, counted spender_off_chain.
 //
 // The rule fails safe: a position missing from the parent or a slot, an index not loaded yet, a
@@ -30,10 +33,13 @@ import (
 // the index's first loaded block took, inside the range of a loaded row that left it untaken. It
 // still means keep, but spender_unmined near the index's start can be such a load artefact.
 
-// The stores the pruner judges, the store label.
+// The stores the pruner judges, the store label. PruneStoreUtxosetIdentity is the utxoset store's
+// retirement of its identity rows at utxostore_laneMigration lanes (PruneJudge.Retire), counted
+// apart from its journal rows, which it judges only at shadow.
 const (
-	PruneStoreUtxoset   = "utxoset"
-	PruneStoreAerospike = "aerospike"
+	PruneStoreUtxoset         = "utxoset"
+	PruneStoreAerospike       = "aerospike"
+	PruneStoreUtxosetIdentity = "utxoset_identity"
 )
 
 // Today's decision, the today label. PruneKeepUndo is a utxoset journal row today carries forward
@@ -62,8 +68,8 @@ var todayNames = [3]string{PruneDelete, PruneKeep, PruneKeepUndo}
 // too.
 const PruneCannotJudge = "cannot_judge"
 
-// Reasons, the reason label. ReasonSettled goes with lanes=delete; the next seven with lanes=keep,
-// naming the first position found unsettled; the last six with lanes=cannot_judge.
+// Reasons, the reason label. ReasonSettled goes with lanes=delete; the next eight with lanes=keep,
+// the first seven naming the first position found unsettled; the last six with lanes=cannot_judge.
 const (
 	ReasonSettled = "settled"
 
@@ -74,11 +80,16 @@ const (
 	ReasonSpenderOffChain = "spender_off_chain"
 	ReasonSpenderShallow  = "spender_shallow"
 	ReasonConflicting     = "conflicting"
-	ReasonNoPosition      = "no_position"
-	ReasonNotReady        = "not_ready"
-	ReasonNotLoaded       = "not_loaded"
-	ReasonNoRows          = "no_rows"
-	ReasonSpenderUnread   = "spender_unread"
+	// ReasonUnarchived, with lanes=keep, is a transaction whose own position is settled but whose
+	// block is above the height the pruner prunes at, which with the default pruner trigger means
+	// the block persister may not have archived it yet (PruneJudge.Retire).
+	ReasonUnarchived = "unarchived"
+
+	ReasonNoPosition    = "no_position"
+	ReasonNotReady      = "not_ready"
+	ReasonNotLoaded     = "not_loaded"
+	ReasonNoRows        = "no_rows"
+	ReasonSpenderUnread = "spender_unread"
 	// ReasonCoinbase is a coinbase parent with a valid position outside the coinbase lane that no
 	// loaded row or the floor takes: one stored before coinbases took the coinbase lane, or one the
 	// seeder imported. The mined step does not list such a position, so the rule cannot say it is
@@ -128,7 +139,7 @@ type PruneCandidate struct {
 	ParentPos uint64
 	Spenders  []PruneSpender
 	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
-	// keeps, since no main-chain block takes it.
+	// keeps, since no main-chain block takes it (at lanes the Aerospike store judges it with JudgeLoser).
 	Conflicting bool
 	// Coinbase is a coinbase parent, for the parent's ReasonCoinbase (see position).
 	Coinbase bool
@@ -156,13 +167,14 @@ const (
 	FateRetry
 	// FatePushBack: the lane rule keeps the parent, or cannot judge it for a reason that does not pass
 	// (no_position, coinbase, both faults once every record carries a position). The store keeps it
-	// and moves its delete height back by retention.
+	// and moves its delete height back by the lane depth.
 	FatePushBack
 )
 
-// Fate is what v means for a parent today's rule deletes. A conflict loser follows today's rule
-// alone: the lane rule keeps one for good, since no main-chain block takes it, and today deletes it
-// at the delete height setConflicting gave it. A zero verdict, from a nil judge, is a retry.
+// Fate is what v means for a parent today's rule deletes at utxostore_laneMigration rows. A conflict
+// loser follows today's rule alone there: the lane rule keeps one for good, since no main-chain block
+// takes it, and today deletes it at the delete height setConflicting gave it. At lanes the store
+// judges a loser with JudgeLoser instead. A zero verdict, from a nil judge, is a retry.
 func (v PruneVerdict) Fate(conflicting bool) PruneFate {
 	switch {
 	case conflicting, v.Lanes == PruneDelete:
@@ -209,6 +221,7 @@ const (
 	reasonSpenderOffChain
 	reasonSpenderShallow
 	reasonConflicting
+	reasonUnarchived
 	reasonNoPosition
 	reasonNotReady
 	reasonNotLoaded
@@ -222,7 +235,7 @@ const (
 
 var reasonNames = [numReasons]string{
 	ReasonSettled, ReasonParentUnmined, ReasonParentOffChain, ReasonParentShallow, ReasonSpenderUnmined,
-	ReasonSpenderOffChain, ReasonSpenderShallow, ReasonConflicting, ReasonNoPosition, ReasonNotReady,
+	ReasonSpenderOffChain, ReasonSpenderShallow, ReasonConflicting, ReasonUnarchived, ReasonNoPosition, ReasonNotReady,
 	ReasonNotLoaded, ReasonNoRows, ReasonSpenderUnread, ReasonCoinbase,
 }
 
@@ -280,7 +293,7 @@ type PruneJudge struct {
 	r     *Reader
 	store string
 	snap  *lane.IndexSnapshot
-	// depth is min(settle depth, retention); a row's block this deep or deeper is settled.
+	// depth is the lane depth the index folds at; a row's block this deep or deeper is settled.
 	depth uint32
 	// noRows is whether the main chain holds a loaded block with no rows.
 	noRows bool
@@ -301,10 +314,10 @@ type PruneJudge struct {
 	gateKeys [2]string
 }
 
-// PruneJudge returns a judge for one batch of store's pruning decisions, with the depth
-// min(settle depth, retention), against the index's newest snapshot. It returns nil on a nil Reader,
-// so at off a store that asks gets nil and does nothing more.
-func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
+// PruneJudge returns a judge for one batch of store's pruning decisions, at the Reader's lane depth
+// (FoldDepth), against the index's newest snapshot. It returns nil on a nil Reader, so at off a store
+// that asks gets nil and does nothing more.
+func (r *Reader) PruneJudge(store string) *PruneJudge {
 	if r == nil {
 		return nil
 	}
@@ -313,7 +326,7 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 
 	start := time.Now()
 
-	j := &PruneJudge{r: r, store: store, snap: r.Snapshot(), depth: min(r.settleDepth, retention),
+	j := &PruneJudge{r: r, store: store, snap: r.Snapshot(), depth: r.foldDepth,
 		gateKeys: [2]string{"pruner/" + store + "/" + directionTodayOnly, "pruner/" + store + "/" + directionLanesOnly}}
 
 	if j.snap != nil {
@@ -323,6 +336,15 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 	j.Time(start)
 
 	return j
+}
+
+// Depth is the depth at which the judge calls a row's block settled, 0 on a nil judge.
+func (j *PruneJudge) Depth() uint32 {
+	if j == nil {
+		return 0
+	}
+
+	return j.depth
 }
 
 // Refresh judges against the index's newest snapshot from here on. A store calls it before its
@@ -348,10 +370,9 @@ func (j *PruneJudge) Behind(height uint32) bool {
 }
 
 // Judge answers c by the lane rule, counts the answer beside today's decision, and logs the first
-// disagreements of each direction. today is today's decision; the Aerospike store at rows or lanes
-// acts on the answer too, as a second gate on today's delete (PruneVerdict.Fate). It reads
-// no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
-// decoding of the candidates included (Time).
+// disagreements of each direction. today is today's decision. Its callers run at shadow, where the
+// store acts on today's decision alone. It reads no clock except to rate-limit a disagreement's log
+// line: the store times each batch it judges, the decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
 	v, _ := j.JudgeSpender(today, c)
 
@@ -363,15 +384,7 @@ func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
 // the spender record's own position (SlotChecks): a slot left at a position its spender burned when
 // two validators raced keeps the parent for good, since no block ever takes it.
 func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
-	if j == nil {
-		return PruneVerdict{}, nil
-	}
-
-	lanes, reason, d := j.decide(c)
-
-	j.verdicts[today][lanes][reason]++
-
-	v := PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+	v, spender, lanes, d := j.verdict(today, c)
 
 	switch {
 	case today == TodayDelete && lanes == lanesKeep:
@@ -380,11 +393,38 @@ func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVer
 		j.logDisagreement(1, c, v, d)
 	}
 
-	if reason == reasonSpenderUnmined {
-		return v, d.spender
+	return v, spender
+}
+
+// Decide is JudgeSpender without the disagreement log, for a store where the lane rule decides and
+// there is no old decision to disagree with. The Aerospike store calls it at rows and lanes and acts
+// on the answer (PruneVerdict.Fate). It counts the verdict beside today as JudgeSpender does, so the
+// counter and its today label do not change.
+func (j *PruneJudge) Decide(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
+	v, spender, _, _ := j.verdict(today, c)
+
+	return v, spender
+}
+
+// verdict runs the lane rule on c and counts it beside today. It returns the verdict, the spender
+// JudgeSpender returns, and the rule's lanes index and decider, which JudgeSpender needs to log a
+// disagreement.
+func (j *PruneJudge) verdict(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender, int, pruneDecider) {
+	if j == nil {
+		return PruneVerdict{}, nil, lanesCannot, pruneDecider{}
 	}
 
-	return v, nil
+	lanes, reason, d := j.decide(c)
+
+	j.verdicts[today][lanes][reason]++
+
+	v := PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+
+	if reason == reasonSpenderUnmined {
+		return v, d.spender, lanes, d
+	}
+
+	return v, nil, lanes, d
 }
 
 // decide is the lane rule: the lanes index, the reason and the position that decided.
@@ -451,6 +491,127 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 	}
 }
 
+// LoserFate is what a store that gates on the lane rule does, at utxostore_laneMigration lanes, with
+// a conflict loser whose delete height is due (PruneJudge.JudgeLoser).
+type LoserFate uint8
+
+const (
+	// LoserRetry: the rule cannot say, so the store writes nothing and judges the loser again.
+	LoserRetry LoserFate = iota
+	// LoserKeep: a block took the loser's position, so an unresolved conflict or a fork holds it. The
+	// store keeps it and moves its delete height back by the lane depth.
+	LoserKeep
+	// LoserRemove: no block the index holds took the loser's position and nothing hides the answer.
+	LoserRemove
+)
+
+// JudgeLoser judges a conflict loser's own lane position at the height the pruner prunes at. It
+// removes a position read as unmined, keeps one a block took (settled, shallow or off the main
+// chain), and retries on a reason that cannot be judged, on no snapshot, and on any answer of a
+// snapshot that is Behind(height). It counts the verdict as
+// Decide counts a conflicting parent's, with today=delete and lanes=delete for a removal. A nil
+// PruneJudge answers retry.
+func (j *PruneJudge) JudgeLoser(pos uint64, height uint32) (LoserFate, PruneVerdict) {
+	if j == nil {
+		return LoserRetry, PruneVerdict{}
+	}
+
+	fate, lanes, reason := j.loser(pos, height)
+
+	j.verdicts[TodayDelete][lanes][reason]++
+
+	return fate, PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+}
+
+// loser is JudgeLoser's rule: the fate, the lanes index and the reason.
+func (j *PruneJudge) loser(pos uint64, height uint32) (LoserFate, int, pruneReason) {
+	if j.snap == nil {
+		return LoserRetry, lanesCannot, reasonNotReady
+	}
+
+	var (
+		fate   LoserFate
+		lanes  int
+		reason pruneReason
+	)
+
+	// Only the unmined reason removes: a reason this does not name is judged again.
+	switch taken, _ := j.position(false, pos, false); {
+	case taken == reasonNone:
+		fate, lanes, reason = LoserKeep, lanesKeep, reasonSettled
+	case taken == reasonParentShallow:
+		fate, lanes, reason = LoserKeep, lanesKeep, taken
+	case taken == reasonParentOffChain:
+		fate, lanes, reason = LoserKeep, lanesKeep, reasonConflicting
+	case taken == reasonParentUnmined:
+		fate, lanes, reason = LoserRemove, lanesDelete, reasonConflicting
+	default:
+		return LoserRetry, lanesCannot, taken
+	}
+
+	if j.Behind(height) {
+		return LoserRetry, lanesKeep, reason
+	}
+
+	return fate, lanes, reason
+}
+
+// Retire judges whether the utxoset store may delete a transaction's identity row at
+// utxostore_laneMigration lanes, where nothing marks the row mined. pos is the transaction's own
+// position, coinbase its coinbase flag, height the height the pruner prunes at. The row may go when
+// pos is settled, as the rule judges a parent's own position, and the block that took it is at or
+// below height. With pruner_block_trigger=OnBlockPersisted, the default, that height follows the
+// blocks the block persister has archived; with OnBlockMined it follows mined blocks and promises no
+// archive. A row's block is its height, and a floor
+// holds only blocks at or below the index's anchor, so a floor answer needs the anchor at or below
+// height. Every other answer keeps the row, the parent reasons naming the transaction's own
+// position.
+//
+// The verdict is counted with today=keep, since today's body carry keeps every waiting row it reads,
+// and is never logged as a disagreement: here the lane rule decides alone.
+func (j *PruneJudge) Retire(pos uint64, coinbase bool, height uint32) PruneVerdict {
+	if j == nil {
+		return PruneVerdict{}
+	}
+
+	lanes, reason := j.retire(pos, coinbase, height)
+
+	j.verdicts[TodayKeep][lanes][reason]++
+
+	return PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+}
+
+// retire is Retire's rule: the lanes index and the reason.
+func (j *PruneJudge) retire(pos uint64, coinbase bool, height uint32) (int, pruneReason) {
+	if j.snap == nil {
+		return lanesCannot, reasonNotReady
+	}
+
+	reason, a := j.position(false, pos, coinbase)
+
+	switch {
+	case reason == reasonNone:
+	case reason.cannotJudge():
+		return lanesCannot, reason
+	default:
+		return lanesKeep, reason
+	}
+
+	switch a.Via {
+	case lane.ViaRow:
+		if a.Height > height {
+			return lanesKeep, reasonUnarchived
+		}
+	case lane.ViaFloor:
+		// An index that has folded nothing has no anchor to bound its floors by.
+		if anchor := j.snap.AnchorHeight(); anchor == 0 || anchor > height {
+			return lanesKeep, reasonUnarchived
+		}
+	}
+
+	return lanesDelete, reasonSettled
+}
+
 func whoName(spender bool) string {
 	if spender {
 		return "spender"
@@ -482,8 +643,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		// A row spilled past the index's budget was not in memory (its read queued or failed).
 		return reasonNotLoaded, a
 	case lane.ViaFloor:
-		// The floor holds only positions of blocks at least the settle depth deep, which is at least
-		// the rule's depth.
+		// The floor holds only positions of blocks at least the fold depth deep, the rule's depth.
 		return reasonNone, a
 	case lane.ViaRow:
 		if tip := j.snap.TipHeight(); a.Height <= tip && tip-a.Height >= j.depth {

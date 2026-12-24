@@ -464,7 +464,8 @@ func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32
 // teranode code, or only the generic one: a database/sql or driver fault (a closed pool, a dropped
 // connection, a failed commit) or the pool's open circuit breaker. Callers read a storage error as
 // a local fault to retry later. Bare, the legacy sync read a closed database as a verdict on the
-// block and dropped a good one. Context errors, transient codes and specific codes pass unchanged.
+// block and dropped a good one. Context errors, transient codes and specific codes pass unchanged,
+// and so does ERR_UNKNOWN: the store sets it only on a recovered Spend panic, which a retry repeats.
 // It runs only at the exit, so the store's own classifiers (isLockError, classifyInsertError,
 // pgCreateMayHaveCommitted, usql's retry check) still see the driver's typed error.
 func wrapDriverFault(err *error) {
@@ -474,7 +475,7 @@ func wrapDriverFault(err *error) {
 	}
 
 	var coded *errors.Error
-	if errors.As(e, &coded) && coded.Code() != errors.ERR_UNKNOWN && coded.Code() != errors.ERR_ERROR {
+	if errors.As(e, &coded) && coded.Code() != errors.ERR_ERROR {
 		return
 	}
 
@@ -2472,7 +2473,8 @@ func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignore
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
 
-	// Runs before the panic handler, so a recovered panic stays an unknown error, not a store fault.
+	// Runs before the panic handler. A recovered panic stays an unknown error, not a store fault,
+	// here and in the wrapDriverFault of every caller such as SpendAndCreate.
 	defer wrapDriverFault(&err)
 
 	if blockHeight == 0 {
@@ -4923,6 +4925,12 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.Delete(ctx, hash)
 }
 
+// DeleteCompleteAndUnspend runs the delete and the reversal as separate calls
+// (utxo.DeleteCompleteThenUnspend).
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 // EndCreateFirstRollback is DeleteComplete here. The SQL store has no tentative state, so
 // BeginCreateFirstRollback never marks a record and nothing calls this for one.
 func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
@@ -4944,6 +4952,17 @@ func (s *Store) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, a
 // so it never leaves a hold.
 func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
 	return false, nil
+}
+
+// MarkBlockSeen writes nothing and reports nothing missing. The SQL store frees the inputs of a
+// shed transaction in a separate step and does not order a delete against a block check.
+func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	return make([]bool, len(hashes)), nil
+}
+
+// FinishShedRollback does nothing: the SQL store never claims a shed rollback.
+func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	return utxo.ShedRollbackBusy, nil
 }
 
 // BeginCreateFirstRollback reports false and writes nothing. The SQL store has no
@@ -6719,6 +6738,11 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 		var args []interface{}
 
 		if onLongestChain {
+			// A record without unmined_since is on the longest chain already: setMined cleared it for its
+			// block, and the mark would only restamp its delete height, if it has one (none while an output
+			// is unspent). It is left alone; a reorg's
+			// winners are mostly such records. The shortfall check below tells them from missing ones.
+			//
 			// hashes start at $1
 			var retention uint32
 			if s.settings != nil {
@@ -6762,13 +6786,13 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 					            CASE WHEN delete_at_height IS NULL OR delete_at_height < %[1]s THEN %[1]s ELSE delete_at_height END
 					        ELSE NULL
 					    END
-					WHERE hash IN %[2]s
+					WHERE hash IN %[2]s AND unmined_since IS NOT NULL
 				`, newDAH, inClause, eligible, minedFloor)
 				args = append([]interface{}{int64(currentBlockHeight) + 1, int64(retention)}, inArgs...)
 			} else {
 				// hashes start at $1
 				inClause, inArgs := buildINClause(chunk, 1)
-				q = fmt.Sprintf(`UPDATE transactions SET unmined_since = NULL WHERE hash IN %s`, inClause)
+				q = fmt.Sprintf(`UPDATE transactions SET unmined_since = NULL WHERE hash IN %s AND unmined_since IS NOT NULL`, inClause)
 				args = inArgs
 			}
 		} else {

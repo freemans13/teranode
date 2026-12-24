@@ -315,6 +315,11 @@ func (m *NullStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) er
 	return nil
 }
 
+// DeleteCompleteAndUnspend does nothing: the null store holds no records.
+func (m *NullStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return nil
+}
+
 // EndCreateFirstRollback does nothing: the null store holds no records.
 func (m *NullStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	return nil
@@ -333,6 +338,16 @@ func (m *NullStore) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Has
 // ClearCreateFirstHold reports false: the null store holds no records, so none is a hold.
 func (m *NullStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
 	return false, nil
+}
+
+// MarkBlockSeen reports nothing missing: the null store holds no records and deletes none.
+func (m *NullStore) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	return make([]bool, len(hashes)), nil
+}
+
+// FinishShedRollback does nothing: the null store holds no records.
+func (m *NullStore) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	return utxo.ShedRollbackBusy, nil
 }
 
 // BeginCreateFirstRollback reports false: the null store holds no records, so none is creating.

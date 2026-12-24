@@ -1,12 +1,17 @@
 package utxoset
 
 import (
+	"bytes"
+	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -266,5 +271,160 @@ func BenchmarkMarkOnLongestChain(b *testing.B) {
 				require.NoError(b, s.MarkTransactionsOnLongestChain(ctx, hashes, true))
 			}
 		})
+	}
+}
+
+// At lanes neither mark-on nor mark-off changes a marker: each keeps the height create gave
+// it, as Aerospike's marker does, and a hash the store does not hold is not reported.
+func TestMarkOnLongestChainKeepsTheMarkerAtLanes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	txs := mkStoredTxs(t, s, 100, 1_000, 2)
+
+	hs := make([]chainhash.Hash, 0, len(txs)+1)
+	for _, h := range txHashes(txs) {
+		hs = append(hs, *h)
+	}
+
+	before := make([]int32, 0, len(txs))
+	for _, tx := range txs {
+		before = append(before, *markerOf(t, s, ctx, tx))
+	}
+
+	// Not stored: mark-off reports it below lanes.
+	hs = append(hs, *mkTx(t, 1, 9_000).TxIDChainHash())
+
+	require.NoError(t, s.SetBlockHeight(5_000))
+	atLanes(t, s)
+
+	for _, on := range []bool{true, false} {
+		require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, hs, on), "on %t", on)
+
+		for i, tx := range txs {
+			got := markerOf(t, s, ctx, tx)
+			require.NotNil(t, got, "on %t", on)
+			require.Equal(t, before[i], *got, "on %t", on)
+		}
+	}
+}
+
+// A cap lock from strict shadow can survive the switch to lanes. Mark-on releases it so a
+// child can spend the transaction once its fork becomes the best chain.
+func TestMarkOnLongestChainAtLanesReleasesPreSwitchCapLock(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+	s.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, 700_100, utxo.WithLanePosition(lane.Pack(7, 1)))
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{
+		BlockID: 42, BlockHeight: 700_101, OnLongestChain: false,
+	})
+	require.NoError(t, err)
+
+	locked, forkMined, err := s.LockUnmined(ctx, []chainhash.Hash{*parent.TxIDChainHash()})
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, locked)
+	require.Equal(t, locked, forkMined)
+
+	before := markerOf(t, s, ctx, parent)
+	require.NotNil(t, before)
+	atLanes(t, s)
+	require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, locked, true))
+	require.Equal(t, before, markerOf(t, s, ctx, parent), "lanes keeps the original marker")
+
+	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
+	require.NoError(t, err)
+	require.False(t, got.Locked)
+
+	child := mkSpender(t, parent, 0)
+	_, err = s.Create(ctx, child, 700_102, utxo.WithLanePosition(lane.Pack(7, 2)))
+	require.NoError(t, err)
+	_, err = spendOnly(ctx, s, child, 700_102)
+	require.NoError(t, err, "the best-chain parent's output is spendable")
+}
+
+// TestMarkOnLongestChainRetriesADeadlock: MarkBlockSeen locks several rows of a leaf, so the one
+// statement of a mark over them can be a deadlock's victim. It runs again rather than failing.
+func TestMarkOnLongestChainRetriesADeadlock(t *testing.T) {
+	for name, onLongestChain := range map[string]bool{"mark on": true, "mark off": false} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			first, second := twoOnOneLeaf(t)
+
+			// A third on a lower leaf, whose statement has run by the time the deadlock comes.
+			earlier := first
+			for sats := uint64(9_000); LeafFor(hashBytes(earlier)) >= LeafFor(hashBytes(first)); sats++ {
+				require.Less(t, sats, uint64(10_000), "no lower leaf")
+				earlier = mkTx(t, 1, sats)
+			}
+
+			for _, tx := range []*bt.Tx{earlier, first, second} {
+				_, err := s.Create(ctx, tx, 100)
+				require.NoError(t, err)
+			}
+
+			holder, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			defer func() { _ = holder.Rollback(context.Background()) }()
+
+			// Postgres looks for a deadlock once, in the waiter whose timer fires: the mark's, not the holder's.
+			_, err = holder.Exec(ctx, `SET LOCAL deadlock_timeout = '30s'`)
+			require.NoError(t, err)
+
+			_, err = holder.Exec(ctx, `SELECT 1 FROM tx_ident WHERE txid = $1 FOR UPDATE`, hashBytes(second))
+			require.NoError(t, err)
+
+			before := testutil.ToFloat64(deadlockRetried.WithLabelValues("mark_on_longest_chain"))
+			done := make(chan error, 1)
+			mark := s.markOff
+			if onLongestChain {
+				mark = s.markOnOnly
+			}
+
+			var reached []chainhash.Hash
+
+			go func() {
+				var err error
+
+				reached, err = mark(ctx, [][]byte{hashBytes(earlier), hashBytes(first), hashBytes(second)})
+				done <- err
+			}()
+
+			waitForLockWait(t, s, ctx, "SET off_chain_since")
+
+			_, err = holder.Exec(ctx, `SELECT 1 FROM tx_ident WHERE txid = $1 FOR UPDATE`, hashBytes(first))
+			require.NoError(t, err, "the holder waits out the mark's deadlock check and gets the row")
+			require.NoError(t, holder.Rollback(ctx))
+
+			require.NoError(t, <-done, "a deadlock is retried, not returned")
+			require.ElementsMatch(t, []chainhash.Hash{*earlier.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, reached,
+				"each row once, not once per attempt")
+			require.Greater(t, testutil.ToFloat64(deadlockRetried.WithLabelValues("mark_on_longest_chain")), before)
+		})
+	}
+}
+
+// twoOnOneLeaf returns two transactions whose identity rows share a leaf, in txid order.
+func twoOnOneLeaf(t *testing.T) (*bt.Tx, *bt.Tx) {
+	t.Helper()
+
+	first := mkTx(t, 1, 8_000)
+
+	for sats := uint64(8_001); ; sats++ {
+		second := mkTx(t, 1, sats)
+		if LeafFor(hashBytes(second)) != LeafFor(hashBytes(first)) {
+			continue
+		}
+
+		if bytes.Compare(hashBytes(first), hashBytes(second)) > 0 {
+			return second, first
+		}
+
+		return first, second
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // LaneWindow is the stretch of records block assembly's restart reads: every record written since
@@ -18,18 +19,19 @@ type LaneWindow struct {
 	// later and no lane is unknown. Aerospike reads every record last updated at or after From.
 	From time.Time
 
-	// FromHeight is the window's start as a height: the cap's scan height, the lower of the cap
-	// height and one above the lowest fork point of a block at or above it off the target's chain
-	// (lane.Cap.ScanHeight). utxoset reads every tx_body row created at or above FromHeight, and
-	// every row of tx_body_carry.
+	// FromHeight is the window's start as a height: utxoset reads every tx_body row created at or
+	// above it, and every row of tx_body_carry. Block assembly leaves it 0, every body still on disk.
 	FromHeight uint32
 
 	// Wants reports, from a record's own lane position, whether the reload may load it, so the store
 	// decodes and returns its parents, reads an external transaction's file and, on utxoset, reads
 	// the blocks it is mined in, only for such a record. The parents stored inline with a record are
 	// fetched for every record. nil wants every record. It is not asked of a pagination record, a utxoset row with no
-	// identity row, a conflict loser or a coinbase, which no reload loads.
-	Wants func(position uint64) bool
+	// identity row, a conflict loser, a record mid create-first or a coinbase, which no reload loads.
+	// It also returns the lane index's answer it decided by, which the store returns on the record
+	// (LaneWindowRecord.Answer), so the reload judges the record by the one answer its parents were
+	// read or left by.
+	Wants func(position uint64) (want bool, answer lane.Answer)
 
 	// SkipMissingExternal returns an external record whose file the external store does not have as
 	// a Skip record carrying its hash, as utxo.MissingExternalSkipper's scan does, instead of failing
@@ -55,7 +57,8 @@ type LaneWindowRecord struct {
 	// utxoset's tx_body row with no tx_ident row, which the deep stamp deletes once a block is
 	// settled, or whose transaction was first seen in a block.
 	Missing bool
-	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
+	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record, or a part
+	// of a parent list too long for its record.
 	NotMaster bool
 	// Creating is an Aerospike record still mid create-first: its input spends are not confirmed, so
 	// the unmined reload leaves it out until recovery finalizes it. Its parents are not read.
@@ -73,6 +76,11 @@ type LaneWindowRecord struct {
 	// ParentLanePositions is the record's copy of its parents' lane positions, one per distinct parent
 	// in Tx.TxInpoints parent order, nil when the record has none.
 	ParentLanePositions []uint64
+
+	// Asked is set when the store asked LaneWindow.Wants about the record, and Answer is the lane
+	// index's answer Wants gave.
+	Asked  bool
+	Answer lane.Answer
 }
 
 // LaneWindowStats is what a window read cost.
@@ -97,7 +105,8 @@ type LaneLastUpdateReader interface {
 
 // LaneWindowReader is a store that can read block assembly's restart window without a whole-store
 // scan or a new index. fn is called with each batch from one goroutine at a time; it must not keep
-// the slice. An error from fn stops the read and is returned.
+// the slice. An error from fn stops the read and is returned. A record can come twice (utxoset, when a
+// body partition drops during the read), so a caller that must not take one twice skips the repeat.
 type LaneWindowReader interface {
 	ReadLaneWindow(ctx context.Context, w LaneWindow, fn func([]LaneWindowRecord) error) (LaneWindowStats, error)
 }

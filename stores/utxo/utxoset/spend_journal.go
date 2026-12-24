@@ -47,7 +47,7 @@ var spendJournalHashWays = 1
 
 // DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable at the reference
 // retention, unless utxostore_spendJournalRetentionBlocks says otherwise. At any other retention the
-// default follows global_blockHeightRetention (see deriveHorizons).
+// default follows the UTXO store retention (see deriveHorizons).
 //
 // 288: the journal's jobs are putting coins back on a reorg and letting a block interrupted
 // part-way be applied again, and both need far less than a day. It was 1440, to match
@@ -56,16 +56,18 @@ var spendJournalHashWays = 1
 // the validator, which looks the transaction up by its own txid when a spend finds its coins
 // gone (Validator.knownTxResubmission): an unmined transaction keeps its identity row while it
 // waits, and a mined one keeps its block on its unspent coins. That lookup is reached only while
-// the spent parent outputs can still be read, about 288 blocks on this store, so a resubmission
-// older than that is refused by the parent-output read either way. At mainnet heights near 876,000
-// a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and filled a
-// disk on 2026-09-27.
+// the spent parent outputs can still be read, from the journal or the parent's body: about 288
+// blocks at the default retention, longer with a longer journal. A resubmission older than that is
+// refused by the parent-output read either way. At the lanes stage the pruner can also retire a
+// mined transaction's identity row (retireBatch), and the lookup then misses it. At mainnet heights
+// near 876,000 a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and
+// filled a disk on 2026-09-27.
 //
 // Steady-state leaf count is retention/SpendJournalPartitionBlocks + 1 = 2 tables.
 const DefaultSpendJournalRetentionBlocks = 288
 
 // MaxSpendJournalRetentionBlocks caps the setting at the reference retention; the cap scales with
-// global_blockHeightRetention, five retentions. The create claims' containment probe reads
+// the UTXO store retention, five retentions. The create claims' containment probe reads
 // claimReach blocks back and must reach past every undo copy, which lives up to retention plus
 // one partition (see undoMaxLife), so retention plus one partition must stay under claimReach.
 const MaxSpendJournalRetentionBlocks = 1440
@@ -507,6 +509,13 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 			}
 		}
 
+		// Where the pruner removes losers, the names it reads must outlive the partition.
+		if l.parent == "conflict_children" && s.HoldsLosers() {
+			if err := s.carryLoserNotes(ctx, l.name, cutoff); err != nil {
+				return dropped, err
+			}
+		}
+
 		switch {
 		case l.detachPending:
 			// FINALIZE is the only way out of this state, and until it runs no other
@@ -594,7 +603,11 @@ func (s *Store) loadOldestUndoLeaf(ctx context.Context) error {
 
 // unminedInpointsSQL reads every transaction still waiting to be mined, with its inputs. The
 // marker's partial index covers exactly these rows, so this reads the waiting population and
-// nothing else: a few thousand at the tip, none during a sync from genesis.
+// nothing else: a few thousand at the tip, none during a sync from genesis. At
+// utxostore_laneMigration lanes a transaction mined above the checkpoint keeps the marker until
+// its identity row goes, so the read takes the recent blocks' transactions too. It has no
+// created_height bound: a spend-only call journals a spend, and a later create of the same
+// transaction writes its identity row at a higher height.
 const unminedInpointsSQL = `
 SELECT txid, tx_inpoints
   FROM tx_ident
@@ -858,3 +871,55 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 
 	return copied, nil
 }
+
+// carryLoserNotes copies from a retiring conflict partition into partition leaf, the oldest the
+// pass keeps, the names of a stored child under a stored loser, which removeLoser reads to remove
+// the child first. A copy is stamped at leaf's first height, at least the journal keep below the
+// pruner's height, so it does not make the child look recently used. A rerun copies nothing twice.
+func (s *Store) carryLoserNotes(ctx context.Context, partition string, leaf uint32) error {
+	if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
+		return err
+	}
+
+	tx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] begin the carry of conflict names", err)
+	}
+
+	defer rollbackScanTx(tx)
+
+	keepFrom := int32(leaf * s.widths.SpendJournal) //nolint:gosec // a height fits int32
+
+	if _, err := tx.Exec(ctx, fmt.Sprintf(carryLoserNotesSQL, partition), keepFrom, FlagConflicting); err != nil {
+		return errors.NewStorageError("[utxoset] carry the conflict names of %s", partition, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return errors.NewStorageError("[utxoset] commit the carry of conflict names", err)
+	}
+
+	return nil
+}
+
+// carryLoserNotesSQL reads one retiring conflict partition (%s) whole and copies at height $1 the
+// names whose parent has an identity row flagged $2 and whose child the store holds. Each probe is
+// fenced, one primary-key descent per name.
+const carryLoserNotesSQL = `
+INSERT INTO conflict_children (noted_height, parent_txid, child_txid)
+SELECT $1::int, c.parent_txid, c.child_txid
+  FROM %s AS c
+ CROSS JOIN LATERAL (
+       SELECT 1 FROM tx_ident p
+        WHERE p.leaf = (get_byte(c.parent_txid, 0) & 7)::smallint AND p.txid = c.parent_txid
+          AND (p.flags & $2::smallint) <> 0
+        LIMIT 1 OFFSET 0) AS loser
+  LEFT JOIN LATERAL (
+       SELECT 1 AS hit FROM tx_ident i
+        WHERE i.leaf = (get_byte(c.child_txid, 0) & 7)::smallint AND i.txid = c.child_txid
+        LIMIT 1 OFFSET 0) a ON TRUE
+  LEFT JOIN LATERAL (
+       SELECT 1 AS hit FROM tx_mined m WHERE m.txid = c.child_txid LIMIT 1 OFFSET 0) b ON TRUE
+  LEFT JOIN LATERAL (
+       SELECT 1 AS hit FROM preserved_parent pp WHERE pp.txid = c.child_txid LIMIT 1 OFFSET 0) d ON TRUE
+ WHERE a.hit IS NOT NULL OR b.hit IS NOT NULL OR d.hit IS NOT NULL
+ON CONFLICT DO NOTHING`

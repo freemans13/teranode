@@ -158,6 +158,19 @@ func (w *UTXOStore) DeleteComplete(p0 context.Context, p1 *chainhash.Hash) (r0 e
 	return r0
 }
 
+func (w *UTXOStore) DeleteCompleteAndUnspend(p0 context.Context, p1 *chainhash.Hash, p2 []*utxo.Spend, p3 bool) (r0 error) {
+	c := w.plan.enter(p0, StoreUTXO, "DeleteCompleteAndUnspend", true, p1, p2, p3)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.DeleteCompleteAndUnspend(p0, p1, p2, p3)
+	r0 = c.after(r0)
+
+	return r0
+}
+
 func (w *UTXOStore) EndCreateFirstRollback(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 error) {
 	c := w.plan.enter(p0, StoreUTXO, "EndCreateFirstRollback", true, p1, p2)
 	if err := c.before(); err != nil {
@@ -182,6 +195,19 @@ func (w *UTXOStore) FinalizeTransaction(p0 context.Context, p1 *bt.Tx, p2 []byte
 	r0 = c.after(r0)
 
 	return r0
+}
+
+func (w *UTXOStore) FinishShedRollback(p0 context.Context, p1 *chainhash.Hash, p2 []byte, p3 []*utxo.Spend) (r0 utxo.ShedRollbackStep, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "FinishShedRollback", true, p1, p2, p3)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.FinishShedRollback(p0, p1, p2, p3)
+	r1 = c.after(r1)
+
+	return r0, r1
 }
 
 func (w *UTXOStore) FreezeUTXOs(p0 context.Context, p1 []*utxo.Spend, p2 *settings.Settings) (r0 error) {
@@ -368,6 +394,19 @@ func (w *UTXOStore) LockUnmined(p0 context.Context, p1 []chainhash.Hash) (r0 []c
 	r2 = c.after(r2)
 
 	return r0, r1, r2
+}
+
+func (w *UTXOStore) MarkBlockSeen(p0 context.Context, p1 []chainhash.Hash) (r0 []bool, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "MarkBlockSeen", true, p1)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.MarkBlockSeen(p0, p1)
+	r1 = c.after(r1)
+
+	return r0, r1
 }
 
 func (w *UTXOStore) MarkTransactionsOnLongestChain(p0 context.Context, p1 []chainhash.Hash, p2 bool) (r0 error) {

@@ -803,14 +803,14 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 				// rotation left its phantom in place and is retried here too.
 				// Storage-triggered resets are paced by
 				// storageResetMinInterval; a request arriving sooner waits.
-				// A failed queue drain after a block left the txs it had
-				// dequeued in no subtree. Not a storage fault, so it resets
+				// A failed queue drain after a block, or in a catch-up, left
+				// the txs it had dequeued in no subtree. Not a storage fault, so it resets
 				// even while degraded, as a plain (not storage-triggered)
 				// reset.
 				b.retryFailedUnminedReload()
 
 				if b.subtreeProcessor.TakeDrainResetRequested() {
-					b.logger.Warnf("[BlockAssembler] the queue drain after a block failed; resetting block assembly")
+					b.logger.Warnf("[BlockAssembler] a queue drain after a block or in a catch-up failed; resetting block assembly")
 					b.resetAfterDrainFailure()
 				}
 
@@ -2193,9 +2193,8 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	}
 
 	// Load unmined transactions (this includes cleanup of old unmined transactions first)
-	if err = b.loadUnminedTransactions(ctx, false); err != nil {
-		// we cannot start block assembly if we have not loaded unmined transactions successfully
-		return errors.NewStorageError("[BlockAssembler] failed to load un-mined transactions: %v", err)
+	if err = b.loadUnminedAtStart(ctx); err != nil {
+		return err
 	}
 
 	// That load is the pool reload a mark of skipped fork transactions at start-up may owe.
@@ -2260,6 +2259,34 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	prometheusBlockAssemblyCurrentBlockHeight.Set(float64(height))
 
 	return nil
+}
+
+// loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
+// lanes, a saved tip at or below the lane index's floor anchor (block assembly was down while the
+// chain moved past the lane depth) can never be judged, so the start leaves the load to a reset onto
+// the current tip, as a reset whose reload failed is retried (retryFailedUnminedReload), at the first
+// heartbeat tick. Start also asks for a first reconcile, which moves block assembly over the blocks it
+// missed, their coinbases included, when it succeeds; if it has not, the reset does. Until the reset's
+// reload succeeds the old pool is in no template, but new transactions are still taken in, as after a
+// failed reset reload. With blockassembly_maxTransactionsInMemory at 0 the failed-reload hold refuses
+// nothing and mining candidates are not held back, so until then a candidate can take a child of an
+// unloaded transaction without its parent (bsv-blockchain/teranode#2609).
+func (b *BlockAssembler) loadUnminedAtStart(ctx context.Context) error {
+	err := b.loadUnminedTransactions(ctx, false)
+
+	switch {
+	case err == nil:
+		return nil
+	case laneReloadBelowAnchor(err):
+		b.logger.Warnf("[BlockAssembler] the lane index cannot judge block assembly's saved tip, so the unmined transactions are loaded by a reset onto the current tip: %v", err)
+		b.noteFailedUnminedReload(false)
+		b.unminedReloadFailedAt.Store(0)
+
+		return nil
+	default:
+		// we cannot start block assembly if we have not loaded unmined transactions successfully
+		return errors.NewStorageError("[BlockAssembler] failed to load un-mined transactions: %v", err)
+	}
 }
 
 // Defaults of conflictWALReadBackoff. The read is retried for conflictWALReadBudget: long enough to
@@ -3024,8 +3051,8 @@ func (b *BlockAssembler) AddPositionedTxBatchBounded(nodes []subtree.Node, txInp
 	return b.subtreeProcessor.AddPositionedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions)
 }
 
-// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
-// already in subtrees.
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
+// in subtrees, and kept dropped by the running cap.
 //
 // Returns:
 //   - int64: Transactions held in memory
@@ -3142,7 +3169,7 @@ func (b *BlockAssembler) resetStorageTriggered() {
 }
 
 // resetAfterDrainFailure queues a reset that is not storage-triggered, for a
-// failed queue drain after a block (see Interface.TakeDrainResetRequested).
+// failed queue drain after a block or in a catch-up (see Interface.TakeDrainResetRequested).
 func (b *BlockAssembler) resetAfterDrainFailure() {
 	go func() {
 		errCh := make(chan error, 1)
@@ -3943,16 +3970,32 @@ func (b *BlockAssembler) validateParentChain(
 	return b.validateParentChainOn(ctx, unminedTxs, bestBlockHeaderIDsMap, nil, false)
 }
 
+// laneLookupWait answers pos on view, waiting for a spilled row the lookup queued
+// (lane.ChainView.LookupWait), so an empty overflow cache is read back. A wait beats the heartbeat
+// when it ends, answered or not: a reset holds block assembly through these lookups, and a batch of
+// them, or the input check's retries of one, can wait far longer than one wait's bound.
+func (b *BlockAssembler) laneLookupWait(ctx context.Context, view *lane.ChainView, pos uint64) lane.Answer {
+	if a := view.Lookup(pos); a.Via != lane.ViaUnread {
+		return a
+	}
+
+	a := view.LookupWait(ctx, pos)
+	b.heartbeat.BeatIfStarted()
+
+	return a
+}
+
 // parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
-// TxInpoints.ParentTxHashes, by the lane position tx carries for it.
-func parentMinedByRows(rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
+// TxInpoints.ParentTxHashes, by the lane position tx carries for it. It waits for a spilled row the
+// lookup queued (laneLookupWait), so an empty overflow cache is read back.
+func (b *BlockAssembler) parentMinedByRows(ctx context.Context, rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
 	if parentIdx >= len(tx.ParentLanePositions) || !lane.Valid(tx.ParentLanePositions[parentIdx]) {
 		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
 
 		return false, errors.NewProcessingError("[validateParentChain] transaction %s carries no lane position for its parent %d, so the reload cannot judge it", tx.Hash.String(), parentIdx)
 	}
 
-	a := rows.Lookup(tx.ParentLanePositions[parentIdx])
+	a := b.laneLookupWait(ctx, rows, tx.ParentLanePositions[parentIdx])
 	if a.Via == lane.ViaUnread {
 		return false, errors.NewProcessingError("[validateParentChain] the lane index cannot read a row that may take parent %d of transaction %s", parentIdx, tx.Hash.String())
 	}
@@ -4187,7 +4230,7 @@ func (b *BlockAssembler) validateParentChainOn(
 					// At lanes nothing preserves the parent of an unmined child, so the pruner may
 					// have deleted a parent a row of the chain takes. A parent the store failed to read
 					// is not judged so: it may still be conflicting or being created.
-					mined, err := parentMinedByRows(parentRows, tx, parentIdx)
+					mined, err := b.parentMinedByRows(ctx, parentRows, tx, parentIdx)
 					if err != nil {
 						return nil, err
 					}
@@ -4228,7 +4271,7 @@ func (b *BlockAssembler) validateParentChainOn(
 				}
 
 				if parentRows != nil {
-					mined, err := parentMinedByRows(parentRows, tx, parentIdx)
+					mined, err := b.parentMinedByRows(ctx, parentRows, tx, parentIdx)
 					if err != nil {
 						return nil, err
 					}
@@ -5051,8 +5094,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// The running cap: a record over it, or spending one, is neither loaded nor unlocked
 	// (running_cap.go). Read before the scan, since at rows the window the reload reads starts from
-	// it.
-	reloadCap, err := b.newReloadCap(ctx)
+	// it. It is read for the tip read above, so the window and the chain it is judged on agree.
+	reloadCap, err := b.newReloadCap(ctx, bestBlockHeader, bestBlockHeight)
 	if err != nil {
 		return err
 	}
@@ -5454,7 +5497,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// unlock any locked transactions
 	if len(lockedTransactions) > 0 {
-		if err = b.utxoStore.SetLocked(ctx, lockedTransactions, false); err != nil {
+		if err = b.unlockLoaded(ctx, lockedTransactions); err != nil {
 			return errors.NewProcessingError("[BlockAssembler] failed to unlock %d unmined transactions so block assembly cannot start on this attempt; the store error below names the transaction and the record that rejected the unlock: %v", len(lockedTransactions), err)
 		} else {
 			b.logger.Infof("[BlockAssembler] unlocked %d previously locked unmined transactions", len(lockedTransactions))
@@ -5631,7 +5674,9 @@ func (b *BlockAssembler) validateLoadedUnminedTxs(ctx context.Context, txs []*ut
 // on chain, so skipping it on a transient failure failed OPEN and let exactly that
 // transaction into the candidate.
 func (b *BlockAssembler) validateUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool, dryRun bool) (bool, error) {
-	valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap)
+	// The dry run (CheckInputValidation) runs beside the main loop, so its lane lookup waits do not
+	// beat the heartbeat that reports the main loop's progress.
+	valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap, !dryRun)
 	if conflicting && !dryRun {
 		b.markAsConflicting(ctx, txHash)
 	}
@@ -5663,11 +5708,12 @@ func isPermanentInputCheck(err error) bool {
 // load-bearing: the iterator holds a read cursor on the transactions table, a
 // SetConflicting UPDATE on that table waits for the cursor, and the iterator's
 // own next read then waits behind the pending write, so marking from a worker
-// wedged the reload for good.
+// wedged the reload for good. beat says whether a wait for a spilled lane row
+// beats the heartbeat: the reload's waits do, the dry run's do not.
 //
 // It returns (valid, conflicting, err); conflicting is true only together with
 // valid == false and a nil error.
-func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool) (bool, bool, error) {
+func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool, beat bool) (bool, bool, error) {
 	// TxInpoints, not the body: the parent hashes and their vouts are on the
 	// identity record, so this neither loads heavy output data nor depends on a
 	// body the store may no longer hold. spentOutpointsFromStore fetches the body
@@ -5786,7 +5832,7 @@ func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainh
 		// Case 2: spending data matches, but check if the counter-conflicting tx
 		// (the one this tx replaced via ProcessConflicting) is on the current chain.
 		// The answer is the same for every output of the parent, so it is checked once.
-		counterConfirmed, err := b.counterConflictConfirmed(ctx, txHash, parentHash, spentVout, bestBlockIDsMap)
+		counterConfirmed, err := b.counterConflictConfirmed(ctx, txHash, parentHash, spentVout, bestBlockIDsMap, beat)
 		if err != nil {
 			return false, false, err
 		}
@@ -5805,7 +5851,7 @@ func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainh
 // ProcessConflicting incorrectly flipped a confirmed transaction to "loser"
 // status. It only reads the store, and a store failure is returned rather than
 // read as "not confirmed".
-func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash chainhash.Hash, parentHash *chainhash.Hash, vout int, bestBlockIDsMap map[uint32]bool) (bool, error) {
+func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash chainhash.Hash, parentHash *chainhash.Hash, vout int, bestBlockIDsMap map[uint32]bool, beat bool) (bool, error) {
 	counterTxMeta, err := b.utxoStore.Get(ctx, parentHash, fields.ConflictingChildren)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound) {
@@ -5865,7 +5911,12 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 				}
 			}
 
-			answer := rows.Lookup(counterMeta.LanePosition)
+			var answer lane.Answer
+			if beat {
+				answer = b.laneLookupWait(ctx, rows, counterMeta.LanePosition)
+			} else {
+				answer = rows.LookupWait(ctx, counterMeta.LanePosition)
+			}
 
 			switch {
 			case !lane.Valid(counterMeta.LanePosition):
@@ -6046,7 +6097,12 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
-	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), 1000)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	headerCount := uint64(1000)
+	if atLanes {
+		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+	}
+	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
 		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
 	}
@@ -6063,7 +6119,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	var laneSnap *lane.IndexSnapshot
 	var laneView *lane.ChainView
 	laneReader := lanereader.Current()
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
 		laneSnap = laneReader.Snapshot()
 		if laneSnap != nil {
@@ -6190,8 +6245,9 @@ func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context
 		bestBlockHeaderIDsMap[id] = true
 	}
 
-	// The running cap (running_cap.go), read before the scan: at rows the window starts from it.
-	reloadCap, err := b.newReloadCap(ctx)
+	// The running cap (running_cap.go), read before the scan for the tip read above: at rows the
+	// window starts from it.
+	reloadCap, err := b.newReloadCap(ctx, bestBlockHeader, bestBlockHeight)
 	if err != nil {
 		return err
 	}
@@ -6238,9 +6294,12 @@ func unminedSortDirs(paths []string) []string {
 // to the subtree processor in batches. isReload is as in
 // loadUnminedTransactionsWithDiskSort.
 func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool) error {
-	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
-	// skipped record as the sorted records drain, parents first.
-	reloadCap, err := b.newReloadCap(ctx)
+	// The running cap (running_cap.go): a record over it is judged as it is read. Where the cap acts,
+	// one spending a skipped record is found by reading the sorted records before the drain
+	// (closeSkippedOver) and left out as they drain; where it only counts, it is counted as they drain.
+	header, height := b.CurrentBlock()
+
+	reloadCap, err := b.newReloadCap(ctx, header, height)
 	if err != nil {
 		return err
 	}
@@ -6366,10 +6425,24 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
 	laneToday.expect(0)
 
-	// the records over the cap were judged as they were read; they are locked before the drain judges
-	// their descendants, so those come only from the roots that locked
+	// the records over the cap were judged as they were read; they are locked before their descendants
+	// are judged, so those come only from the roots that locked
 	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
 		return err
+	}
+
+	// Every descendant of a skipped record, whatever its CreatedAt, before the drain adds any record:
+	// one walk in CreatedAt order adds a child stamped before its parent before it sees the parent.
+	closeStart := time.Now()
+
+	closeReads, err := reloadCap.closeSkippedOver(ctx, sorter, b.heartbeat.BeatIfStarted)
+	if err != nil {
+		return err
+	}
+
+	if closeReads > 0 {
+		b.logger.Infof("[loadUnminedTransactionsWithDiskSort] found the descendants of the records the running cap skips in %d reads of %d sorted records, %s; %d skipped in all",
+			closeReads, sorter.Len(), time.Since(closeStart).Truncate(time.Millisecond), len(reloadCap.skipped))
 	}
 
 	// Fix data inconsistencies
@@ -6403,8 +6476,8 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		// a record spending one the running cap skipped, before the era filter as on the in-memory
-		// path, so one the era filter would also keep out is still locked
+		// a record spending one the running cap skipped (closeSkippedOver found them all), before the era
+		// filter as on the in-memory path, so one the era filter would also keep out is still locked
 		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
@@ -6454,7 +6527,7 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 
 	// Unlock any locked transactions
 	if len(lockedTransactions) > 0 {
-		if err = b.utxoStore.SetLocked(ctx, lockedTransactions, false); err != nil {
+		if err = b.unlockLoaded(ctx, lockedTransactions); err != nil {
 			return errors.NewProcessingError("[BlockAssembler] failed to unlock %d unmined transactions so block assembly cannot start on this attempt; the store error below names the transaction and the record that rejected the unlock: %v", len(lockedTransactions), err)
 		}
 		b.logger.Infof("[BlockAssembler] unlocked %d previously locked unmined transactions", len(lockedTransactions))

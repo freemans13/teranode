@@ -23,7 +23,7 @@ Usage: teranode-cli <command> [options]
     checkblockassembly   Check block assembly state by validating unmined transaction inputs (read-only)
     checkblocktemplate   Check block template
     clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
-    convert-lane-history Record the historical lane conversion complete for a store synced at shadow, after a full audit (node must be stopped; see --help)
+    convert-lane-history Record the historical lane conversion complete after a full audit, writing the numbering first on utxoset (node must be stopped; see --help)
     diagnose             Diagnose node health and validate configuration
     export-blocks        Export blockchain to CSV
     filereader           File Reader
@@ -34,7 +34,7 @@ Usage: teranode-cli <command> [options]
     loadunminedbench     Benchmark loadUnminedTransactions with CPU and memory profiling
     logs                 Interactive log viewer with filtering and search
     monitor              Live TUI dashboard for monitoring node status
-    prepare-lane-schema  Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)
+    prepare-lane-schema  Install the UTXO store's lane columns, empty (node must be stopped)
     reconsiderblock      Reconsider a block that was previously marked as invalid
     remainderbench       Benchmark processRemainderTransactionsAndDequeue with CPU and memory profiling
     resetblockassembly   Reset block assembly state
@@ -124,18 +124,18 @@ Usage: teranode-cli <command> [options]
 |                      | mined transaction's records (TX_LOCKED or      | `--block` - Block hash: every transaction of the block          |
 |                      | TX_CREATING refusals; see --help)              | `--check-only` - Report and clear nothing (default: false)      |
 | `convert-lane-history`| Record the historical lane conversion        | `--manifest` - Assignment manifest path (required unless       |
-|                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
-|                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
-|                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
+|                      | complete after a full audit, writing the       | `--dry-run`)                                                     |
+|                      | numbering first on utxoset (node must be       | `--dry-run` - Print the segment, record nothing                 |
+|                      | stopped; see --help)                           | `--reopen` - Record an empty, unfinished segment so off may start |
 |                      |                                                | `--count-only` - Write the numbering's manifest, no segment      |
 |                      |                                                | `--work-dir` - Scratch directory (default: the manifest's)      |
 |                      |                                                | `--seen-cache-mib` - Placed-set block cache (default: 64)       |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
-| `prepare-lane-schema`| Install the UTXO store's lane columns, empty,  | none                                                             |
-|                      | at lane migration step off (node must be       |                                                                  |
-|                      | stopped; run as the tables' owner)             |                                                                  |
+| `prepare-lane-schema`| Install the UTXO store's lane columns, empty   | none                                                             |
+|                      | (node must be stopped; run as the tables'      |                                                                  |
+|                      | owner)                                         |                                                                  |
 | `rewindblockchain`   | Rewind blockchain DB, UTXO store and subtree   | `--target-height` - Height to rewind to (default: Block Assembly's saved height) |
 |                      | blobs to Block Assembly's persisted height     | `--dry-run` - Report the plan without modifying any store        |
 |                      | (DESTRUCTIVE - node must be stopped)           | `--assume-yes` - Skip the interactive confirmation               |
@@ -481,6 +481,10 @@ Options:
 
 A run limited with `--partitions` or `--tables` counts only what it read; the report prints its scope.
 
+On a store with a recorded lane conversion segment, the command checks lane 255 positions against
+the recorded segments. On utxoset it also accepts what `convert-lane-history` writes, as that
+command's own audit does. It prints a line saying so.
+
 ### Convert Lane History
 
 ```bash
@@ -488,23 +492,44 @@ teranode-cli convert-lane-history --manifest <path> [options]
 ```
 
 Records the historical lane conversion complete, which makes lane input strict at
-`utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
-store synced at shadow, where every record already holds its lane position: it runs the
-`audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
-block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+`utxostore_laneMigration=shadow` from the next start of every process. It runs the
+`audit-lane-coverage` scan over the whole store. On Aerospike it converts only a store synced at
+shadow, where every record already holds its lane position, and records an empty conversion segment
+at the best block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
 record, or a parent copy entry whose parent has no record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
 `--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
 still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.
 
+On utxoset a run writes the numbering. It first repairs blocks whose lane rows miss positions the
+store says they took (one `repair:` line per block and lane), records the segment, then writes lane
+255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
+rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
+partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
+`max_wal_size` to 4GB for that step only and puts it back after; after a kill, the next writing run
+puts it back first, once its stores are open. That needs a superuser, or a user
+granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
+`EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
+on the database's host. Every write is made
+only where a row holds nothing, so a killed run is resumed by running it again with the same
+`--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
+and records the segment complete.
+
+It converts only an Aerospike or utxoset UTXO store, so only those reach strict lane input. Do not
+switch a converted node to the SQL or pebble UTXO store. Pebble cannot write lane positions, so a
+converted node refuses it at startup. SQL starts, but does not support the lock block assembly's
+running cap takes on transactions over the cap under strict lane input, so every such lock fails.
+`utxostore_laneMigration=lanes` runs only on Aerospike and utxoset, and refuses any other store at
+startup.
+
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
 main-chain block's mined step is unfinished (`mined_set` false), since it would count that block's
 transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
-(`--help` lists them). A run without it that finds transactions to number lists them as gaps and
-writes no manifest.
+(`--help` lists them). On Aerospike, a run without it that finds transactions to number lists them
+as gaps and writes no manifest.
 
 A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
 and a run that numbers a manifest from that index also builds a set of placed transactions there.

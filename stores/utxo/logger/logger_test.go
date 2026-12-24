@@ -196,6 +196,11 @@ func (m *MockStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) er
 	return args.Error(0)
 }
 
+func (m *MockStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	args := m.Called(ctx, hash, spends, created)
+	return args.Error(0)
+}
+
 func (m *MockStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	args := m.Called(ctx, hash, attempt)
 	return args.Error(0)
@@ -214,6 +219,20 @@ func (m *MockStore) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Has
 func (m *MockStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
 	args := m.Called(ctx, hash, adopt)
 	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockStore) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	args := m.Called(ctx, hashes)
+	missing, _ := args.Get(0).([]bool)
+
+	return missing, args.Error(1)
+}
+
+func (m *MockStore) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	args := m.Called(ctx, hash, attempt, spends)
+	step, _ := args.Get(0).(utxo.ShedRollbackStep)
+
+	return step, args.Error(1)
 }
 
 func (m *MockStore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {

@@ -20,8 +20,8 @@ import (
 
 // The pruner's lane rule on Aerospike, at every utxostore_laneMigration step that stamps lane
 // positions. This file is shadow's count, judged after the delete batch; at rows and lanes the same
-// judging gates the delete batch instead (lane_gate.go). The daemon still refuses rows and lanes at
-// start (settings.CheckLaneMigration).
+// judging gates the delete batch instead (lane_gate.go). The daemon refuses rows at start
+// (settings.CheckLaneMigration).
 //
 // Aerospike's pruner decides in Go: the delete-at-height query streams each candidate record to
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
@@ -105,7 +105,7 @@ type lanePaged struct {
 // newLaneShadow returns the judge of a chunk the pass prunes at height, nil when the process has no
 // lane reader (at off).
 func (s *Service) newLaneShadow(chunk []*aerospike.Result, height uint32) *laneShadow {
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, s.laneRetention)
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)
 	if j == nil {
 		return nil
 	}
@@ -682,7 +682,8 @@ func (l *laneShadow) addSlotCheck(m *laneMaster, s *lanereader.PruneSpender, kep
 }
 
 // entryFromBins is output's spent utxos entry, from the master's utxos bin when the query carried
-// it (defensive mode) and the output is on the master; nil otherwise.
+// it (the child check, which is off at lanes) and the output is on the master; nil otherwise, and
+// checkUnminedSlots then reads it.
 func (l *laneShadow) entryFromBins(rec *aerospike.Result, output uint32) []byte {
 	if rec == nil || int(output) >= l.s.utxoBatchSize {
 		return nil
@@ -814,11 +815,12 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 			continue
 		}
 
-		// Only whether the record owes this input's move, not its whole owed list, which can near
-		// 1 MiB and is read again for each of its parents.
+		// Only whether the record owes this input's move, by its index or the mark of every input, not
+		// its whole owed list, which can near 1 MiB and is read again for each of its parents.
 		ops := []*aerospike.Operation{aerospike.GetBinOp(binLanePos)}
 		if c.entry != nil {
-			ops = append(ops, aerospike.ListGetByValueOp(binSlotMovesOwed, int(binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])),
+			ops = append(ops, aerospike.ListGetByValueListOp(binSlotMovesOwed,
+				[]interface{}{int(binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])), fields.SlotMovesOwedEveryInput},
 				aerospike.ListReturnTypeCount))
 		}
 

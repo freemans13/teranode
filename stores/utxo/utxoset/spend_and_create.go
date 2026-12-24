@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -63,6 +64,11 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	// promotion did exactly that with a winner whose body had aged out.
 	if tx == nil {
 		return nil, nil, errors.NewInvalidArgumentError("[utxoset][SpendAndCreate] no transaction")
+	}
+
+	// A caller's bad list of the parents' positions is refused first, for every call shape.
+	if err = utxo.CheckParentLanePositionList(s.LaneStrict(), tx, options.ParentLanePositions); err != nil {
+		return nil, nil, err
 	}
 
 	// Before the batcher and before any transaction, so a wait for a position holds nothing, and a
@@ -200,6 +206,43 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		}
 	}
 
+	// A deadlock rolls the whole transaction back, so running it again from the start is safe; the
+	// lane position came in through opts, taken before this call, so a rerun carries the same one.
+	// An attempt's spends overwrite the inputs' claims with the store's answer, so each rerun puts
+	// back the claims the caller brought, as the batched path does (restoreClaims).
+	var (
+		data   *meta.Data
+		spends []*utxo.Spend
+	)
+
+	retry := &spendAndCreateItem{tx: tx}
+	if !options.CreateOnly {
+		retry.claims = captureClaims(tx)
+	}
+
+	attempt := 0
+
+	err := withDeadlockRetry(ctx, "spend_and_create", func() error {
+		var err error
+
+		if attempt++; attempt > 1 {
+			retry.restoreClaims()
+		}
+
+		data, spends, err = s.spendAndCreateTx(ctx, tx, blockHeight, notedHeight, options, opts...)
+
+		return err
+	})
+
+	return data, spends, err
+}
+
+// spendAndCreateFault, when set, fails an attempt after its spends; a test makes it a deadlock.
+var spendAndCreateFault func() error
+
+// spendAndCreateTx is one attempt of spendAndCreateOne's database transaction.
+func (s *Store) spendAndCreateTx(ctx context.Context, tx *bt.Tx, blockHeight, notedHeight uint32,
+	options *utxo.CreateOptions, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, nil, errors.NewStorageError("[utxoset][SpendAndCreate] begin", err)
@@ -214,7 +257,10 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		}
 	}()
 
-	var spends []*utxo.Spend
+	var (
+		spends   []*utxo.Spend
+		createID *chainhash.Hash
+	)
 
 	if !options.CreateOnly && !options.SpendOnly {
 		// The transaction's lock is taken BEFORE its spends, not only before the create's claim.
@@ -227,10 +273,16 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		if err = s.lockTxids(ctx, dbTx, [][]byte{id[:]}); err != nil {
 			return nil, nil, err
 		}
+
+		createID = &id
 	}
 
 	if !options.CreateOnly {
-		spends, err = s.spendIn(ctx, dbTx, tx, blockHeight, options.IgnoreFlags)
+		spends, err = s.spendIn(ctx, dbTx, tx, blockHeight, createID, options.IgnoreFlags)
+		if err == nil && spendAndCreateFault != nil {
+			err = spendAndCreateFault()
+		}
+
 		if err != nil {
 			return nil, spends, err
 		}

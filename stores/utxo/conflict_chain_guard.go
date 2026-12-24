@@ -6,6 +6,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -306,6 +307,21 @@ type chainProtectedConflictStore struct {
 	ownBlockID uint32
 }
 
+// Logger passes the wrapped store's logger on to a conflict run, which embedding Store alone does
+// not.
+func (s *chainProtectedConflictStore) Logger() ulogger.Logger {
+	if lender, ok := findIn[loggingStore](s.Store); ok {
+		return lender.Logger()
+	}
+
+	return ulogger.TestLogger{}
+}
+
+// HoldsLosers passes utxo.HoldsLosers on, which embedding Store alone does not.
+func (s *chainProtectedConflictStore) HoldsLosers() bool {
+	return HoldsLosers(s.Store)
+}
+
 func (s *chainProtectedConflictStore) checkUnconfirmed(ctx context.Context, hashes []chainhash.Hash) error {
 	unresolved := make([]*UnresolvedMetaData, len(hashes))
 	for i, h := range hashes {
@@ -394,6 +410,21 @@ func (s *chainProtectedConflictStore) Unspend(ctx context.Context, spends []*Spe
 		return err
 	}
 	return s.Store.Unspend(ctx, spends, locked...)
+}
+
+// DeleteCompleteAndUnspend applies Unspend's check to the spends before the call reaches the store,
+// which would otherwise reverse them without it.
+func (s *chainProtectedConflictStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error {
+	var owners hashSet
+	for _, sp := range spends {
+		if sp != nil && sp.SpendingData != nil && sp.SpendingData.TxID != nil {
+			owners.add(*sp.SpendingData.TxID)
+		}
+	}
+	if err := s.checkUnconfirmed(ctx, owners.order); err != nil {
+		return err
+	}
+	return s.Store.DeleteCompleteAndUnspend(ctx, hash, spends, created)
 }
 
 var prometheusConflictWALCompletionFailures = promauto.NewCounter(prometheus.CounterOpts{

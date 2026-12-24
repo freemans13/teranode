@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -516,8 +517,12 @@ func (u *Server) stopsMinedWrites() bool {
 // lane position, and which (0 for a settled block below the lane floor, which names none). The judge
 // loads that chain once, as block validation's parent check does, and every transaction of the
 // validation is placed on that view. It reads the position into md when md lacks it. A position the lane index cannot judge is a
-// processing error, so the check is retried, never passed as not mined.
-func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta.Data, laneChain *lanereader.ParentJudge) (uint32, bool, error) {
+// processing error, so the check is retried, never passed as not mined. With refuseRowless, so is
+// "not mined" while a block of the chain holds no rows yet, which that block may hide: the
+// counter-conflict check asks it of records that existed before the block. The already-mined check
+// does not, since it also asks it of every record the block's validation has just created, which no
+// block holds, and refusing those would hold every block until its parent's rows land.
+func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta.Data, laneChain *lanereader.ParentJudge, refuseRowless bool) (uint32, bool, error) {
 	if laneChain == nil {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] no chain was given to judge the transaction's lane position on", hash.String())
 	}
@@ -527,6 +532,10 @@ func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta
 	}
 
 	p := laneChain.Place(md.LanePosition)
+	if refuseRowless && p.Rowless {
+		p.Unjudged = lanereader.KindNoRows
+	}
+
 	if p.Unjudged != "" {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] the lane index cannot say whether the transaction is mined on the chain (%s)", hash.String(), p.Unjudged)
 	}
@@ -608,6 +617,10 @@ func validatorCreatedConflicting(err error) bool {
 	return errors.As(err, &verdict) && verdict.Code() == errors.ERR_TX_CONFLICTING
 }
 
+// maxBlockSeenValidations bounds how often blessMissing validates a transaction whose record is gone
+// by the time it is marked block seen.
+const maxBlockSeenValidations = 3
+
 // blessMissing implements blessMissingTransaction. unlockFailed is true when the validator accepted
 // the transaction but its two-phase-commit unlock failed, so the record is still locked.
 func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, subtreeHash chainhash.Hash, tx *bt.Tx, blockHeight uint32,
@@ -628,33 +641,57 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 
 	// validate the transaction in the validation service
 	// this should spend utxos, create the tx meta and create new utxos
-	txMeta, err = u.validatorClient.ValidateWithOptions(ctx, tx, blockHeight, validationOptions)
-	if err != nil && errors.Is(err, errors.ErrTxUnlockFailed) {
-		unlockFailed = true
+	//
+	// A success with a locked record is marked block seen before it is accepted. A shed unwind may have
+	// deleted the record between the answer and the mark, and the transaction is then validated again.
+	for attempt := 1; ; attempt++ {
+		unlockFailed = false
 
-		prometheusSubtreeValidationBlessUnlockFailed.Inc()
-		u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] transaction accepted but unlock failed, it stays locked until mined: %v", blockHash.String(), subtreeHash.String(), tx.TxID(), err)
+		txMeta, err = u.validatorClient.ValidateWithOptions(ctx, tx, blockHeight, validationOptions)
+		if err != nil && errors.Is(err, errors.ErrTxUnlockFailed) {
+			unlockFailed = true
 
-		if txMeta == nil {
-			// the response metadata does not survive a gRPC error, so read the accepted record back
-			stored := &meta.Data{}
-			if getErr := u.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), stored); getErr != nil {
-				// Report the accept anyway. The transaction was spent, created and delivered to
-				// block assembly; only the proof metadata could not be read, and the one thing the
-				// caller still has to do for it is retry the unlock. Returning unlockFailed=false
-				// here discarded that, so a store read of proof data turned an accepted parent into
-				// a plain bless failure with no retry, stranding its child as TX_LOCKED until the
-				// parent is mined. The metadata itself is still not faked: txMeta stays nil.
-				u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction, it stays queued for unlock: %v",
-					blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+			prometheusSubtreeValidationBlessUnlockFailed.Inc()
+			u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] transaction accepted but unlock failed, it stays locked until mined: %v", blockHash.String(), subtreeHash.String(), tx.TxID(), err)
 
-				return nil, true, errors.NewProcessingError("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction", blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+			if txMeta == nil {
+				// the response metadata does not survive a gRPC error, so read the accepted record back
+				stored := &meta.Data{}
+				if getErr := u.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), stored); getErr != nil {
+					// Report the accept anyway. The transaction was spent, created and delivered to
+					// block assembly; only the proof metadata could not be read, and the one thing the
+					// caller still has to do for it is retry the unlock. Returning unlockFailed=false
+					// here discarded that, so a store read of proof data turned an accepted parent into
+					// a plain bless failure with no retry, stranding its child as TX_LOCKED until the
+					// parent is mined. The metadata itself is still not faked: txMeta stays nil.
+					u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction, it stays queued for unlock: %v",
+						blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+
+					return nil, true, errors.NewProcessingError("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction", blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+				}
+
+				txMeta = stored
 			}
 
-			txMeta = stored
+			err = nil
 		}
 
-		err = nil
+		if err != nil || txMeta == nil || !txMeta.Locked {
+			break
+		}
+
+		missing, markErr := u.markBlockSeen(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+		if markErr != nil {
+			return nil, unlockFailed, markErr
+		}
+
+		if !slices.Contains(missing, true) {
+			break
+		}
+
+		if attempt == maxBlockSeenValidations {
+			return nil, false, errors.NewStorageError("[blessMissingTransaction][%s/%s][%s] the record was deleted after each of %d validations", blockHash.String(), subtreeHash.String(), tx.TxID(), attempt)
+		}
 	}
 
 	// The validator returns a broken spend rule under a ProcessingError. With SkipPolicyChecks,
@@ -754,7 +791,7 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 	// was mined in since the switch: its own lane position on the chain of blockIds answers instead.
 	// It comes after the record's list, so a lane error never hides a block the record proves.
 	if u.stopsMinedWrites() && len(blockIds) > 0 {
-		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain)
+		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain, false)
 		if err != nil {
 			return nil, unlockFailed, err
 		}

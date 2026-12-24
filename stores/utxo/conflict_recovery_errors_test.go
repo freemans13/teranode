@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -514,4 +515,60 @@ func TestChainProtectedConflictStoreUnspendKeepsTheReversalGuard(t *testing.T) {
 	require.NotNil(t, seen.Record)
 	require.Equal(t, hash, *seen.Record)
 	require.Equal(t, uint32(321), seen.CallHeight)
+}
+
+// The shed unwind's call through the conflict-chain guard is refused while a spender it would undo
+// is confirmed on the current chain, as Unspend is, and reaches the store otherwise.
+func TestChainProtectedConflictStoreDeleteCompleteAndUnspend(t *testing.T) {
+	hash, owner := chainhash.Hash{8}, chainhash.Hash{9}
+	spends := []*Spend{{TxID: &chainhash.Hash{10}, SpendingData: spend.NewSpendingData(&owner, 0)}}
+
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{name: "unconfirmed spender", confirmed: false},
+		{name: "confirmed spender", confirmed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &MockUtxostore{}
+			inner.On("BatchDecorate", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				for _, item := range args.Get(1).([]*UnresolvedMetaData) {
+					item.Data = &meta.Data{BlockIDs: []uint32{5}}
+				}
+			}).Return(nil)
+			inner.On("DeleteCompleteAndUnspend", mock.Anything, &hash, spends, true).Return(nil)
+
+			guard := NewCurrentChainGuard(func(context.Context, []uint32) (bool, error) { return tc.confirmed, nil })
+			err := guard.protect(inner).DeleteCompleteAndUnspend(context.Background(), &hash, spends, true)
+
+			if tc.confirmed {
+				require.Error(t, err)
+				inner.AssertNotCalled(t, "DeleteCompleteAndUnspend", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+				return
+			}
+
+			require.NoError(t, err)
+			inner.AssertNumberOfCalls(t, "DeleteCompleteAndUnspend", 1)
+		})
+	}
+}
+
+type loggerLendingStore struct {
+	Store
+	logger ulogger.Logger
+}
+
+func (s loggerLendingStore) Logger() ulogger.Logger { return s.logger }
+
+// A conflict run logs the records it ends through the store's own logger. Block assembly's reverse
+// runs under the chain guard, which must pass that logger on or the ending is logged nowhere.
+func TestChainProtectedConflictStoreLendsTheStoresLogger(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	guard := CurrentChainGuard{check: func(context.Context, []uint32) (bool, error) { return false, nil }}
+
+	lender, ok := findIn[loggingStore](&chainProtectedConflictStore{Store: loggerLendingStore{logger: logger}, guard: guard})
+	require.True(t, ok)
+	require.Same(t, logger, lender.Logger())
 }

@@ -643,7 +643,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
 	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's,
-	// loaded on first use and reused for every transaction of the block.
+	// loaded on first use and reused for every transaction of the block. A failed load is not tried
+	// again within this call: every later Place answers unjudged, which fails the check as a
+	// processing error, and the block's next check makes a new judge.
 	laneChain := lanereader.Current().ParentJudge(ctx, *block.Header.HashPrevBlock)
 
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
@@ -897,6 +899,10 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 		return err
 	}
 
+	if conflictingTxHashes, err = u.holdCachedLosers(ctx, block, conflictingTxHashes); err != nil {
+		return err
+	}
+
 	if len(conflictingTxHashes) == 0 {
 		return nil
 	}
@@ -994,6 +1000,48 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	}
 
 	return nil
+}
+
+// holdCachedLosers holds the conflicting transactions of the cached subtrees from the pruner before
+// they are judged, and returns them less those with no record or one that is being removed, which
+// are skipped like a record the probe did not find. It does nothing on a store that does not hold
+// losers.
+func (u *Server) holdCachedLosers(ctx context.Context, block *model.Block, conflicting []chainhash.Hash) ([]chainhash.Hash, error) {
+	if len(conflicting) == 0 {
+		return conflicting, nil
+	}
+
+	// Straight to the origin store, as the probe reads: these reads must not fill the txmeta cache.
+	store, _ := u.decorateReadPath(true)
+
+	var gone, unfinished []chainhash.Hash
+
+	if err := u.withStoreRetry(ctx, fmt.Sprintf("hold of %d conflicting txs", len(conflicting)), func() (err error) {
+		gone, unfinished, err = utxostore.HoldLosers(ctx, store, conflicting)
+		return err
+	}); err != nil {
+		return nil, errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to hold the conflicting transactions of cached subtrees", block.Hash().String(), err)
+	}
+
+	// An unfinished record does not refuse the block: its transaction is checked from its body like
+	// any other. Its creator may be dead, and the pruner's sweep, which ends such a record, runs only
+	// as the chain advances and only on old records, so a refusal of the next block would have
+	// nothing to end it. This check only judges; the steps that change records hold for themselves.
+	for _, txHash := range unfinished {
+		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] checking a cached-subtree conflict whose record is unfinished",
+			block.Hash().String(), txHash.String())
+	}
+
+	if len(gone) == 0 {
+		return conflicting, nil
+	}
+
+	for _, txHash := range gone {
+		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree conflict: its record is gone or being removed, skipping",
+			block.Hash().String(), txHash.String())
+	}
+
+	return slices.DeleteFunc(slices.Clone(conflicting), func(txHash chainhash.Hash) bool { return slices.Contains(gone, txHash) }), nil
 }
 
 // cachedSubtreeConflictingNodes reports which transactions of the block's cached

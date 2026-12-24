@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -417,18 +418,30 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 	return s.markLateRows(ctx, tx, blockID, rows)
 }
 
-// markLateRows handles a row insert for a block at least lane.DefaultSettleDepth (100) below the
-// highest stored block, in the insert's transaction. Take a floor anchored at block 1,000 that lists
-// block 900's coinbase position, and a mined step run again on block 900 that inserts its row now. A
-// later floor reads only rows ending above the floor before it, so the position would stay listed
-// for good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
+// markLateRows handles a late row insert, in the insert's transaction: one for a block at least the
+// late-row depth (lateRowDepth, settings.LaneLateRowDepth) below the highest stored block, or under
+// a stored floor's anchor on its chain. Take a floor anchored at block 1,000 that lists block 900's
+// coinbase position, and a mined step run again on block 900 that inserts its row now. A later
+// floor reads only rows ending above the floor before it, so the position would stay listed for
+// good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
 // height, and the next calculation starts from an older floor, or from position 1, and folds the
 // row. It also adds one to the late-rows count, so a floor computed before it, which may have read
-// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors). Every anchor is
-// at least 100 below a stored block, so no other insert can be late for a floor. An insert found
-// shallow that turns deep before it commits is safe too: the mined step sets the block's mined_set
-// only after its rows commit, and the calculator refuses a block without it. In normal running a
-// block's rows go in near the tip, and this is one query that finds the block shallow.
+// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors).
+//
+// A row insert is late in two cases. A live floor writer with this process's retention settings
+// anchors at least the late-row depth below the tip it read, at any lane depth, and so did the
+// release before, at 100, so a row inserted after such a floor was computed, for a block at or
+// below its anchor, is at least that deep, whether that floor is stored, uncommitted or still being
+// computed. A writer at a shallower lane depth is not covered while it runs: restarts that change
+// the lane depth below 100 go in the order utxostore_allowRetentionBelowReorgDepth gives. And a
+// floor stored earlier can sit shallower: one anchored at a lower retention with
+// utxostore_allowRetentionBelowReorgDepth on before the retention was raised, or one left after
+// cmd/rewindblockchain deleted the blocks above it. So a shallower insert is late too when a stored
+// floor is anchored on the block or a descendant of it. A deep row with no floor above it only
+// makes a pending calculation start again. An insert found shallow that turns deep before it
+// commits is safe: the mined step sets the block's mined_set only after its rows commit, and the
+// calculator refuses a block without it. In normal running a block's rows go in near the tip, and
+// this is two queries: one finds the block shallow, the other no floor anchored at or above it.
 func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
 	if len(rows) == 0 {
 		// No row went in, so no floor can miss one.
@@ -447,8 +460,24 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 		return errors.NewStorageError("read the height of block %d", blockID, err)
 	}
 
-	if highest-height < int64(lane.DefaultSettleDepth) {
-		return nil
+	if highest-height < int64(s.lateRowDepth) {
+		// A floor stored at a smaller anchor depth, before the retention was raised or a rewind, can
+		// still be anchored on a descendant of the block.
+		var under bool
+
+		if err = tx.QueryRowContext(ctx, `WITH RECURSIVE up(id, parent_id, height) AS (
+				SELECT b.id, b.parent_id, b.height FROM blocks b
+				WHERE b.height >= $2 AND b.id IN (SELECT anchor_block_id FROM lane_floor)
+				UNION
+				SELECT p.id, p.parent_id, p.height FROM blocks p JOIN up ON p.id = up.parent_id WHERE up.height > $2
+			)
+			SELECT EXISTS (SELECT 1 FROM up WHERE id = $1)`, int64(blockID), height).Scan(&under); err != nil {
+			return errors.NewStorageError("look for lane floors anchored above block %d", blockID, err)
+		}
+
+		if !under {
+			return nil
+		}
 	}
 
 	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
@@ -488,6 +517,94 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 	}
 
 	return nil
+}
+
+// AddLaneMapPositions adds positions to one block's map rows of one lane, for the historical
+// conversion, which runs with every process stopped. The block's rows of that lane become the rows
+// of the union of the positions they list and the given ones, in one transaction under the block's
+// lane write lock; its rows of other lanes are kept. It returns how many positions the lane's rows
+// listed before and after. When the union adds nothing it writes nothing, so a run repeated after a
+// kill finds its earlier additions in place. A row added for a block at least 100 below the highest
+// stored block deletes that lane's floors at or above it, as a late insert does (markLateRows).
+func (s *SQL) AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (before, after uint64, err error) {
+	if positions == nil || positions.IsEmpty() {
+		return 0, 0, errors.NewProcessingError("block %d lane %d: no positions to add", blockID, laneNum)
+	}
+
+	unlock, err := s.lockLaneProcessUntil(ctx)
+	if err != nil {
+		return 0, 0, errors.NewStorageError("lane map addition for block %d", blockID, err)
+	}
+
+	defer unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, errors.NewStorageError("begin lane map addition for block %d", blockID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	if err = s.lockLaneWrite(ctx, tx, laneMapLockClass, blockID); err != nil {
+		return 0, 0, asStorageError(err, "lane map addition for block %d", blockID)
+	}
+
+	existing, err := queryLaneMapRows(ctx, tx, `SELECT block_id, lane, first, last, first_hole, tag, hole_data FROM lane_map WHERE block_id = $1 AND lane = $2 ORDER BY first`, int64(blockID), int(laneNum))
+	if err != nil {
+		return 0, 0, err
+	}
+
+	union := roaring64.New()
+
+	for _, r := range existing {
+		taken, pErr := r.Positions()
+		if pErr != nil {
+			return 0, 0, errors.NewProcessingError("block %d lane %d map row starting %d", blockID, laneNum, r.First, pErr)
+		}
+
+		union.Or(taken)
+	}
+
+	before = union.GetCardinality()
+	union.Or(positions)
+	after = union.GetCardinality()
+
+	if after == before {
+		return before, after, nil
+	}
+
+	rows, err := lane.BuildMapRows(laneNum, union)
+	if err != nil {
+		return 0, 0, errors.NewProcessingError("block %d", blockID, err)
+	}
+
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lane_map WHERE block_id = $1 AND lane = $2`, int64(blockID), int(laneNum)); err != nil {
+		return 0, 0, errors.NewStorageError("delete lane %d map rows of block %d", laneNum, blockID, err)
+	}
+
+	for _, r := range rows {
+		var holeData any
+		if r.HoleData != nil {
+			holeData = r.HoleData
+		}
+
+		if _, err = tx.ExecContext(ctx,
+			`INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			int64(blockID), int(r.Lane), positionArg(r.First), positionArg(r.Last), positionArg(r.FirstHole), int(r.Tag), holeData,
+		); err != nil {
+			return 0, 0, errors.NewStorageError("insert lane %d map row %d to %d of block %d", r.Lane, r.First, r.Last, blockID, err)
+		}
+	}
+
+	if err = s.markLateRows(ctx, tx, blockID, rows); err != nil {
+		return 0, 0, asStorageError(err, "lane map addition for block %d", blockID)
+	}
+
+	if err = tx.Commit(); err != nil {
+		return 0, 0, errors.NewStorageError("commit lane map addition for block %d", blockID, err)
+	}
+
+	return before, after, nil
 }
 
 // floorDeleteError wraps a failed lane_floor delete, naming the missing grant when PostgreSQL refused
@@ -967,11 +1084,12 @@ func (s *SQL) insertLaneFloorsTx(ctx context.Context, tx *sql.Tx, anchorBlockID 
 }
 
 // laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: twice the
-// settle depth (200), or the retention height (global_blockHeightRetention) where that is longer.
-// A reader judges a block at most 100 below the tip, a fork's depth, against a floor up to 100
-// below that, the settle depth, so no reader reaches a floor 200 below the newest one.
+// lane depth (settings.LaneDepth), 576 blocks at the default retention. The newest floor is anchored
+// the lane depth below the tip. A reader judges a fork block at most the lane depth below the tip,
+// the deepest reorg the lane index takes in place, against a floor up to the lane depth below that
+// block, so no reader reaches a floor twice the lane depth below the newest one.
 func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
-	return max(2*lane.DefaultSettleDepth, tSettings.GlobalBlockHeightRetention)
+	return 2 * tSettings.LaneDepth()
 }
 
 // deleteOldLaneFloors deletes the floors anchored more than laneFloorKeep blocks below anchorBlockID

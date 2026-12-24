@@ -263,12 +263,27 @@ type SubtreeProcessor struct {
 	capRootsReady   bool
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
-	// capReadmitFrom holds the hashes that left the dropped set as no longer unmined since
-	// readmitCapDrops last ran, true for one a block mined. Guarded by droppedMu.
-	capReadmitFrom map[chainhash.Hash]bool
+	// capReadmitFrom holds the hashes whose dropped children readmitCapDrops should look at since it
+	// last ran (noteCapReadmitLocked), with the height of the block that mined one, else 0 to ask the
+	// store or the lane index. Guarded by droppedMu.
+	capReadmitFrom map[chainhash.Hash]uint32
 	// capUnlockPending holds transactions re-admission put back in the pool whose unlock failed, for
 	// the next block's re-admission to retry. Guarded by droppedMu.
 	capUnlockPending []chainhash.Hash
+	// capUndoNext holds, at lanes, transactions a failed lock may have locked that stay in the pool;
+	// the next block's re-admission unlocks them (undoCapLock). Guarded by droppedMu.
+	capUndoNext []chainhash.Hash
+	// capMoveMined is block assembly's last moves at lanes, oldest first, for the cap's judge while the
+	// lane index does not hold their rows (capMove).
+	capMoveMined atomic.Pointer[[]capMove]
+
+	// capMoveGen is odd while capMoveMined is being replaced, and changes with each replacement, so the
+	// cap's judge can tell a record and block it read together from two of different moments.
+	capMoveGen atomic.Uint64
+
+	// capCatchUpForgotten is what the running cap forgot for each block a catch-up has moved onto, for
+	// its rollback to put back, newest last.
+	capCatchUpForgotten []*capForgotten
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
@@ -441,6 +456,15 @@ type SubtreeProcessor struct {
 
 	// txCount tracks the total number of transactions processed
 	txCount atomic.Uint64
+	// heldTransferMu keeps heldBase from reading while a transaction moves between
+	// the pool and the running cap's dropped set.
+	heldTransferMu sync.RWMutex
+	// heldTransferHook runs at a transfer's overlapping count in tests only.
+	heldTransferHook func()
+	// heldReadHook runs while heldBase holds the transfer lock in tests only.
+	heldReadHook func()
+	// readmitPlaceHook runs after re-admission places each transaction, in tests only.
+	readmitPlaceHook func()
 
 	// unminedLoading counts the loads and reloads of the unmined transactions in progress. While it
 	// is positive the held count reads at least the in-memory limit; see SetUnminedLoading.
@@ -483,9 +507,13 @@ type SubtreeProcessor struct {
 	// reorgs — reorgBlocks runs serialised on stp.reorgBlockChan.
 	reverseCascadedConflictingSet map[chainhash.Hash]struct{}
 
-	// parallelReorgDrain is set while a fork reorg runs: its queue drains then run on every core when no
-	// conflict is in play (dequeueDuringReorg). Only the processor goroutine touches it.
+	// parallelReorgDrain is set while a fork reorg or a catch-up runs: its queue drains then run on every
+	// core when no conflict is in play (dequeueDuringReorg). Only the processor goroutine touches it.
 	parallelReorgDrain bool
+
+	// reorgDrainFailed is set when a parallel drain of dequeueDuringReorg failed, with what it took off
+	// the queue in no subtree; a catch-up then requests a reset. Only the processor goroutine touches it.
+	reorgDrainFailed bool
 
 	// blockchainClient provides access to blockchain data
 	blockchainClient blockchain.ClientI
@@ -1049,7 +1077,8 @@ func NewSubtreeProcessor(_ context.Context, logger ulogger.Logger, tSettings *se
 		stp.currentTxMapShadow = NewSplitTxInpointsMap(splitBuckets)
 	}
 
-	// The in-memory limit counts what the queue holds plus what has reached a subtree.
+	// The in-memory limit counts what the queue holds, what has reached a subtree, and what the running
+	// cap keeps dropped (heldBase).
 	queue.setHeldLimit(maxTransactionsInMemory, stp.heldBase)
 
 	// Goroutine does not start automatically - Start(ctx) must be called explicitly
@@ -2037,9 +2066,6 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	stp.SetUnminedLoading(true)
 	defer stp.SetUnminedLoading(false)
 
-	// the cap read for the old tip; the reload publishes the new one
-	stp.clearLaneCap(0)
-
 	// reset has no rollback: it commits to a new state (clearing currentTxMap
 	// below, then reloading) unconditionally, unlike moveForwardBlock/
 	// reorgBlocks which can still swap back before their own commit point. A
@@ -2241,6 +2267,12 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	// A successful rotation commits the reset. It may move back any block and reload from the
 	// UTXO store, so no kept block set is known to still hold mined transactions only.
 	stp.clearMinedSets()
+
+	// The cap read for the old tip goes, and the reload publishes the new one; a re-admission note
+	// for a block moved back is no longer trusted. Only here, once the reset is committed: one that
+	// fails before the rotation keeps its old tip and pool, for which both still hold.
+	stp.clearLaneCap(0)
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// The rotation above is itself the cure for any disk tx map error already
 	// pending, or already requesting a reset, before this point (a stale error
@@ -4070,15 +4102,22 @@ func (stp *SubtreeProcessor) AddPositionedBatchBounded(nodes []subtreepkg.Node, 
 	return stp.queue.enqueueCheckedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions, checkedSeq)
 }
 
-// heldBase is the count of transactions the subtrees hold, which the queue's in-memory limit
-// adds the queued and dequeued items to. During a load of the unmined transactions it reports at
-// least the limit. The load raises txCount one transaction at a time, so a producer reading it
+// heldBase is the count of transactions the subtrees hold, and of those the running cap keeps
+// dropped, which the queue's in-memory limit adds the queued and dequeued items to. A dropped
+// entry keeps a transaction's node and parents in memory, and with a stalled tip nothing else
+// bounds how many arrivals spending a dropped transaction it records. During a load of the unmined
+// transactions it reports at least the limit. The load raises txCount one transaction at a time, so a producer reading it
 // early in the load would see almost nothing held, fill the queue up to the limit, and the load
 // would then add the rest on top. Reading full instead refuses mempool ingest as held until the
 // load completes and makes Kafka backpressure pause rather than drop. Block transactions stay
 // exempt from the limit.
 func (stp *SubtreeProcessor) heldBase() int64 {
-	count := int64(stp.txCount.Load()) // nolint:gosec
+	stp.heldTransferMu.RLock()
+	count := int64(stp.txCount.Load()) + stp.capDroppedCount.Load() // nolint:gosec
+	if stp.heldReadHook != nil {
+		stp.heldReadHook()
+	}
+	stp.heldTransferMu.RUnlock()
 
 	if stp.unminedLoading.Load() > 0 {
 		return max(count, stp.queue.maxHeld)
@@ -4117,8 +4156,10 @@ func (stp *SubtreeProcessor) UnminedLoading() bool {
 	return stp.unminedLoading.Load() > 0
 }
 
-// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
-// already in subtrees. It reads atomics only, so a monitoring goroutine can call it.
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
+// in subtrees, and kept dropped by the running cap. It reads atomics, and waits only while the running
+// cap records a move between the pool and its dropped set (heldBase), never on the main loop or a
+// store call, so a monitoring goroutine can call it.
 //
 // Returns:
 //   - int64: Transactions held in memory
@@ -6199,6 +6240,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	}
 
 	stp.clearLaneCap(newTip)
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// A failed step puts back the map it captured, and a failed catch-up the
 	// map from before it, so a captured map must stay unchanged after the next
@@ -6253,6 +6295,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			return errors.NewProcessingError("[reorgBlocks] timeout waiting for block being mined %s", moveForwardBlocks[len(moveForwardBlocks)-1].Hash().String())
 		}
 
+		// The catch-up's drains, of the backlog here and of the queue on its last block, run on every
+		// core where no conflict is in play, as a fork reorg's do. On one goroutine a backlog of
+		// hundreds of millions of transactions held a catch-up for minutes before its first block.
+		stp.parallelReorgDrain = true
+		stp.reorgDrainFailed = false
+
+		defer func() { stp.parallelReorgDrain = false }()
+
 		// Drain the backlog before moving forward, as the reorg branch below
 		// does: the drained txs then sit in the subtrees, which each block's
 		// remainder pass filters against that block. Draining only on the last
@@ -6260,8 +6310,18 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		// mined in an earlier block of the catch-up were mined again (issue
 		// 2050). Draining before the state capture below means a failed
 		// catch-up rolls back to the drained state instead of losing it.
-		if err = stp.dequeueDuringBlockMovement(nil, nil, nil, true); err != nil {
-			return errors.NewProcessingError("[reorgBlocks] error dequeueing transactions before catch-up", err)
+		if err = stp.dequeueDuringReorg(ctx, nil, nil, nil, true); err != nil {
+			// The parallel drain stops at a subtree it cannot complete, with what it took off the
+			// queue in no subtree, as the drain after a block does: a reset reloads the unmined
+			// transactions from the store. As on the last block, only a failed parallel drain does.
+			if stp.reorgDrainFailed {
+				stp.drainResetRequested.Store(true)
+			}
+
+			// the drain counts nothing on a failure; until the reset, count what the subtrees hold
+			stp.setTxCountFromSubtrees()
+
+			return errors.NewProcessingError("[reorgBlocks] error dequeueing transactions before catch-up, requesting a block assembly reset", err)
 		}
 
 		// A catch-up of empty blocks never reaches a moveForwardBlock
@@ -6290,6 +6350,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		defer func() {
 			stp.catchUpRollbackPinned = false
 			stp.catchUpRollbackSubtrees = nil
+			stp.capCatchUpForgotten = nil
 
 			// whichever state survived, the snapshot points at it before the
 			// subtrees nothing holds any more are unmapped
@@ -6298,10 +6359,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		}()
 
 		rollback := func() {
+			// the cap's records cover both blocks while block assembly's changes back
+			finishCapMoves := stp.restoreCatchUpCapDrops()
+
 			stp.chainedSubtrees = originalChainedSubtrees
 			stp.currentSubtree.Store(originalCurrentSubtree)
 			stp.currentTxMap = originalCurrentTxMap
 			stp.currentBlockHeader.Store(currentBlockHeader)
+			finishCapMoves()
 			stp.setTxCountFromSubtrees()
 
 			if stp.storeQueue != nil {
@@ -6338,6 +6403,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 			if _, _, err = stp.moveForwardBlock(ctx, block, skipNotificationsAndDequeue, processedConflictingHashesMap, skipNotificationsAndDequeue, true); err != nil {
 				rollback()
+
+				// The last block drains the queue. A drain that failed took transactions off the queue,
+				// and the rollback puts back state that does not hold them: a reset reloads them.
+				if stp.reorgDrainFailed {
+					stp.drainResetRequested.Store(true)
+				}
+
 				return err
 			}
 			// Finalize block processing - sets current block header etc. Any
@@ -9034,6 +9106,9 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 			return nil, nil, nil, errors.NewProcessingError("[moveForwardBlock][%s] error processing coinbase utxos", block.String(), err)
 		}
 
+		// mines no drop, but the cap's judge walks the recorded moves through this one
+		stp.keepForCatchUpRollback(stp.forgetMinedCapDrops(nil, block.Height, block.Header.Hash(), block.Header.HashPrevBlock))
+
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
 		stp.phases.skipRemainderCounts()
@@ -9071,11 +9146,16 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		}()
 	}
 
-	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap); forgotten != nil {
+	// so are the running cap's: a mined drop's children may join the pool. Those in the subtrees the
+	// block shares with the pool are forgotten before the move is recorded, so it holds their positions.
+	forgotten := stp.forgetCapDropsMinedBy(transactionMap, block.Height)
+	forgotten = stp.noteCapParentsInOwnSubtrees(forgotten, block)
+	if forgotten = stp.recordCapMove(forgotten, block.Header.Hash(), block.Header.HashPrevBlock); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
+			} else {
+				stp.keepForCatchUpRollback(forgotten)
 			}
 		}()
 	}

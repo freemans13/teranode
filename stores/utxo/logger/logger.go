@@ -289,6 +289,13 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return err
 }
 
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	err := s.store.DeleteCompleteAndUnspend(ctx, hash, spends, created)
+	s.logger.Debugf("[UTXOStore][logger][DeleteCompleteAndUnspend] hash %s spends %d created %t err %v : %s", hash.String(), len(spends), created, err, caller())
+
+	return err
+}
+
 func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	err := s.store.EndCreateFirstRollback(ctx, hash, attempt)
 	s.logger.Debugf("[UTXOStore][logger][EndCreateFirstRollback] hash %s err %v : %s", hash.String(), err, caller())
@@ -356,6 +363,20 @@ func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, 
 	s.logger.Debugf("[UTXOStore][logger][ClearCreateFirstHold] hash %s adopt %v cleared %v err %v : %s", hash.String(), adopt, cleared, err, caller())
 
 	return cleared, err
+}
+
+func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	missing, err := s.store.MarkBlockSeen(ctx, hashes)
+	s.logger.Debugf("[UTXOStore][logger][MarkBlockSeen] hashes %v missing %v err %v : %s", hashes, missing, err, caller())
+
+	return missing, err
+}
+
+func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	step, err := s.store.FinishShedRollback(ctx, hash, attempt, spends)
+	s.logger.Debugf("[UTXOStore][logger][FinishShedRollback] hash %s spends %d step %d err %v : %s", hash.String(), len(spends), step, err, caller())
+
+	return step, err
 }
 
 func (s *Store) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
