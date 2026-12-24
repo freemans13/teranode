@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -40,12 +41,14 @@ func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 		require.Error(t, CheckLaneMigration(m), "%q", m)
 	}
 
-	// Only lanes stops the mined write; an unknown value keeps it.
+	// Only lanes stops the mined write and stores the reorg files; an unknown value does neither.
 	for _, m := range []LaneMigration{LaneMigrationOff, LaneMigrationShadow, LaneMigrationRows, "on", ""} {
 		require.False(t, m.StopsMinedWrites(), "%q", m)
+		require.False(t, m.StoresReorgFiles(), "%q", m)
 	}
 
 	require.True(t, LaneMigrationLanes.StopsMinedWrites())
+	require.True(t, LaneMigrationLanes.StoresReorgFiles())
 
 	require.False(t, LaneMigrationOff.Stamps())
 	require.True(t, LaneMigrationShadow.Stamps())
@@ -56,6 +59,24 @@ func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 	// writes nothing for a typo.
 	require.False(t, LaneMigration("on").Stamps())
 	require.False(t, LaneMigration("").Stamps())
+
+	// Subtree meta is stored when its setting is on, and at lanes with it off.
+	for _, tc := range []struct {
+		setting   bool
+		migration LaneMigration
+		want      bool
+	}{
+		{false, LaneMigrationOff, false},
+		{false, LaneMigrationShadow, false},
+		{false, LaneMigrationLanes, true},
+		{true, LaneMigrationOff, true},
+		{true, LaneMigrationLanes, true},
+	} {
+		s := &Settings{}
+		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = tc.setting
+		s.UtxoStore.LaneMigration = tc.migration
+		require.Equal(t, tc.want, s.SubtreeMetaStored(), "setting %t at %q", tc.setting, tc.migration)
+	}
 }
 
 // The running cap must be below the retention at rows and lanes, where it acts; off and shadow refuse
@@ -221,4 +242,20 @@ func TestCheckLaneLeaseBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The utxostore_laneMigration text says lanes runs on utxoset as well as Aerospike, and how utxoset's
+// identity rows leave at lanes, so an operator is not told utxoset refuses a step it now runs.
+func TestLaneMigrationDocNamesUtxosetAtLanes(t *testing.T) {
+	field, ok := reflect.TypeOf(UtxoStoreSettings{}).FieldByName("LaneMigration")
+	require.True(t, ok)
+
+	longdesc, usage := field.Tag.Get("longdesc"), field.Tag.Get("usage")
+
+	require.Contains(t, usage, "lanes on Aerospike and utxoset only")
+	require.Contains(t, longdesc, "Only the Aerospike and utxoset UTXO stores run at lanes")
+	require.Contains(t, longdesc, "Aerospike and utxoset only\n- **rows**")
+	require.Contains(t, longdesc, "On utxoset, lanes writes no new containment row (tx_mined)")
+	require.NotContains(t, longdesc, "Only the Aerospike UTXO store runs at lanes")
+	require.NotContains(t, longdesc, "(Lanes, above); Aerospike only")
 }
