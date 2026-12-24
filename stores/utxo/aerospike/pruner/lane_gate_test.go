@@ -890,7 +890,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
 			totalExtra := fields.TotalExtraRecs.String()
 
-			// master is a master's bins, marked unmined at lanes, as once the mined write stops.
+			// master is a master's bins, marked unmined at lanes, as a record an older build wrote.
 			master := func(bins aerospike.BinMap) aerospike.BinMap {
 				if step == settings.LaneMigrationLanes {
 					bins[fields.UnminedSince.String()] = 3
@@ -910,6 +910,8 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled), fields.Conflicting.String(): true})
 			orphan := put("orphan", 1, aerospike.BinMap{spent: 0})
 			unminedParent := put("unmined parent", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)}))
+			// no unminedSince, as an ordinary record at lanes is written
+			bareParent := put("unmined parent without the mark", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)})
 			loser := put("loser", 0, aerospike.BinMap{totalExtra: 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
 				lanePos: signed(laneUnminedParent), spent: 0})
 			loserMaster := put("paged loser", 0, aerospike.BinMap{totalExtra: 1, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
@@ -963,7 +965,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			}
 
 			// The master's write bumps its version; its page takes the version the query read, none, so 0.
-			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}, unminedParent: {5 + 288, 1}} {
+			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}, unminedParent: {5 + 288, 1}, bareParent: {5 + 288, 1}} {
 				exists, eerr := client.Exists(nil, name)
 				require.NoError(t, eerr)
 				require.True(t, exists)
@@ -973,7 +975,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			}
 
 			require.Equal(t, pushed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed))
-			require.Equal(t, parentPushed+1, lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed))
+			require.Equal(t, parentPushed+2, lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed))
 
 			// Nothing is due at 5 any more.
 			n, err := service.Prune(ctx, 5, "<test-hash>")

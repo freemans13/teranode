@@ -308,8 +308,8 @@ func (s *Store) laneShadow() bool {
 }
 
 // lanesDAH reports whether a fully spent record takes its delete height with no mined test: at
-// utxostore_laneMigration lanes, the stage at which writing block IDs into a record and clearing
-// its unmined-since mark are to stop (a separate change stops them). The pruner's lane rule then
+// utxostore_laneMigration lanes, where no mined write runs to give a record its block ID and only a
+// half-written record carries unminedSince (stopsMinedWrites). The pruner's lane rule then
 // keeps a record while it or a spender is unmined, off the main chain or shallow
 // (pruner/lane_gate.go). The spend, unspend, setConflicting and incrementSpentExtraRecs calls send
 // it as a trailing true only then, so at off and shadow they send exactly what they did, and a
@@ -317,6 +317,13 @@ func (s *Store) laneShadow() bool {
 // for each node it probes and does not refuse to open for it (requireLaneSlotsOnEveryNode).
 func (s *Store) lanesDAH() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+}
+
+// stopsMinedWrites reports lanes (settings.LaneMigration.StopsMinedWrites), the step at which the
+// lane index answers whether a transaction is mined and a record carries unminedSince only while it
+// is creating (getBinsToStore).
+func (s *Store) stopsMinedWrites() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StopsMinedWrites()
 }
 
 // withLanesDAH is args with the trailing lanesDAH argument added at lanes (lanesDAH).

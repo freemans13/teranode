@@ -856,7 +856,7 @@ func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s Seque
 		return nil, true, err
 	}
 
-	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil)
+	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil, nil)
 	if isUnfinishedLoser(err) {
 		// The call does not go round after the rollback: a spend alone would spend inputs for a txid
 		// that holds only a hold. The create of the caller's retry clears the hold.
@@ -1225,7 +1225,7 @@ func (r *rollbackInTheWay) rollForward(ctx context.Context, logger ulogger.Logge
 
 	_, completed, err := rollForwardCreating(ctx, logger, s, tx, attempt, respend.spend, func(rCtx context.Context) error {
 		return reverseCallSpends(rCtx, logger, s, tx.TxIDChainHash(), spends)
-	})
+	}, nil)
 	if isUnfinishedLoser(err) && !r.rolledBack {
 		ended, rbErr := rollBackUnfinishedLoser(ctx, logger, s, tx, attempt, blockHeight)
 		if rbErr != nil {
@@ -2063,7 +2063,7 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 			return nil, nil, readErr
 		}
 
-		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil)
+		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend, nil, nil)
 		if isUnfinishedLoser(rfErr) && round == 0 {
 			ended, rbErr := rollBackUnfinishedLoser(ctx, logger, s, tx, existing.Attempt, blockHeight)
 			if rbErr != nil {
@@ -2540,7 +2540,9 @@ type CreatingRollForwarder interface {
 //     transaction spent it, it is frozen, or its UTXO hash does not match), or when the record is
 //     conflicting: the record is still completed, as conflicting, and the error is one for which
 //     IsEndedConflicting is true. The caller owns no hand-off and has nothing to roll back. See
-//     endConflicting.
+//     endConflicting. A record that is in a block (the markOwed stamp or a block ID), or that
+//     the caller of RollForwardCreatingUnlessMined says may be, is not completed: it is left
+//     creating, and the error is a storage error.
 //   - At lanes the record's list of its parents' positions cannot be made right before the
 //     finalize (writeRecoveredParentList): the lease is released, a storage error is returned and
 //     the record is still creating.
@@ -2562,6 +2564,13 @@ type CreatingRollForwarder interface {
 // create returns it, is spent again by outpoint: no UTXO hash can be built from it, and the create
 // it completes was made the same way.
 func RollForwardCreating(ctx context.Context, logger ulogger.Logger, s CreatingRollForwarder, tx *bt.Tx, attempt []byte, blockHeight uint32, opts ...CreateOption) (spends []*Spend, completed bool, err error) {
+	return RollForwardCreatingUnlessMined(ctx, logger, s, tx, attempt, blockHeight, nil, opts...)
+}
+
+// RollForwardCreatingUnlessMined is RollForwardCreating for a caller that has its own record of the
+// blocks: mayBeMined answers whether one may hold tx, and is asked only when the record would
+// otherwise be marked conflicting. A nil mayBeMined answers no.
+func RollForwardCreatingUnlessMined(ctx context.Context, logger ulogger.Logger, s CreatingRollForwarder, tx *bt.Tx, attempt []byte, blockHeight uint32, mayBeMined func() bool, opts ...CreateOption) (spends []*Spend, completed bool, err error) {
 	if !tx.IsExtended() && !tx.IsCoinbase() {
 		opts = append(opts[:len(opts):len(opts)], WithSkipUTXOHashCheck(true))
 	}
@@ -2589,7 +2598,7 @@ func RollForwardCreating(ctx context.Context, logger ulogger.Logger, s CreatingR
 		_, spends, err := s.SpendAndCreate(rfCtx, tx, blockHeight, append([]CreateOption{WithSpendOnly()}, opts...)...)
 
 		return spends, err
-	}, nil)
+	}, nil, mayBeMined)
 }
 
 // IsUnwinnableSpendError reports whether the error of a spend means that the transaction can never
@@ -2753,8 +2762,9 @@ func reverseCallSpends(ctx context.Context, logger ulogger.Logger, s SequentialS
 // rollForwardCreating is the single definition of the roll-forward rule; spend is the re-spend of
 // the caller's store, and reverseMade, nil for a caller that spent nothing before it met the record,
 // runs reverseCallSpends over what it did spend. completed is true when this call spent and finalized the record, and false,
-// with a nil error, when the record was already final and the call did nothing.
-func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingFinisher, tx *bt.Tx, attempt []byte, spend func(context.Context) ([]*Spend, error), reverseMade func(context.Context) error) (spends []*Spend, completed bool, err error) {
+// with a nil error, when the record was already final and the call did nothing. mayBeMined is that of
+// RollForwardCreatingUnlessMined, and may be nil.
+func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingFinisher, tx *bt.Tx, attempt []byte, spend func(context.Context) ([]*Spend, error), reverseMade func(context.Context) error, mayBeMined func() bool) (spends []*Spend, completed bool, err error) {
 	hash := tx.TxIDChainHash()
 
 	bCtx, cancel := boundedContext(WithLeaseBound(ctx), s)
@@ -2832,17 +2842,18 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 		// no rollback can claim the record since. The record can only be completed, so the finalize
 		// runs. What the refusal says decides how the record ends.
 		if taken := inputNotHeld(spends, err); taken || current.Conflicting {
-			if current.MarkOwed || len(current.BlockIDs) > 0 {
-				// The transaction is in a block, and this code cannot tell which chain that block is
-				// on. Marking it conflicting, with every transaction that spends its outputs, would
-				// demote a transaction of the current chain, so the record is left as it is.
+			if current.MarkOwed || len(current.BlockIDs) > 0 || (mayBeMined != nil && mayBeMined()) {
+				// The transaction is, or may be, in a block, and this code cannot tell which chain
+				// that block is on. Marking it conflicting, with every transaction that spends its
+				// outputs, would demote a transaction of the current chain, so the record is left as
+				// it is.
 				releaseSpendLease(ctx, logger, s, hash, attempt, lease)
 
-				logger.Errorf("RollForwardCreating: tx %s belongs to a block (owed the longest-chain mark %t, block IDs %d), its finalize had begun and it can no longer take an input, so it is not marked conflicting and stays creating while its block is on the longest chain: %v", hash.String(), current.MarkOwed, len(current.BlockIDs), err)
+				logger.Errorf("RollForwardCreating: tx %s belongs to a block, or may (owed the longest-chain mark %t, block IDs %d), its finalize had begun and it can no longer take an input, so it is not marked conflicting and stays creating while its block is, or may be, on the longest chain: %v", hash.String(), current.MarkOwed, len(current.BlockIDs), err)
 
 				// The refusal is not passed on, only its text: a caller would read a verdict on the
 				// transaction in it.
-				return spends, false, errors.NewStorageError("RollForwardCreating: tx %s belongs to a block and can no longer take an input, it is not marked conflicting and is left creating (re-spend: %s)", hash.String(), err.Error())
+				return spends, false, errors.NewStorageError("RollForwardCreating: tx %s belongs to a block, or may, and can no longer take an input, it is not marked conflicting and is left creating (re-spend: %s)", hash.String(), err.Error())
 			}
 
 			return spends, false, endConflicting(ctx, logger, s, tx, attempt, lease, taken, err)
@@ -2949,7 +2960,7 @@ func inputNotHeld(spends []*Spend, err error) bool {
 // may already have spendable outputs, so it is completed. It is completed as conflicting, and the
 // returned error carries the IsEndedConflicting mark, so that no caller hands the transaction to
 // block assembly or unlocks it. The caller never calls it for a record that belongs to a block (the
-// markOwed stamp or a block ID): that block may be on the current chain.
+// markOwed stamp or a block ID), or may (mayBeMined): that block may be on the current chain.
 //
 // The record is marked first, with every transaction that spends its outputs, and finalized after.
 // The mark runs for a record that is marked already too. The walk writes a record before the
