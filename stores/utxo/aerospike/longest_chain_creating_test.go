@@ -194,7 +194,12 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 
 				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 					for _, record := range records {
-						if udf, isUDF := record.(*aerospike.BatchUDF); isUDF && udf.FunctionName == "setLocked" && tc.unlockFails {
+						if !isStoreCall(record) || !tc.unlockFails {
+							continue
+						}
+
+						// The unlock is the store call that follows the write completing the record.
+						if rec, aErr := client.Get(nil, key, fields.Creating.String()); aErr == nil && rec.Bins[fields.Creating.String()] == nil {
 							injected.Store(true)
 
 							return aerospike.ErrNetwork

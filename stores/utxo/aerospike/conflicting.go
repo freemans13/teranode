@@ -625,6 +625,27 @@ func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRec
 	return errors.JoinCapped(10, errs...)
 }
 
+// conflictingChildrenFullSize is the record size from which a name write marks a parent
+// childrenFull: half of the server's default record limit of 1 MiB.
+var conflictingChildrenFullSize int64 = 512 * 1024
+
+// conflictingChildNameOps is the ops of a write that puts name on a parent's conflictingChildren
+// list. At lanes the same write sets childrenFull on a parent whose record is
+// conflictingChildrenFullSize or larger.
+func (s *Store) conflictingChildNameOps(listPolicy *aerospike.ListPolicy, name []byte) []*aerospike.Operation {
+	ops := []*aerospike.Operation{aerospike.ListAppendWithPolicyOp(listPolicy, fields.ConflictingChildren.String(), name)}
+
+	if s.lanesDAH() {
+		ops = append(ops, aerospike.ExpWriteOp(fields.ConflictingChildrenFull.String(), aerospike.ExpCond(
+			aerospike.ExpGreaterEq(aerospike.ExpRecordSize(), aerospike.ExpIntVal(conflictingChildrenFullSize)),
+			aerospike.ExpIntVal(1),
+			aerospike.ExpUnknown(),
+		), aerospike.ExpWriteFlagEvalNoFail))
+	}
+
+	return ops
+}
+
 // updateParentConflictingChildren adds tx to the conflictingChildren list of each of its parents.
 // recordErr is a parent that refused the append; batchErr is a batch that failed as a whole.
 func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr error) {
@@ -651,9 +672,9 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr 
 		}
 
 		// update the conflictingChildren bin with the tx ID of this parent making sure it is unique in the list
-		op := aerospike.ListAppendWithPolicyOp(listPolicy, fields.ConflictingChildren.String(), tx.TxIDChainHash().CloneBytes())
+		ops := s.conflictingChildNameOps(listPolicy, tx.TxIDChainHash().CloneBytes())
 
-		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
+		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, ops...))
 		parentHashes = append(parentHashes, parentTxHash)
 	}
 
@@ -687,7 +708,27 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr 
 
 	for i, record := range batchRecords {
 		recErr := record.BatchRec().Err
-		if recErr == nil || isKeyNotFound(recErr) || reportPermanent(i, recErr) {
+		if recErr == nil || isKeyNotFound(recErr) {
+			continue
+		}
+
+		if reportPermanent(i, recErr) {
+			if !hasResultCode(recErr, types.RECORD_TOO_BIG) {
+				continue
+			}
+
+			// The list does not name the child, so the mark keeps the parent from removal as a loser.
+			// No filter is needed: the child's spend is still on the parent, and a loser with a spent
+			// output is not claimed.
+			_, markErr := s.markConflictingChildrenFull(context.Background(), record.BatchRec().Key, nil)
+			if markErr == nil {
+				continue
+			}
+
+			if refusalErr == nil {
+				refusalErr = errors.NewStorageError("could not mark parent %s, which cannot take the name of %s", parentHashes[i].String(), tx.TxIDChainHash().String(), markErr)
+			}
+
 			continue
 		}
 
@@ -797,9 +838,11 @@ func (s *Store) NameConflictingChild(ctx context.Context, tx *bt.Tx) error {
 // with one filtered write per parent, and returns a parent that did not take it: one that is gone,
 // that is unfinished or rolling back, or whose lane position is not the one copies holds for it.
 // copies is the position of each distinct parent in TxInpoints order, and nil, or a list of another
-// length, leaves the position unchecked. The write is safe to repeat. A store that honours it starts
-// no write after the deadline of ctx. With an error, mayLand reports whether a name may still be
-// written (nameMayLand).
+// length, leaves the position unchecked. A parent whose list can never take the name
+// (listCannotTakeName) is logged and counts as named. One at the size limit is first marked
+// childrenFull, under the same filter, and one that does not take the mark did not take the name.
+// The writes are safe to repeat. A store that honours it starts none after the deadline of ctx.
+// With an error, mayLand reports whether a name may still be written (nameMayLand).
 func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []uint64) (refused *chainhash.Hash, mayLand bool, err error) {
 	var (
 		parents    []chainhash.Hash
@@ -816,6 +859,7 @@ func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []ui
 	}
 
 	records := make([]aerospike.BatchRecordIfc, len(parents))
+	filters := make([]*aerospike.Expression, len(parents))
 
 	for i := range parents {
 		key, err := aerospike.NewKey(s.namespace, s.setName, parents[i].CloneBytes())
@@ -832,12 +876,13 @@ func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []ui
 			conditions = append(conditions, aerospike.ExpEq(aerospike.ExpIntBin(fields.LanePosition.String()), aerospike.ExpIntVal(lane.ToSigned(copies[i]))))
 		}
 
+		filters[i] = aerospike.ExpAnd(conditions...)
+
 		policy := aerospike.NewBatchWritePolicy()
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
-		policy.FilterExpression = aerospike.ExpAnd(conditions...)
+		policy.FilterExpression = filters[i]
 
-		records[i] = aerospike.NewBatchWrite(policy, key,
-			aerospike.ListAppendWithPolicyOp(listPolicy, fields.ConflictingChildren.String(), tx.TxIDChainHash().CloneBytes()))
+		records[i] = aerospike.NewBatchWrite(policy, key, s.conflictingChildNameOps(listPolicy, tx.TxIDChainHash().CloneBytes())...)
 	}
 
 	for start := 0; start < len(records); start += maxBatchKeys {
@@ -845,7 +890,11 @@ func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []ui
 
 		// Only the text of the error: a deadline that left no time to send is no reason for a
 		// caller to read its own context as ended.
-		if answered, batchErr := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), chunk); batchErr != nil {
+		answered, batchErr := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), chunk)
+
+		// The client returns the refusal of a batch of one record as the error of the call, so it is
+		// read off the record below, as in a larger batch.
+		if batchErr != nil && (len(chunk) != 1 || !listCannotTakeName(chunk[0].BatchRec().Err)) {
 			return nil, nameMayLand(answered, batchErr, chunk), errors.NewStorageError("could not add %s to the lists of its parents: %s", tx.TxIDChainHash().String(), batchErr.Error())
 		}
 	}
@@ -855,12 +904,85 @@ func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []ui
 		case recordErr == nil:
 		case isKeyNotFound(recordErr), isFilteredOut(recordErr):
 			refused = &parents[i]
+		case listCannotTakeName(recordErr):
+			if hasResultCode(recordErr, types.RECORD_TOO_BIG) {
+				taken, markErr := s.markConflictingChildrenFull(ctx, record.BatchRec().Key, filters[i])
+				if markErr != nil {
+					// The mark names nothing, so only the name writes can still land.
+					return nil, nameMayLand(true, nil, records), errors.NewStorageError("could not mark parent %s, which cannot take the name of %s: %s",
+						parents[i].String(), tx.TxIDChainHash().String(), markErr.Error())
+				}
+
+				if !taken {
+					refused = &parents[i]
+
+					continue
+				}
+			}
+
+			s.logger.Warnf("[nameConflictingChild][%s] parent %s cannot take the name on its conflictingChildren list, going on without it: %v",
+				tx.TxIDChainHash().String(), parents[i].String(), recordErr)
 		default:
 			return nil, nameMayLand(true, nil, records), errors.NewStorageError("could not add %s to the list of parent %s", tx.TxIDChainHash().String(), parents[i].String(), recordErr)
 		}
 	}
 
 	return refused, false, nil
+}
+
+// markConflictingChildrenFull sets childrenFull on the parent at key, whose record is too large to
+// take a child's name, under filter. When not even the mark fits, the same write takes the last name
+// off the list to make room. The mark guards that child from the parent's removal, and the conflict
+// walks miss it as they miss a child whose name was refused.
+// taken is false when the parent is gone or filter refuses it.
+// Below lanes it writes nothing. A store that honours it starts no write after the deadline of ctx.
+func (s *Store) markConflictingChildrenFull(ctx context.Context, key *aerospike.Key, filter *aerospike.Expression) (taken bool, err error) {
+	if !s.lanesDAH() {
+		return true, nil
+	}
+
+	policy := aerospike.NewBatchWritePolicy()
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+	policy.FilterExpression = filter
+
+	mark := aerospike.PutOp(aerospike.NewBin(fields.ConflictingChildrenFull.String(), 1))
+
+	write := func(ops ...*aerospike.Operation) (recordErr, batchErr error) {
+		record := aerospike.NewBatchWrite(policy, key, ops...)
+
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), []aerospike.BatchRecordIfc{record}); err != nil {
+			batchErr = err
+		}
+
+		if err := record.BatchRec().Err; err != nil {
+			recordErr = err
+		}
+
+		return recordErr, batchErr
+	}
+
+	recordErr, batchErr := write(mark)
+	if hasResultCode(recordErr, types.RECORD_TOO_BIG) {
+		recordErr, batchErr = write(aerospike.ListRemoveByIndexOp(fields.ConflictingChildren.String(), -1, aerospike.ListReturnTypeNone), mark)
+	}
+
+	switch {
+	case isKeyNotFound(recordErr), isFilteredOut(recordErr):
+		return false, nil
+	case batchErr != nil:
+		return false, batchErr
+	case recordErr != nil:
+		return false, recordErr
+	}
+
+	return true, nil
+}
+
+// listCannotTakeName reports whether a parent refused a name in a way a repeat cannot change: its
+// record is at the server's size limit, or its conflictingChildren bin is not a list. A loser's
+// removal keeps the first by its childrenFull mark, and its claim refuses the second.
+func listCannotTakeName(err error) bool {
+	return hasResultCode(err, types.RECORD_TOO_BIG) || hasResultCode(err, types.BIN_TYPE_ERROR)
 }
 
 // nameMayLand reports whether a name write that failed may still be applied: some of it was sent,

@@ -737,12 +737,12 @@ func TestSpendAndCreateKeepsSpendsWhenCreateInDoubt(t *testing.T) {
 	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", in.Satoshis-1_000))
 
 	// Run every batch for real, then report a batch that writes a record as
-	// in doubt. The spends go through as UDF calls and are left alone.
+	// in doubt. The spends go through as calls of a store function and are left alone.
 	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 		realErr := client.BatchOperate(policy, records)
 
 		for _, rec := range records {
-			if _, isWrite := rec.(*aerospike.BatchWrite); isWrite {
+			if _, isWrite := rec.(*aerospike.BatchWrite); isWrite && !isStoreCall(rec) {
 				return &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}
 			}
 		}
@@ -1916,8 +1916,14 @@ func TestCreateAndSpendServerOperationsAtLanes(t *testing.T) {
 		require.NoError(t, err)
 	}), "an ordinary create")
 
+	// The spend is a UDF call, or on the native operate route a second write.
+	spendAndCreate := want(1, 1, 1)
+	if store.UsesNativeOps() {
+		spendAndCreate = want(2, 0, 1)
+	}
+
 	child := laneChild(t, parent, 0)
-	require.Equal(t, want(1, 1, 1), added(func() {
+	require.Equal(t, spendAndCreate, added(func() {
 		_, _, err := store.SpendAndCreate(ctx, child, 1000, utxo.WithLanePosition(lane.Pack(7, 2)))
 		require.NoError(t, err)
 	}), "an ordinary spend and create")

@@ -1380,8 +1380,12 @@ func TestRollForwardCreating_EndsAFinalizingRecordThatLostAnInputAsConflicting(t
 		{name: "conflict processing marked the record, at lanes", seed: 8213, marked: true, lanes: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var parentOpts []utxo.CreateOption
+
 			if tc.lanes {
 				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+
+				parentOpts = append(parentOpts, utxo.WithLanePosition(lane.Pack(7, uint64(tc.seed)))) //nolint:gosec // a test seed
 			}
 
 			paginated, md, rival, own := finalizingRecordThatLostAnInput(t, ctx, client, store, tc.seed, func(paginated *bt.Tx) {
@@ -1389,7 +1393,7 @@ func TestRollForwardCreating_EndsAFinalizingRecordThatLostAnInputAsConflicting(t
 					_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*paginated.TxIDChainHash()}, true)
 					require.NoError(t, err)
 				}
-			})
+			}, parentOpts...)
 			hash := paginated.TxIDChainHash()
 
 			spends, completed, err := utxo.RollForwardCreating(ctx, logger, store, paginated, md.Attempt, 1000)
@@ -1439,12 +1443,13 @@ func TestRollForwardCreating_EndsAFinalizingRecordThatLostAnInputAsConflicting(t
 // and made by another transaction, as conflict processing does for the winner of a double spend.
 // beforeLoss, when set, runs while the record still holds both inputs. It returns the transaction,
 // the record of its create, the rival and the two spends of the transaction.
-func finalizingRecordThatLostAnInput(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, seed int, beforeLoss func(paginated *bt.Tx)) (*bt.Tx, *meta.Data, *bt.Tx, []*utxo.Spend) {
+func finalizingRecordThatLostAnInput(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, seed int, beforeLoss func(paginated *bt.Tx),
+	parentOpts ...utxo.CreateOption) (*bt.Tx, *meta.Data, *bt.Tx, []*utxo.Spend) {
 	t.Helper()
 
 	require.NoError(t, store.SetBlockHeight(1000))
 
-	parent := conflictingIndexParent(t, ctx, store, seed, 2)
+	parent := conflictingIndexParent(t, ctx, store, seed, 2, parentOpts...)
 	paginated := conflictingIndexTx(t, parent, []uint32{0, 1}, 10)
 	hash := paginated.TxIDChainHash()
 

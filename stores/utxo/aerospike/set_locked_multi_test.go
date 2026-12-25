@@ -324,7 +324,9 @@ func TestStore_LockUnmined(t *testing.T) {
 		require.True(t, recordLocked(t, client, store, plain, 0))
 		pagesUnlocked(t, plain)
 
-		conflicting := createTx(t, utxo.WithConflicting(true)).TxIDChainHash()
+		conflicting := create(t)
+		_, _, markErr := store.SetConflicting(ctx, []chainhash.Hash{*conflicting}, true)
+		require.NoError(t, markErr)
 		require.Empty(t, lockUnmined(t, conflicting))
 		require.False(t, recordLocked(t, client, store, conflicting, 0))
 
